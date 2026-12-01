@@ -14,6 +14,8 @@ lib/
 wiki/
 # 项目过程记录（不上传仓库）
 Project-Record/
+# 用户上传的临时文件（不上传仓库）
+.uploads/
 
 # Libraries
 *.dll
