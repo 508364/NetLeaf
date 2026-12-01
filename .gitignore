@@ -1,0 +1,130 @@
+# Build outputs
+build/
+build_x64/
+build_x86/
+build_arm64/
+build_wsl/
+build_arm/
+bin/
+lib/
+*.o
+*.obj
+
+# Documentation
+wiki/
+# 项目过程记录（不上传仓库）
+Project-Record/
+
+# Libraries
+*.dll
+*.lib
+*.so
+*.so.*
+*.a
+*.dylib
+
+# Executables
+*.exe
+下一步.txt
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Makefile
+*.cmake
+!CMakeLists.txt
+*.ninja
+*.ninja.d
+.vscode/
+cmake_install.cmake
+
+# Visual Studio
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+.vs/
+*.suo
+*.recipe
+*.tlog/
+*.lastbuildstate
+
+# Eclipse
+.project
+.cproject
+.settings/
+
+# CLion
+.idea/
+*.iml
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Debug symbols
+*.pdb
+*.dSYM/
+
+# Logs
+*.log
+
+# Test files
+*.test
+*.tmp
+*.temp
+
+# Node.js (frontend examples)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+.yarn
+package-lock.json
+yarn.lock
+dist/
+.cache/
+
+# TypeScript
+*.tsbuildinfo
+
+# Documentation generated files
+docs/_build/
+site/
+
+# Temporary files
+*.swp
+*.swo
+*~
+*.bak
+/releases
+/build
+
+# Local build dirs (bench/test 编译输出，含 asan/tsan 变体)
+build_bench*/
+build_p11/
+build_quic/
+
+# Debug dumps（含密钥转储等敏感调试产物，禁止上传）
+dump/
+
+# Accidental artifacts
+44333
+devnull
+
+# Python
+__pycache__/
+*.pyc
+venv_*/
+
+# Packet captures & key dumps（抓包/密钥转储，禁止上传）
+*.bin
+test/aioquic_1rtt_secrets.txt

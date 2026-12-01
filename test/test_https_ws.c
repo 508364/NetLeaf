@@ -1,0 +1,222 @@
+/*
+ * test_https_ws.c - WSS 同端口集成测试（第206轮，方案②A）
+ *
+ * 覆盖点（HTTPS 与 WSS 共用一个 nlh_tls_server 监听端口）：
+ *   a. TLS 服务端起服（mbedtls server1 自签证书，NL_TEST_CERT_DIR 提供路径）
+ *   b. conn1：TLS 客户端 WS 升级 → 101 + Sec-WebSocket-Accept 标准值
+ *   c. conn2：同端口普通 HTTPS GET → 200（与 WSS 并存）
+ *   d. conn1：掩码 TEXT 帧 → on_message echo 回发
+ *   e. conn1：CLOSE 帧 → 服务端关闭，on_close 恰好计 1
+ *
+ * 断言约 12 项，失败即非零退出。端口 18991（避开引擎 18881-18890）。
+ */
+#define _DEFAULT_SOURCE    /* usleep / struct timespec 可见性 */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "netleaf.h"
+#include "optimize/netleaf_http.h"
+
+#ifdef _WIN32
+    #include <windows.h>
+#else
+    #include <unistd.h>
+#endif
+
+#ifndef NL_HTTPS_ENABLE
+#define NL_HTTPS_ENABLE
+#endif
+
+static int g_total = 0;
+static int g_pass  = 0;
+
+static void expect(const char* what, int ok) {
+    g_total++;
+    if (ok) {
+        g_pass++;
+        printf("  PASS: %s\n", what);
+    } else {
+        printf("  FAIL: %s\n", what);
+    }
+}
+
+#ifdef _WIN32
+static void msleep(int ms) { Sleep((DWORD)ms); }
+#else
+static void msleep(int ms) { usleep((useconds_t)ms * 1000u); }
+#endif
+
+/* ---------------- 服务端回调 ---------------- */
+
+/* 普通 HTTPS GET handler */
+static void tls_http_handler(const nl_http_request_t* req,
+                             nl_http_response_t* resp, void* user_data) {
+    (void)req; (void)user_data;
+    nlh_resp_status(resp, 200);
+    nlh_resp_header(resp, "Content-Type", "text/plain");
+    nlh_resp_body(resp, "tls-hello", 9);
+}
+
+/* WSS echo：TEXT/BINARY 原样回发 */
+static void ws_on_msg(void* conn, const void* data, size_t len, int opcode,
+                      void* user_data) {
+    (void)user_data;
+    if (opcode == 1 || opcode == 2)
+        (void)nlh_tls_ws_send(conn, data, len, opcode);
+}
+
+static volatile int g_close_count = 0;
+static void ws_on_close(void* conn, void* user_data) {
+    (void)conn; (void)user_data;
+    g_close_count++;
+}
+
+/* ---------------- 测试辅助 ---------------- */
+
+/* 客户端掩码帧构造（消息 <125 字节） */
+static int build_masked_text(char* out, int cap, const char* msg) {
+    size_t mlen = strlen(msg);
+    if (cap < (int)(6 + mlen)) return -1;
+    out[0] = (char)0x81;
+    out[1] = (char)(0x80 | (mlen & 0x7F));
+    {
+        unsigned char mask[4] = { 0xA1, 0xB2, 0xC3, 0xD4 };
+        memcpy(out + 2, mask, 4);
+        for (size_t i = 0; i < mlen; i++)
+            out[6 + i] = (char)((unsigned char)msg[i] ^ mask[i % 4]);
+    }
+    return (int)(6 + mlen);
+}
+
+static int build_masked_close(char* out, int cap) {
+    if (cap < 6) return -1;
+    out[0] = (char)0x88;
+    out[1] = (char)0x80;
+    memset(out + 2, 0, 4);
+    return 6;
+}
+
+/* 循环读直到缓冲含 needle 或对端关/超限（防御 TLS 分片） */
+static int read_until(nl_http_client_t* c, char* buf, int cap,
+                      const char* needle) {
+    int total = 0;
+    while (total < cap - 1) {
+        int n = nlh_client_read(c, buf + total, (size_t)(cap - 1 - total));
+        if (n <= 0) break;
+        total += n;
+        buf[total] = '\0';
+        if (needle && strstr(buf, needle)) break;
+    }
+    return total;
+}
+
+int main(void) {
+    /* 固定端口无回退：被占用即起服失败。本测试与 test_linkagg_pull（原同用
+     * 18991，已改 18960）错开；若仍被外部进程占用则顺延 5 个端口重试。 */
+    int base_port = 18991;
+    int port = 0;
+    char cert[512], key[512];
+    snprintf(cert, sizeof(cert), "%s/server1.crt", NL_TEST_CERT_DIR);
+    snprintf(key, sizeof(key), "%s/server1.key", NL_TEST_CERT_DIR);
+
+#ifdef _WIN32
+    {   /* 本测试不经过引擎，需自行初始化 Winsock */
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            printf("FAIL: WSAStartup\n");
+            return 1;
+        }
+    }
+#endif
+
+    /* a. TLS 服务端起服 */
+    nl_http_tls_server_cfg_t scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.cert_file = cert;
+    scfg.key_file = key;
+    nlh_tls_server_t* srv = NULL;
+    for (int i = 0; i < 5 && !srv; i++) {
+        port = base_port + i;
+        srv = nlh_tls_server_create(port, &scfg);
+    }
+    expect("TLS 服务端创建", srv != NULL);
+    if (!srv) return 1;
+    printf("=== WSS 同端口测试（HTTPS + WSS = %d）===\n", port);
+    nlh_tls_server_set_handler(srv, tls_http_handler, NULL);
+    nlh_tls_server_set_ws_handler(srv, ws_on_msg, ws_on_close, NULL);
+    expect("TLS 服务端启动", nlh_tls_server_start(srv) == 0);
+    msleep(100);
+
+    /* b. conn1：WS 升级 */
+    nl_http_tls_client_cfg_t ccfg;
+    memset(&ccfg, 0, sizeof(ccfg));   /* verify=0：自签不校验 */
+    nl_http_client_t* c1 = nlh_client_connect("127.0.0.1", port, &ccfg);
+    expect("TLS 客户端连接", c1 != NULL);
+    if (c1) {
+        const char* up = "GET /ws HTTP/1.1\r\nHost: t\r\n"
+                         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 13\r\n\r\n";
+        char buf[4096];
+        expect("升级请求发送",
+               nlh_client_write(c1, up, strlen(up)) == 0);
+        int n = read_until(c1, buf, sizeof(buf), "\r\n\r\n");
+        expect("101 Switching Protocols",
+               n > 0 && strncmp(buf, "HTTP/1.1 101", 12) == 0);
+        expect("Sec-WebSocket-Accept 标准值",
+               n > 0 && strstr(buf,
+                   "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != NULL);
+
+        /* d. 掩码 TEXT 帧 → echo */
+        char frame[128];
+        int flen = build_masked_text(frame, sizeof(frame), "wss-echo");
+        expect("TEXT 帧发送", flen > 0 && nlh_client_write(c1, frame, (size_t)flen) == 0);
+        memset(buf, 0, sizeof(buf));
+        n = 0;
+        {
+            int guard = 0;
+            while (n < 10 && guard++ < 50) {     /* 读到完整小帧（2 头 + 8 载荷） */
+                int r = nlh_client_read(c1, buf + n, sizeof(buf) - 1 - n);
+                if (r <= 0) break;
+                n += r;
+                msleep(10);
+            }
+        }
+        expect("echo 帧到达", n >= 10);
+        expect("echo opcode=TEXT", n >= 1 && (unsigned char)buf[0] == 0x81);
+        expect("echo 载荷一致", n >= 10 && memcmp(buf + 2, "wss-echo", 8) == 0);
+
+        /* e. CLOSE → 服务端关 + on_close 计 1 */
+        int clen = build_masked_close(frame, sizeof(frame));
+        expect("CLOSE 帧发送",
+               clen > 0 && nlh_client_write(c1, frame, (size_t)clen) == 0);
+        (void)nlh_client_read(c1, buf, sizeof(buf) - 1);   /* 可能收到回帧或 EOF */
+        (void)nlh_client_read(c1, buf, sizeof(buf) - 1);   /* 再读确认断开 */
+        expect("on_close 恰好 1 次", g_close_count == 1);
+        nlh_client_close(c1);
+    }
+
+    /* c. conn2：同端口普通 HTTPS（与 WSS 并存） */
+    nl_http_client_t* c2 = nlh_client_connect("127.0.0.1", port, &ccfg);
+    expect("HTTPS 并存连接", c2 != NULL);
+    if (c2) {
+        char resp[2048];
+        size_t blen = 0;
+        int rc = nlh_client_request(c2, "GET", "/", NULL, 0,
+                                    resp, sizeof(resp), &blen);
+        expect("普通 HTTPS 请求成功", rc == 200);
+        expect("HTTPS 响应 200", rc == 200 && strstr(resp, "200") != NULL);
+        expect("HTTPS body 正确",
+               rc == 200 && blen > 0 && memcmp(resp + nlh_resp_body_offset(resp, strlen(resp)),
+                                             "tls-hello", 9) == 0);
+        nlh_client_close(c2);
+    }
+
+    nlh_tls_server_stop(srv);
+    nlh_tls_server_destroy(srv);
+
+    printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
+           g_pass == g_total ? "汇总: PASS" : "汇总: FAIL",
+           g_total, g_pass, g_total - g_pass);
+    return g_pass == g_total ? 0 : 1;
+}

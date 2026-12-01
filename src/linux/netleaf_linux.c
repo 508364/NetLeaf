@@ -1,0 +1,7528 @@
+#define _GNU_SOURCE
+#include <sys/epoll.h>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/sendfile.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <string.h>
+#include <strings.h>   /* 第205轮 CONNECT：strcasecmp（白名单 host 不区分大小写比较） */
+#include <stdlib.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <time.h>
+#include <ctype.h>
+#include <limits.h>
+
+#include "../include/netleaf.h"
+#include "../include/nl_util.h"
+#include "../common/nl_proxy_core.h"
+#include "../common/nl_uri.h"
+#include "../common/nl_filesrv.h"
+#include "../common/nl_px_pool.h"
+#include "../common/nl_px_io.h"
+#include "../common/nl_px_h2.h"
+#include "../common/nl_px_local.h"
+#include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
+
+#define MAX_EVENTS 1024
+#define BUFFER_SIZE 8192
+#define MAX_CLIENTS 65535
+#define DEFAULT_CONCURRENCY 4
+/* 高压场景：Web 服务（含反向代理）worker 池默认值。比裸 socket 服务的
+ * DEFAULT_CONCURRENCY(4) 更高，让代理/静态并发不被 4 线程封顶。
+ * 受 MAX_CONCURRENCY(workers 数组容量) 约束，超出自动截断。 */
+#define WEB_WORKER_DEFAULT 16
+#define MAX_CONCURRENCY 64
+#define MAX_WORKER_QUEUE 1024
+/* 高可用：legacy 路径连接数上限。原本无 cap，每个 accept 的 fd 都直接进
+ * epoll，连接洪泛下会持续耗 fd 直至 RLIMIT_NOFILE，epoll_ctl/accept
+ * 相继失败形成资源耗尽。可用 -D 覆盖。 */
+#ifndef NL_SERVER_MAX_CONNECTIONS
+#define NL_SERVER_MAX_CONNECTIONS 4096
+#endif
+
+/* ---- 第188轮：Web 引擎实例自动伸缩（auto 模式，engine_threads_cfg<=0）----
+ * 高负载自动增实例、持续空闲自动减实例，区间 [NL_ENGINE_MIN_INSTANCES,
+ * min(逻辑核数, NL_ENGINE_MAX_INSTANCES)]；显式 nl_web_set_engine_threads(n)
+ * 仍为固定实例数，不参与伸缩。 */
+#define NL_ENGINE_MIN_INSTANCES      1      // 下限（engine 0 永不退役）
+#define NL_ENGINE_MAX_INSTANCES      32     // 自动模式实例数硬上限
+#define NL_ENGINE_SCALE_SAMPLE_MS    100    // 负载采样周期（监督线程睡眠粒度）
+#define NL_ENGINE_SCALE_COOLDOWN_MS  3000   // 两次缩容动作最小间隔（防抖）
+#define NL_ENGINE_SCALE_DOWN_TICKS   100    // 100ms 采样点 ×100 = 连续空闲 10s 才缩容
+#define NL_ENGINE_SCALE_UP_PER_CONN  16     // 每实例平均活跃连接 ≥16 → 扩容
+#define NL_ENGINE_SCALE_DOWN_PER_CONN 2     // 每实例平均活跃连接 ≤2 → 计入缩容
+#define NL_ENGINE_DRAIN_MS           10000  // 退役实例排空超时兜底
+
+struct nl_server {
+    int fd;
+    int epoll_fd;
+    int port;
+    nl_protocol_t protocol;
+    nl_request_handler handler;
+    nl_udp_message_handler udp_handler;
+    nl_udp_message_handler_v2 udp_handler_v2;
+    void* user_data;
+    volatile int running;
+    pthread_t thread_id;
+    struct epoll_event events[MAX_EVENTS];
+    int concurrency;
+    int num_workers;
+    /* 高可用：legacy 路径活跃连接数（观测用，不参与准入判断）。
+     * accept→注册成功后 ++，所有关闭路径配对 --。 */
+    int active_count;
+    pthread_t* workers;
+    int* queue;
+    int queue_head;
+    int queue_tail;
+    int queue_count;
+    int queue_max;
+    pthread_mutex_t queue_lock;
+    pthread_cond_t queue_not_empty;
+    pthread_cond_t queue_not_full;
+    int queue_init;
+    int pool_used;
+    /* worker 池必须经 nl_server_start_workers() 显式启用；
+     * 未启用时 TCP/HTTP/WS 由 epoll 监听线程就地处理。 */
+    int worker_pool_enabled;
+};
+
+struct nl_client {
+    int fd;
+    nl_protocol_t protocol;
+    struct sockaddr_in addr;
+    int connected;
+    char buffer[BUFFER_SIZE];
+    size_t buffer_len;
+};
+
+struct nl_config {
+    char data[4096];
+    int count;
+    pthread_mutex_t mutex;
+};
+
+struct nl_buffer {
+    char* data;
+    size_t capacity;
+    size_t length;
+    pthread_mutex_t mutex;
+};
+
+struct nl_event_loop {
+    int epoll_fd;
+    volatile int running;
+    pthread_t thread_id;
+};
+
+/* 日志系统已下沉到 src/common/nl_logsys.c（第193轮）：
+ * 级别状态、格式化输出（毫秒时间戳+线程ID）、callback 分发、
+ * debug 模式、文件落盘/轮转统一由平台无关实现提供，
+ * 本文件的业务日志调用点直接使用 nl_log*()。 */
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int set_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+}
+
+static int set_reuseaddr(int fd) {
+    int opt = 1;
+    return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+}
+
+static int set_reuseport(int fd) {
+#ifdef SO_REUSEPORT
+    int opt = 1;
+    return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+static int set_tcp_nodelay(int fd, int enable) {
+    int opt = enable ? 1 : 0;
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+}
+
+static int set_tcp_keepalive(int fd, int enable, int idle, int interval, int count) {
+    int opt = enable ? 1 : 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) == -1) {
+        return -1;
+    }
+    if (enable) {
+        if (idle > 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        }
+        if (interval > 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+        }
+        if (count > 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+        }
+    }
+    return 0;
+}
+
+static int set_buffer_sizes(int fd, int sndbuf, int rcvbuf) {
+    if (sndbuf > 0) {
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    }
+    if (rcvbuf > 0) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    }
+    return 0;
+}
+
+static int set_broadcast(int fd, int enable) {
+    int opt = enable ? 1 : 0;
+    return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+}
+
+/* legacy 请求解析返回码：0=完整可处理；1=头未收齐（继续等）；
+ * 2=头已齐但 body 未收齐（继续等）；-1=非法（dup-CL 冲突/非法 CL/chunked/坏首行）。 */
+#define NL_PARSE_INCOMPLETE_HDR  1
+#define NL_PARSE_INCOMPLETE_BODY 2
+#define NL_PARSE_BAD            (-1)
+
+static int parse_http_request(const char* data, size_t len,
+                              char* path, size_t path_size,
+                              nl_http_method_t* method,
+                              const char** body, size_t* body_size) {
+    if (!data || len == 0) return NL_PARSE_INCOMPLETE_HDR;
+
+    // Find end of headers (double CRLF)
+    const char* header_end = memmem(data, len, "\r\n\r\n", 4);
+    size_t sep = 4;
+    if (!header_end) {
+        header_end = memmem(data, len, "\n\n", 2);
+        sep = 2;
+    }
+    /* 半截头不再当完整请求处理（原实现找不到分隔符时以 data+len 兜底，
+     * 静默/半截连接会立即被误解析并响应，A4 的根源之一）。 */
+    if (!header_end) return NL_PARSE_INCOMPLETE_HDR;
+
+    // Parse first line: METHOD PATH VERSION
+    // 只复制首行而非整个头部，且优先用栈缓冲：消除每请求一次 malloc + 全头部 memcpy
+    size_t header_len = (size_t)(header_end - data);
+    size_t line_len = 0;
+    while (line_len < header_len && data[line_len] != '\n') line_len++;
+    if (line_len > 0 && data[line_len - 1] == '\r') line_len--;
+    char stack_line[256];
+    char* line;
+    if (line_len < sizeof(stack_line)) {
+        line = stack_line;
+    } else {
+        line = (char*)malloc(line_len + 1);
+        if (!line) return NL_PARSE_BAD;
+    }
+    memcpy(line, data, line_len);
+    line[line_len] = '\0';
+
+    char* space1 = strchr(line, ' ');
+    char* space2 = space1 ? strchr(space1 + 1, ' ') : NULL;
+
+    int rc = NL_PARSE_INCOMPLETE_BODY;
+    if (space1 && space2) {
+        *space1 = '\0';
+        *space2 = '\0';
+
+        // Parse method
+        if (strncmp(line, "GET", 3) == 0) *method = NL_METHOD_GET;
+        else if (strncmp(line, "POST", 4) == 0) *method = NL_METHOD_POST;
+        else if (strncmp(line, "PUT", 3) == 0) *method = NL_METHOD_PUT;
+        else if (strncmp(line, "DELETE", 6) == 0) *method = NL_METHOD_DELETE;
+        else *method = NL_METHOD_GET;
+
+        // Parse path
+        strncpy(path, space1 + 1, path_size - 1);
+        path[path_size - 1] = '\0';
+
+        /* Content-Length / chunked 判定复用公共层（A7 dup-CL 冲突、A8 chunked、
+         * A9 非法 CL 在此统一返回 NL_PARSE_BAD → 调用方 400，而非照常 200）。 */
+        const char* line_nl = memchr(data, '\n', header_len);   /* 头区 = 首行之后到空行 */
+        const char* hdrs = line_nl ? line_nl + 1 : (const char*)header_end;
+        size_t hdrs_len = (size_t)(header_end - hdrs);
+        long long cl = nl_px_req_content_length(hdrs, hdrs_len);
+        if (cl < 0) {
+            rc = NL_PARSE_BAD;
+        } else {
+            // Body starts after headers
+            size_t body_start = (size_t)(header_end - data) + sep; // skip \r\n\r\n
+            if (len - body_start < (size_t)cl) {
+                rc = NL_PARSE_INCOMPLETE_BODY;   // body 未收齐：继续等（不再提前响应）
+            } else {
+                *body_size = (size_t)cl;         // 只取 CL 长度（多余字节按管道化丢弃，与既有一致）
+                *body = cl > 0 ? data + body_start : NULL;
+                rc = 0;
+            }
+        }
+    } else {
+        /* 头已收齐但请求行无两个空格 → 非法（原实现静默按 GET 空 body 处理） */
+        *method = NL_METHOD_GET;
+        *body_size = 0;
+        *body = NULL;
+        rc = NL_PARSE_BAD;
+    }
+
+    if (line != stack_line) free(line);
+    return rc;
+}
+
+/* legacy keep-alive 判定：请求行为 HTTP/1.1 且头区 Connection 不含 close → 持久
+ * （HTTP/1.0 与未知版本不复用，与原固定关闭语义一致）。粗扫描，忽略大小写。 */
+static int legacy_req_keepalive(nl_buffer_t* req) {
+    const char* d = req->data;
+    size_t dl = nl_buffer_size(req);
+    if (!d || dl < 12) return 0;
+    const char* nl = memchr(d, '\n', dl);
+    if (!nl) return 0;
+    int v11 = 0;
+    for (const char* p = d; p + 8 <= nl + 1; p++)
+        if (memcmp(p, "HTTP/1.1", 8) == 0) { v11 = 1; break; }
+    if (!v11) return 0;
+    const char* he = memmem(d, dl, "\r\n\r\n", 4);
+    size_t hend = he ? (size_t)(he - d) : dl;
+    for (size_t i = 0; i + 10 < hend; i++) {
+        int m = 1;
+        for (int k = 0; k < 10; k++) {
+            char c = d[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection"[k]) { m = 0; break; }
+        }
+        if (!m) continue;
+        size_t j = i + 10;
+        while (j < hend && d[j] != '\n' && d[j] != ':') j++;
+        if (j < hend && d[j] == ':') {
+            j++;
+            size_t eol = j;
+            while (eol < hend && d[eol] != '\n') eol++;
+            for (size_t t = j; t + 5 <= eol; t++) {
+                int cm = 1;
+                for (int k = 0; k < 5; k++) {
+                    char c = d[t + k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c != "close"[k]) { cm = 0; break; }
+                }
+                if (cm) return 0;
+            }
+        }
+        i = (j > i) ? j : i + 1;
+    }
+    return 1;
+}
+
+/* 响应头前 512 字节是否声明 Connection: close（忽略大小写） */
+static int legacy_resp_declares_close(const char* r, size_t n) {
+    size_t lim = n < 512 ? n : 512;
+    for (size_t i = 0; i + 19 <= lim; i++) {
+        int m = 1;
+        for (int k = 0; k < 19; k++) {
+            char c = r[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection: close"[k]) { m = 0; break; }
+        }
+        if (m) return 1;
+    }
+    return 0;
+}
+
+/* ---- A4：legacy 单线程路径静默连接空闲踢除（30s，与 worker 路径 poll 超时一致）----
+ * 静默连接（建立后不发任何数据）原先永久挂在 epfd 中，无任何超时回收。 */
+/* 空闲表容量必须 >= 准入上限。原为固定 1024 < NL_SERVER_MAX_CONNECTIONS(4096)：
+ * 表满时 legacy_idle_touch 静默丢弃，该连接永远不进 sweep、active_count 永不回收，
+ * 持续累积到上限后新连接全被拒，只有客户端主动断开才恢复（准入永久封顶）。 */
+#define LEGACY_IDLE_LIMIT NL_SERVER_MAX_CONNECTIONS
+#define LEGACY_IDLE_MS    30000
+typedef struct { int fd_p1; int64_t ms; } legacy_idle_ent_t;
+static __thread legacy_idle_ent_t g_legacy_idle[LEGACY_IDLE_LIMIT];  /* fd_p1=fd+1，0=空槽（GNU 扩展避开 -Wpedantic 对 C99 _Thread_local 的告警） */
+
+static int64_t legacy_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void legacy_idle_touch(int fd) {
+    int64_t now = legacy_now_ms();
+    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
+        if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].ms = now; return; }
+        if (g_legacy_idle[i].fd_p1 == 0) { g_legacy_idle[i].fd_p1 = fd + 1; g_legacy_idle[i].ms = now; return; }
+    }
+}
+static void legacy_idle_del(int fd) {
+    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
+        if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].fd_p1 = 0; return; }
+}
+/* 每轮 epoll_wait（100ms）后调用：踢掉超时未活动的静默连接 */
+static void legacy_idle_sweep(nl_server_t* server) {
+    int64_t now = legacy_now_ms();
+    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
+        int cfd = g_legacy_idle[i].fd_p1;
+        if (cfd > 0 && now - g_legacy_idle[i].ms > LEGACY_IDLE_MS) {
+            epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, cfd - 1, NULL);
+            close(cfd - 1);
+            if (server->active_count) server->active_count--;   /* 观测计数配对递减 */
+            g_legacy_idle[i].fd_p1 = 0;
+        }
+    }
+}
+
+static void* listener_thread(void* arg) {
+    nl_server_t* server = (nl_server_t*)arg;
+    // 第205轮性能：legacy 单线程路径的请求缓冲线程本地复用（仅 EPOLLIN 分支用）。
+    nl_buffer_t* legacy_req = NULL;
+
+#if !defined(_WIN32)
+    // A1：half-open 对端首帧 write 即触发 SIGPIPE 杀死进程，全局忽略
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    /* 高可用：监听循环的致命错误不应直接判死刑。
+     * 原实现任何非 EINTR 错误都 break——高负载内存压力下的 ENOMEM、
+     * 资源紧张下的 EBUSY/EAGAIN 都会让监听线程静默退出，而
+     * server->running 仍为 1：accept 停止、超时扫描停摆，
+     * 服务看似存活实则已死（半死状态，最难排查）。 */
+    int epoll_consecutive_err = 0;
+    while (server->running) {
+        /* A4：空闲踢除必须在 epoll_wait **之前**。原实现放在 epoll_wait 之后、
+         * 处理本轮 events 之前，于是 sweep 关闭的 fd 可能同时还在本批 events 里：
+         * 随后事件分支会对已关闭的 fd 再递减一次 active_count、再 close 一次；
+         * 若该 fd 号在同轮 accept 中已被新连接复用，还会 read/close 到新连接上。
+         * 放在 wait 之前，被踢的 fd 已从 epoll 摘除，不会再进入本批 events。 */
+        legacy_idle_sweep(server);
+
+        int nfds = epoll_wait(server->epoll_fd, server->events, MAX_EVENTS, 100);
+        if (nfds == -1) {
+            if (errno == EINTR) continue;
+            /* 瞬时错误：退避 10ms 后重试，不终止服务 */
+            if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == EBUSY || errno == ENOBUFS) {
+                struct timespec backoff = {0, 10 * 1000 * 1000};
+                nanosleep(&backoff, NULL);
+                if (++epoll_consecutive_err % 100 == 0) {
+                    nl_log(NL_LOG_WARN, "Linux: epoll_wait() 持续瞬时失败(%d次): %s — 服务继续运行",
+                           epoll_consecutive_err, strerror(errno));
+                }
+                continue;
+            }
+            /* 真·致命（EBADF/EINVAL 等）：连续失败到阈值才放弃，
+             * 期间仍重试，避免单次瞬态异常打死服务 */
+            nl_log(NL_LOG_ERROR, "Linux: epoll_wait() failed: %s (连续第%d次)",
+                   strerror(errno), epoll_consecutive_err + 1);
+            if (++epoll_consecutive_err < 50) continue;
+            nl_log(NL_LOG_ERROR, "Linux: 监听线程连续 %d 次致命错误，停止服务", epoll_consecutive_err);
+            server->running = 0;   /* 置 0 让上层感知，避免半死状态 */
+            break;
+        }
+        epoll_consecutive_err = 0;
+
+        for (int i = 0; i < nfds; i++) {
+            int fd = server->events[i].data.fd;
+            
+            if (fd == server->fd) {
+                if (server->protocol == NL_PROTO_UDP) {
+                    // 没设 handler 的 UDP server 直接跳过本轮事件；epoll_wait 会自然睡眠。
+                    if (!server->udp_handler && !server->udp_handler_v2) continue;
+                    char buf[BUFFER_SIZE];
+                    struct sockaddr_in addr;
+                    socklen_t addr_len = sizeof(addr);
+                    // BUG-ARCH-003: EPOLLET edge-triggered 下必须把非阻塞 socket
+                    // 上排队的 datagram 全部收完，否则积压包会被静默丢弃。
+                    // 循环 recvfrom 直到 EAGAIN/EWOULDBLOCK（无更多数据）。
+                    for (;;) {
+                        addr_len = sizeof(addr);
+                        ssize_t len = recvfrom(fd, buf, BUFFER_SIZE, 0,
+                                              (struct sockaddr*)&addr, &addr_len);
+                        if (len < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            if (errno == EINTR) continue;
+                            nl_log(NL_LOG_ERROR, "Linux: UDP recvfrom failed: %s", strerror(errno));
+                            break;
+                        }
+                        /* 零长 UDP 报文是合法数据报：原实现 break 会退出排空循环，
+                         * EPOLLET 下同批后续报文滞留到下一个包到达才被读（无则丢）。 */
+                        if (len == 0) continue;
+                        int peer_port = ntohs(addr.sin_port);
+                        if (server->udp_handler_v2) {
+                            /* inet_ntop 每包约上百纳秒，仅 v2 handler 需要
+                             * 对端字符串时才做——v1 handler 下原本白算（第4b轮） */
+                            char addr_str[INET_ADDRSTRLEN];
+                            inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
+                            server->udp_handler_v2(buf, (size_t)len,
+                                                   addr_str, peer_port,
+                                                   server->user_data);
+                        } else {
+                            server->udp_handler(buf, (size_t)len, server->user_data);
+                        }
+                    }
+                } else if (server->pool_used) {
+                    // Dispatch to worker pool
+                    while (server->running) {
+                        struct sockaddr_in client_addr;
+                        socklen_t client_len = sizeof(client_addr);
+                        int client_fd = accept(fd, (struct sockaddr*)&client_addr, &client_len);
+                        if (client_fd == -1) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+                                break;
+                            }
+                            if (errno != EINTR) {
+                                nl_log(NL_LOG_ERROR, "Linux: accept() failed: %s", strerror(errno));
+                            }
+                            break;
+                        }
+                        set_blocking(client_fd);
+                        // 第205轮性能：accept 后新连接默认启用 Nagle，小响应包会
+                        // 与未发完的请求 ACK 粘连引入约 40ms 延迟；nl_server 通用
+                        // 路径统一关闭 Nagle（与 Windows AcceptEx 完成处语义对齐）。
+                        set_tcp_nodelay(client_fd, 1);
+                        /* 准入上限同样适用于 worker 池路径（原实现只在 legacy 单线程
+                         * 路径判断，启用 worker_pool 时上限完全失效）。入队前拒绝，
+                         * 不占队列槽、不入池，靠 TCP backlog 自然背压。 */
+                        if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
+                            static unsigned long reject_log_pool = 0;
+                            if ((++reject_log_pool % 1000) == 1) {
+                                nl_log(NL_LOG_WARN, "Linux: 连接数达上限 %d，拒绝新连接（累计 %lu）",
+                                       NL_SERVER_MAX_CONNECTIONS, reject_log_pool);
+                            }
+                            close(client_fd);
+                            continue;
+                        }
+                        pthread_mutex_lock(&server->queue_lock);
+                        while (server->queue_count == server->queue_max && server->running) {
+                            pthread_cond_wait(&server->queue_not_full, &server->queue_lock);
+                        }
+                        if (!server->running) {
+                            pthread_mutex_unlock(&server->queue_lock);
+                            close(client_fd);
+                            break;
+                        }
+                        server->active_count++;   /* 与 worker 结束时的递减配对 */
+                        server->queue[server->queue_tail] = client_fd;
+                        server->queue_tail = (server->queue_tail + 1) % server->queue_max;
+                        server->queue_count++;
+                        pthread_cond_signal(&server->queue_not_empty);
+                        pthread_mutex_unlock(&server->queue_lock);
+                    }
+                } else {
+                    // Legacy single-thread path
+                    // listen fd 是 EPOLLET：必须循环 accept 排空 backlog，
+                    // 只 accept 一次的话已排队的连接不会再触发边沿事件，
+                    // 一连接一请求压测下大量连接卡死在 backlog（成功数极低）。
+                    for (;;) {
+                        struct sockaddr_in client_addr;
+                        socklen_t client_len = sizeof(client_addr);
+                        int client_fd = accept(fd, (struct sockaddr*)&client_addr, &client_len);
+                        if (client_fd == -1) {
+                            if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                                errno != ECONNABORTED && errno != EINTR) {
+                                nl_log(NL_LOG_ERROR, "Linux: accept() failed: %s", strerror(errno));
+                            }
+                            break;
+                        }
+                        set_nonblocking(client_fd);
+                        // 第205轮性能：legacy 单线程路径同样关闭 Nagle（同 worker 池路径）。
+                        set_tcp_nodelay(client_fd, 1);
+                        /* 达到上限：立即拒绝，不占 fd、不入事件队列，
+                         * 靠 TCP backlog 自然背压（第4b轮） */
+                        if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
+                            static unsigned long reject_log = 0;
+                            if ((++reject_log % 1000) == 1) {
+                                nl_log(NL_LOG_WARN, "Linux: 连接数达上限 %d，拒绝新连接（累计 %lu）",
+                                       NL_SERVER_MAX_CONNECTIONS, reject_log);
+                            }
+                            close(client_fd);
+                            continue;
+                        }
+                        struct epoll_event ev;
+                        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLET;
+                        ev.data.fd = client_fd;
+                        /* 高负载下 fd/事件资源耗尽时 epoll_ctl 会失败。
+                         * 原实现忽略返回值：该 fd 既不进 epoll 也不会被读，
+                         * 永远挂在那直到对端超时——连接悬挂 + fd 泄漏。 */
+                        if (epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev) == -1) {
+                            nl_log(NL_LOG_WARN, "Linux: epoll_ctl(ADD) 失败，拒绝连接: %s", strerror(errno));
+                            close(client_fd);
+                            continue;
+                        }
+                        server->active_count++;   /* 仅观测：不参与准入判断 */
+                        /* A4：登记空闲时间戳；新连接到来时清掉复用缓冲的上一连接残留 */
+                        legacy_idle_touch(client_fd);
+                        if (legacy_req) nl_buffer_clear(legacy_req);
+                    }
+                }
+            } else {
+                // Legacy single-thread path: handle data events
+                if (server->events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+                    int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                    if (ret == -1 && errno != EBADF) {
+                        nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on hangup fd %d failed: %s", fd, strerror(errno));
+                    }
+                    legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
+                    close(fd);
+                    if (legacy_req) nl_buffer_clear(legacy_req);
+                    continue;
+                }
+
+                if (server->handler && (server->events[i].events & EPOLLIN)) {
+                    // 第205轮性能：请求缓冲线程本地复用 —— listener 线程内单线程
+                    // 顺序处理事件，入口清空等价于旧的每事件 nl_buffer_create，
+                    // 消除每连接 calloc+malloc+mutex init/destroy。
+                    // 语义不变：容量同为 BUFFER_SIZE，写满截断行为一致；分配失败时
+                    // nl_buffer_write/size 对 NULL 安全（写丢弃、size=0），与旧一致。
+                    if (!legacy_req) legacy_req = nl_buffer_create(BUFFER_SIZE);
+                    nl_buffer_t* req = legacy_req;
+                    /* 入口不再清缓冲：半截头/半截 body 必须保留等下一次 EPOLLIN
+                     * 追加（原入口即清，配合旧的"半截当完整"解析造成 A4 误响应）；
+                     * 跨连接残留由 accept 处的 clear 兜底。 */
+
+                    char buf[BUFFER_SIZE];
+                    int done = 0;
+                    int peer_closed = 0;   /* 对端 FIN：缓冲里可能已有完整请求，先处理再关 */
+                    int fd_alive = 1;      /* 读出错路径会自行关闭 fd，置 0 阻断后续处理 */
+                    while (!done) {
+                        ssize_t n = read(fd, buf, BUFFER_SIZE);
+                        if (n > 0) {
+                            nl_buffer_write(req, buf, (size_t)n);
+                            legacy_idle_touch(fd);   /* A4：收到数据刷新空闲时间戳 */
+                        } else if (n == 0) {
+                            /* 对端关闭写侧。原实现立即清缓冲+close，若请求此时已收齐
+                             * 就永远不会被响应。改为只标记，跳出读循环后由下方解析
+                             * 决定：完整则先回响应，半截才丢弃。 */
+                            peer_closed = 1;
+                            done = 1;
+                        } else if (n < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                done = 1;
+                            } else {
+                                int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                                if (ret == -1 && errno != EBADF) {
+                                    nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) failed for fd %d: %s", fd, strerror(errno));
+                                }
+                                legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
+                                if (req) nl_buffer_clear(req);
+                                close(fd);
+                                fd_alive = 0;
+                                done = 1;
+                            }
+                        }
+                    }
+
+                    if (fd_alive && nl_buffer_size(req) > 0) {
+                        char path[1024] = {0};
+                        nl_http_method_t method = NL_METHOD_GET;
+                        const char* body = NULL;
+                        size_t body_size = 0;
+
+                        int prc = parse_http_request(req->data, nl_buffer_size(req),
+                                                     path, sizeof(path), &method, &body, &body_size);
+                        if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
+                            /* 未收齐：保留缓冲等下一次 EPOLLIN 追加，静默由 idle 扫描兜底（A4）。
+                             * 但对端已 FIN，不会再有数据 → 半截请求只能丢弃并回收 fd。 */
+                            if (peer_closed) {
+                                int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                                if (ret == -1 && errno != EBADF) {
+                                    nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on half-request failed for fd %d: %s", fd, strerror(errno));
+                                }
+                                legacy_idle_del(fd); if (server->active_count) server->active_count--;
+                                nl_buffer_clear(req);
+                                close(fd);
+                            }
+                        } else if (prc == NL_PARSE_BAD) {
+                            /* 非法请求（A7/A8/A9）：400 后关闭，不再当 GET 照常 200 */
+                            const char* bad =
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
+                                "Connection: close\r\n\r\n";
+                            if (write(fd, bad, strlen(bad)) < 0) { /* best-effort */ }
+                            int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                            if (ret == -1 && errno != EBADF) {
+                                nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) after bad request failed for fd %d: %s", fd, strerror(errno));
+                            }
+                            legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
+                            nl_buffer_clear(req);
+                            close(fd);
+                        } else {
+                        char* response = NULL;
+                        size_t response_len = 0;
+
+                        server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+
+                        // BUG-002: 契约要求 *response 必须堆分配（malloc/calloc/realloc）。
+                        // 服务端在此处 free(response)：若 handler 传字符串字面量/静态数组
+                        // 会触发 free(): invalid pointer。无响应时 handler 须置 *response = NULL。
+                        int close_conn = 1;
+                        if (response && response_len > 0) {
+                            if (write(fd, response, response_len) < 0) { /* best-effort */ }
+                            /* legacy keep-alive：请求为 HTTP/1.1 且无 Connection: close、
+                             * 响应也未声明 close → 复用连接（原实现固定响应后关闭）。
+                             * 对端已 FIN 时无法复用，必须关。 */
+                            close_conn = peer_closed ||
+                                         !legacy_req_keepalive(req) ||
+                                         legacy_resp_declares_close(response, response_len);
+                            free(response);
+                        }
+
+                        if (close_conn) {
+                            int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                            if (ret == -1 && errno != EBADF) {
+                                nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) after write failed for fd %d: %s", fd, strerror(errno));
+                            }
+                            legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
+                            nl_buffer_clear(req);
+                            close(fd);
+                        } else {
+                            nl_buffer_clear(req);   /* 复用：本请求已消费，等下一请求 */
+                        }
+                        }
+                    }
+                    else if (fd_alive && peer_closed) {
+                        /* 对端 FIN 且缓冲为空：回收 fd（原实现此分支只清缓冲，
+                         * 连接会一直挂在 epoll 里直到 idle 扫描超时） */
+                        int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                        if (ret == -1 && errno != EBADF) {
+                            nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on peer-closed fd %d: %s", fd, strerror(errno));
+                        }
+                        legacy_idle_del(fd); if (server->active_count) server->active_count--;
+                        nl_buffer_clear(req);
+                        close(fd);
+                    }
+                    else {
+                        nl_buffer_clear(req);   // 无数据事件：归还线程本地缓冲
+                    }
+                }
+            }
+        }
+    }
+
+    nl_buffer_destroy(legacy_req);  // 第205轮性能：线程本地复用缓冲退出时释放
+    return NULL;
+}
+
+static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* req) {
+    // 第205轮性能：请求缓冲由 worker_thread 线程级复用（每线程一个），
+    // 连接入口清空等价于旧的每连接 nl_buffer_create —— 消除每连接
+    // calloc(结构体)+malloc(BUFFER_SIZE)+mutex_init 的开销。
+    // 语义不变：容量同为 BUFFER_SIZE，nl_buffer_write 满即截断的行为一致。
+    if (!req) {
+        if (server->active_count) server->active_count--;   /* 与入队时的递增配对 */
+        close(fd);
+        return;
+    }
+    nl_buffer_clear(req);
+
+    char buf[BUFFER_SIZE];
+    // Read requests until the peer closes (supports HTTP keep-alive).
+    // poll() with a timeout avoids blocking forever on an idle socket.
+    int idle_ms = 30000;
+    while (server->running) {
+        int have_data = 0;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, idle_ms);
+        if (pr == -1) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            have_data = (nl_buffer_size(req) > 0);
+        } else if (pfd.revents & (POLLIN | POLLRDNORM)) {
+            have_data = 1;
+        }
+
+        if (have_data) {
+            ssize_t n = read(fd, buf, BUFFER_SIZE);
+            if (n > 0) {
+                nl_buffer_write(req, buf, (size_t)n);
+            } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                break;
+            }
+        }
+
+        // When data is buffered, parse and respond (keep-alive continues).
+        if (nl_buffer_size(req) > 0 && server->handler) {
+            char path[1024] = {0};
+            nl_http_method_t method = NL_METHOD_GET;
+            const char* body = NULL;
+            size_t body_size = 0;
+
+            int prc = parse_http_request(req->data, nl_buffer_size(req),
+                                         path, sizeof(path), &method, &body, &body_size);
+            if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
+                /* 未收齐：保留缓冲继续等（下轮 poll；30s 超时兜底，A4/A7/A8） */
+            } else if (prc == NL_PARSE_BAD) {
+                /* 非法请求（A7/A8/A9）：400 后关闭，不再当 GET 照常 200 */
+                const char* bad =
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+                size_t blen = strlen(bad);
+                ssize_t total = 0;
+                while (total < (ssize_t)blen) {
+                    ssize_t w = write(fd, bad + total, blen - total);
+                    if (w <= 0) break;
+                    total += w;
+                }
+                break;
+            } else {
+            char* response = NULL;
+            size_t response_len = 0;
+            server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+
+            // BUG-002: *response 必须堆分配；服务端 free(response) 前不做字面量/静态缓冲校验。
+            if (response && response_len > 0) {
+                ssize_t total = 0;
+                while (total < (ssize_t)response_len) {
+                    ssize_t w = write(fd, response + total, response_len - total);
+                    if (w <= 0) break;
+                    total += w;
+                }
+                free(response);
+            }
+            nl_buffer_clear(req);
+            }
+        }
+
+        // Stop looping when the peer closed or we idled out.
+        if (!have_data || pr == 0) break;
+    }
+
+    if (server->active_count) server->active_count--;   /* 与入队时的递增配对 */
+    close(fd);
+    // 第205轮性能：req 归 worker_thread 所有，跨连接复用，此处不再 destroy。
+}
+
+static void* worker_thread(void* arg) {
+    nl_server_t* server = (nl_server_t*)arg;
+
+#if !defined(_WIN32)
+    // A1：half-open 对端首帧 write 即触发 SIGPIPE 杀死进程，全局忽略
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    // 第205轮性能：请求缓冲线程本地复用 —— 每个 worker 线程仅创建一次，
+    // 传入 worker_handle_connection 后跨连接复用（入口 nl_buffer_clear），
+    // 消除旧实现每连接一次 nl_buffer_create/destroy（calloc+malloc+mutex init）。
+    nl_buffer_t* req = nl_buffer_create(BUFFER_SIZE);
+
+    while (server->running) {
+        int fd = -1;
+        pthread_mutex_lock(&server->queue_lock);
+        while (server->queue_count == 0 && server->running) {
+            pthread_cond_wait(&server->queue_not_empty, &server->queue_lock);
+        }
+        if (!server->running) {
+            pthread_mutex_unlock(&server->queue_lock);
+            break;
+        }
+        fd = server->queue[server->queue_head];
+        server->queue_head = (server->queue_head + 1) % server->queue_max;
+        server->queue_count--;
+        pthread_cond_signal(&server->queue_not_full);
+        pthread_mutex_unlock(&server->queue_lock);
+
+        worker_handle_connection(server, fd, req);
+    }
+
+    nl_buffer_destroy(req);
+    return NULL;
+}
+
+static void stop_worker_pool(nl_server_t* server) {
+    if (!server->pool_used) return;
+    pthread_mutex_lock(&server->queue_lock);
+    server->running = 0;
+    for (int i = 0; i < server->queue_count; i++) {
+        int fd = server->queue[server->queue_head];
+        server->queue_head = (server->queue_head + 1) % server->queue_max;
+        if (fd > 0) {
+            if (server->active_count) server->active_count--;   /* 入队时已递增，此处配对 */
+            close(fd);
+        }
+    }
+    server->queue_count = 0;
+    pthread_cond_broadcast(&server->queue_not_empty);
+    pthread_cond_broadcast(&server->queue_not_full);
+    pthread_mutex_unlock(&server->queue_lock);
+    for (int i = 0; i < server->num_workers; i++) {
+        pthread_join(server->workers[i], NULL);
+    }
+    pthread_cond_destroy(&server->queue_not_empty);
+    pthread_cond_destroy(&server->queue_not_full);
+    pthread_mutex_destroy(&server->queue_lock);
+    free(server->queue);
+    free(server->workers);
+    server->queue = NULL;
+    server->workers = NULL;
+    server->num_workers = 0;
+    server->pool_used = 0;
+}
+
+static void cleanup_start_failure(nl_server_t* server) {
+    stop_worker_pool(server);
+}
+
+int nl_server_start(nl_server_t* server) {
+    if (!server) return NL_EINVAL;
+    
+    int pool_created = 0;
+    
+    if (server->protocol == NL_PROTO_TCP || server->protocol == NL_PROTO_HTTP || 
+        server->protocol == NL_PROTO_WEBSOCKET) {
+        if (listen(server->fd, SOMAXCONN) == -1) {
+            nl_log(NL_LOG_ERROR, "Linux: listen() failed: %s", strerror(errno));
+            return NL_ERROR;
+        }
+        
+        int use_pool = (server->worker_pool_enabled && server->protocol != NL_PROTO_UDP) ? 1 : 0;
+        int target = (server->concurrency >= 1 && server->concurrency <= MAX_CONCURRENCY)
+                     ? server->concurrency : DEFAULT_CONCURRENCY;
+        if (use_pool && !server->pool_used) {
+            server->num_workers = target;
+            server->queue_max = MAX_WORKER_QUEUE;
+            server->queue_head = 0;
+            server->queue_tail = 0;
+            server->queue_count = 0;
+            server->queue = calloc((size_t)server->queue_max, sizeof(int));
+            server->workers = calloc((size_t)server->num_workers, sizeof(pthread_t));
+            if (!server->queue || !server->workers) {
+                free(server->queue);
+                free(server->workers);
+                server->queue = NULL;
+                server->workers = NULL;
+                server->num_workers = 0;
+                nl_log(NL_LOG_ERROR, "Linux: failed to allocate worker pool");
+                return NL_ERROR;
+            }
+            pthread_mutex_init(&server->queue_lock, NULL);
+            pthread_cond_init(&server->queue_not_empty, NULL);
+            pthread_cond_init(&server->queue_not_full, NULL);
+            server->pool_used = 1;
+            pool_created = 1;
+            server->running = 1;
+            for (int i = 0; i < server->num_workers; i++) {
+                if (pthread_create(&server->workers[i], NULL, worker_thread, server) != 0) {
+                    cleanup_start_failure(server);
+                    nl_log(NL_LOG_ERROR, "Linux: failed to create worker thread %d", i);
+                    return NL_ERROR;
+                }
+            }
+        }
+    }
+    
+    struct epoll_event ev;
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = server->fd;
+    
+    if (epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, server->fd, &ev) == -1) {
+        nl_log(NL_LOG_ERROR, "Linux: epoll_ctl() failed: %s", strerror(errno));
+        if (pool_created) stop_worker_pool(server);
+        return NL_ERROR;
+    }
+    
+    // P0 修复：running 必须无条件置位。UDP 等无 worker pool 的协议
+    // pool_created 恒为 0，若包在 if 内，listener_thread 的 while(server->running)
+    // 会立即退出，事件循环永远进不去（UDP 收包 0）。与 Windows 版行为对齐。
+    server->running = 1;
+    if (pthread_create(&server->thread_id, NULL, listener_thread, server) != 0) {
+        server->running = 0;
+        if (pool_created) stop_worker_pool(server);
+        return NL_ERROR;
+    }
+    
+    nl_log(NL_LOG_INFO, "Linux: Server started (epoll), fd=%d, workers=%d",
+              server->fd, server->pool_used ? server->num_workers : 0);
+    return NL_OK;
+}
+
+void nl_server_stop(nl_server_t* server) {
+    if (!server) return;
+    server->running = 0;
+    stop_worker_pool(server);
+    
+    if (server->fd != -1) {
+        close(server->fd);
+        server->fd = -1;
+    }
+    if (server->thread_id) {
+        pthread_join(server->thread_id, NULL);
+        server->thread_id = 0;
+    }
+    nl_log(NL_LOG_INFO, "Linux: Server stopped");
+}
+
+int nl_server_set_concurrency(nl_server_t* server, int threads) {
+    if (!server) return NL_EINVAL;
+    if (threads <= 0 || threads > MAX_CONCURRENCY) return NL_EINVAL;
+    server->concurrency = threads;
+    return NL_OK;
+}
+
+int nl_server_start_workers(nl_server_t* server) {
+    if (!server) return NL_EINVAL;
+    if (server->running) return NL_ERROR;
+    server->worker_pool_enabled = 1;
+    return NL_OK;
+}
+
+nl_server_t* nl_server_create(nl_protocol_t protocol, int port) {
+    nl_server_t* server = calloc(1, sizeof(nl_server_t));
+    if (!server) return NULL;
+    
+    server->protocol = protocol;
+    server->port = port;
+    server->concurrency = 0;
+    server->num_workers = 0;
+    server->pool_used = 0;
+    server->epoll_fd = epoll_create1(0);
+    
+    if (server->epoll_fd == -1) {
+        free(server);
+        return NULL;
+    }
+    
+    if (protocol == NL_PROTO_TCP || protocol == NL_PROTO_HTTP || protocol == NL_PROTO_WEBSOCKET) {
+        server->fd = socket(AF_INET, SOCK_STREAM, 0);
+    } else {
+        server->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    
+    if (server->fd == -1) {
+        close(server->epoll_fd);
+        free(server);
+        return NULL;
+    }
+    
+    set_reuseaddr(server->fd);
+    set_nonblocking(server->fd);
+    
+    if (protocol == NL_PROTO_TCP || protocol == NL_PROTO_HTTP || protocol == NL_PROTO_WEBSOCKET) {
+        set_tcp_nodelay(server->fd, 1);
+        set_tcp_keepalive(server->fd, 1, 7200, 75, 9);
+    }
+    
+    set_buffer_sizes(server->fd, 262144, 262144);
+    
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    
+    if (bind(server->fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
+        close(server->fd);
+        close(server->epoll_fd);
+        free(server);
+        return NULL;
+    }
+    
+    nl_log(NL_LOG_INFO, "Linux: Server created on port %d (epoll)", port);
+    return server;
+}
+
+void nl_server_destroy(nl_server_t* server) {
+    if (!server) return;
+    /* Signal the listener thread to stop BEFORE touching its fds, otherwise
+     * it blocks on epoll_wait() and we leak the thread + UAF on free(server). */
+    server->running = 0;
+    if (server->pool_used) stop_worker_pool(server);
+    if (server->fd != -1) close(server->fd);
+    if (server->epoll_fd != -1) close(server->epoll_fd);
+    /* Join the listener thread so it cannot run after free(server) below.
+     * stop() 已 join 过时 thread_id 已被清零，避免重复 join 已失效的线程句柄。 */
+    if (server->thread_id) pthread_join(server->thread_id, NULL);
+    free(server);
+}
+
+void nl_server_set_handler(nl_server_t* server, nl_request_handler handler, void* user_data) {
+    if (!server) return;
+    server->handler = handler;
+    server->user_data = user_data;
+}
+
+void nl_server_set_udp_handler(nl_server_t* server, nl_udp_message_handler handler, void* user_data) {
+    if (!server) return;
+    server->udp_handler = handler;
+    server->user_data = user_data;
+}
+
+void nl_server_set_udp_handler_v2(nl_server_t* server, nl_udp_message_handler_v2 handler, void* user_data) {
+    if (!server) return;
+    server->udp_handler_v2 = handler;
+    server->user_data = user_data;
+}
+
+int nl_server_set_option(nl_server_t* server, nl_socket_option_t option, int value) {
+    if (!server || server->fd == -1) return NL_EINVAL;
+    
+    int result = 0;
+    
+    switch (option) {
+        case NL_OPT_TCP_NODELAY:
+            result = set_tcp_nodelay(server->fd, value);
+            break;
+        case NL_OPT_TCP_KEEPALIVE:
+            result = set_tcp_keepalive(server->fd, value, 0, 0, 0);
+            break;
+        case NL_OPT_SO_SNDBUF:
+            result = setsockopt(server->fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value));
+            break;
+        case NL_OPT_SO_RCVBUF:
+            result = setsockopt(server->fd, SOL_SOCKET, SO_RCVBUF, &value, sizeof(value));
+            break;
+        case NL_OPT_SO_REUSEADDR:
+            result = set_reuseaddr(server->fd);
+            break;
+        case NL_OPT_SO_REUSEPORT:
+            result = set_reuseport(server->fd);
+            break;
+        case NL_OPT_SO_BROADCAST:
+            result = set_broadcast(server->fd, value);
+            break;
+        case NL_OPT_CONCURRENCY:
+            result = (nl_server_set_concurrency(server, value) == NL_OK) ? 0 : -1;
+            break;
+        default:
+            return NL_ENOTSUPPORTED;
+    }
+    
+    return (result == 0) ? NL_OK : NL_ERROR;
+}
+
+int nl_server_get_option(nl_server_t* server, nl_socket_option_t option, int* value) {
+    if (!server || server->fd == -1 || !value) return NL_EINVAL;
+    
+    socklen_t len = sizeof(*value);
+    
+    switch (option) {
+        case NL_OPT_TCP_NODELAY:
+            if (getsockopt(server->fd, IPPROTO_TCP, TCP_NODELAY, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        case NL_OPT_SO_SNDBUF:
+            if (getsockopt(server->fd, SOL_SOCKET, SO_SNDBUF, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        case NL_OPT_SO_RCVBUF:
+            if (getsockopt(server->fd, SOL_SOCKET, SO_RCVBUF, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        case NL_OPT_CONCURRENCY:
+            *value = (server->concurrency >= 1 && server->concurrency <= MAX_CONCURRENCY)
+                     ? server->concurrency : DEFAULT_CONCURRENCY;
+            break;
+        default:
+            return NL_ENOTSUPPORTED;
+    }
+    
+    return NL_OK;
+}
+
+int nl_server_get_fd(nl_server_t* server) {
+    return (server && server->fd != -1) ? server->fd : -1;
+}
+
+nl_client_t* nl_client_create(nl_protocol_t protocol) {
+    nl_client_t* client = calloc(1, sizeof(nl_client_t));
+    if (!client) return NULL;
+    
+    client->protocol = protocol;
+    
+    if (protocol == NL_PROTO_TCP || protocol == NL_PROTO_HTTP || protocol == NL_PROTO_WEBSOCKET) {
+        client->fd = socket(AF_INET, SOCK_STREAM, 0);
+    } else {
+        client->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+    
+    if (client->fd == -1) {
+        free(client);
+        return NULL;
+    }
+    
+    if (protocol == NL_PROTO_TCP || protocol == NL_PROTO_HTTP || protocol == NL_PROTO_WEBSOCKET) {
+        set_tcp_nodelay(client->fd, 1);
+    }
+    
+    set_buffer_sizes(client->fd, 262144, 262144);
+    nl_log(NL_LOG_DEBUG, "Linux: Client created (socket=%d)", client->fd);
+    return client;
+}
+
+void nl_client_destroy(nl_client_t* client) {
+    if (!client) return;
+    if (client->fd != -1) close(client->fd);
+    free(client);
+}
+
+int nl_client_connect(nl_client_t* client, const char* host, int port) {
+    if (!client || !host) return NL_EINVAL;
+    
+    memset(&client->addr, 0, sizeof(client->addr));
+    client->addr.sin_family = AF_INET;
+    client->addr.sin_port = htons(port);
+    
+    if (inet_pton(AF_INET, host, &client->addr.sin_addr) <= 0) {
+        struct hostent* he = gethostbyname(host);
+        if (!he) return NL_ECONNECT;
+        memcpy(&client->addr.sin_addr, he->h_addr_list[0], he->h_length);
+    }
+    
+    if (connect(client->fd, (struct sockaddr*)&client->addr, sizeof(client->addr)) == -1) {
+        if (errno != EINPROGRESS) {
+            nl_log(NL_LOG_ERROR, "Linux: connect() failed: %s", strerror(errno));
+            return NL_ECONNECT;
+        }
+    }
+    
+    client->connected = 1;
+    nl_log(NL_LOG_INFO, "Linux: Client connected to %s:%d", host, port);
+    return NL_OK;
+}
+
+void nl_client_disconnect(nl_client_t* client) {
+    if (!client) return;
+    if (client->fd != -1) {
+        close(client->fd);
+        client->fd = -1;
+    }
+    client->connected = 0;
+}
+
+int nl_client_send(nl_client_t* client, const void* data, size_t len) {
+    if (!client || !data) return NL_EINVAL;
+    
+    ssize_t sent = send(client->fd, data, len, 0);
+    if (sent == -1) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_EAGAIN;
+        return NL_ERROR;
+    }
+    
+    return (int)sent;
+}
+
+int nl_client_recv(nl_client_t* client, void* buf, size_t len) {
+    if (!client || !buf) return NL_EINVAL;
+    
+    ssize_t received = recv(client->fd, buf, len, 0);
+    if (received == -1) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_EAGAIN;
+        return NL_ERROR;
+    }
+    if (received == 0) return NL_ECLOSED;
+    
+    return (int)received;
+}
+
+int nl_client_send_to(nl_client_t* client, const char* host, int port, const void* data, size_t len) {
+    if (!client || !host || !data) return NL_EINVAL;
+    
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    
+    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) {
+        struct hostent* he = gethostbyname(host);
+        if (!he) return NL_ECONNECT;
+        memcpy(&addr.sin_addr, he->h_addr_list[0], he->h_length);
+    }
+    
+    ssize_t sent = sendto(client->fd, data, len, 0, (struct sockaddr*)&addr, sizeof(addr));
+    if (sent == -1) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_EAGAIN;
+        return NL_ERROR;
+    }
+    
+    return (int)sent;
+}
+
+int nl_client_recv_from(nl_client_t* client, void* buf, size_t len, char* from_addr, size_t addr_len, int* from_port) {
+    if (!client || !buf) return NL_EINVAL;
+    
+    struct sockaddr_in addr;
+    socklen_t addr_len_struct = sizeof(addr);
+    
+    ssize_t received = recvfrom(client->fd, buf, len, 0, (struct sockaddr*)&addr, &addr_len_struct);
+    if (received == -1) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_EAGAIN;
+        return NL_ERROR;
+    }
+    
+    if (from_addr) {
+        inet_ntop(AF_INET, &addr.sin_addr, from_addr, addr_len);
+    }
+    if (from_port) {
+        *from_port = ntohs(addr.sin_port);
+    }
+    
+    return (int)received;
+}
+
+int nl_client_set_option(nl_client_t* client, nl_socket_option_t option, int value) {
+    if (!client || client->fd == -1) return NL_EINVAL;
+    
+    int result = 0;
+    
+    switch (option) {
+        case NL_OPT_TCP_NODELAY:
+            result = set_tcp_nodelay(client->fd, value);
+            break;
+        case NL_OPT_SO_SNDBUF:
+            result = setsockopt(client->fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value));
+            break;
+        case NL_OPT_SO_RCVBUF:
+            result = setsockopt(client->fd, SOL_SOCKET, SO_RCVBUF, &value, sizeof(value));
+            break;
+        case NL_OPT_SO_REUSEADDR:
+            result = set_reuseaddr(client->fd);
+            break;
+        case NL_OPT_SO_REUSEPORT:
+            result = set_reuseport(client->fd);
+            break;
+        case NL_OPT_SO_BROADCAST:
+            result = set_broadcast(client->fd, value);
+            break;
+        default:
+            return NL_ENOTSUPPORTED;
+    }
+    
+    return (result == 0) ? NL_OK : NL_ERROR;
+}
+
+int nl_client_get_option(nl_client_t* client, nl_socket_option_t option, int* value) {
+    if (!client || client->fd == -1 || !value) return NL_EINVAL;
+    
+    socklen_t len = sizeof(*value);
+    
+    switch (option) {
+        case NL_OPT_TCP_NODELAY:
+            if (getsockopt(client->fd, IPPROTO_TCP, TCP_NODELAY, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        case NL_OPT_SO_SNDBUF:
+            if (getsockopt(client->fd, SOL_SOCKET, SO_SNDBUF, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        case NL_OPT_SO_RCVBUF:
+            if (getsockopt(client->fd, SOL_SOCKET, SO_RCVBUF, value, &len) == -1) {
+                return NL_ERROR;
+            }
+            break;
+        default:
+            return NL_ENOTSUPPORTED;
+    }
+    
+    return NL_OK;
+}
+
+int nl_client_get_fd(nl_client_t* client) {
+    return (client && client->fd != -1) ? client->fd : -1;
+}
+
+nl_config_t* nl_config_create(void) {
+    nl_config_t* config = calloc(1, sizeof(nl_config_t));
+    if (!config) return NULL;
+    pthread_mutex_init(&config->mutex, NULL);
+    return config;
+}
+
+void nl_config_destroy(nl_config_t* config) {
+    if (!config) return;
+    pthread_mutex_destroy(&config->mutex);
+    free(config);
+}
+
+int nl_config_load(nl_config_t* config, const char* path) {
+    if (!config || !path) return NL_EINVAL;
+    
+    FILE* fp = fopen(path, "r");
+    if (!fp) return NL_ERROR;
+    
+    pthread_mutex_lock(&config->mutex);
+    config->count = 0;
+    
+    char line[256];
+    while (fgets(line, sizeof(line), fp) && config->count < 100) {
+        char* eq = strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            strncpy(config->data + config->count * 128, line, 64);
+            strncpy(config->data + config->count * 128 + 64, eq + 1, 64);
+            config->count++;
+        }
+    }
+    
+    pthread_mutex_unlock(&config->mutex);
+    fclose(fp);
+    
+    nl_log(NL_LOG_INFO, "Linux: Config loaded from %s", path);
+    return NL_OK;
+}
+
+int nl_config_save(nl_config_t* config, const char* path) {
+    if (!config || !path) return NL_EINVAL;
+    
+    FILE* fp = fopen(path, "w");
+    if (!fp) return NL_ERROR;
+    
+    pthread_mutex_lock(&config->mutex);
+    
+    for (int i = 0; i < config->count; i++) {
+        fprintf(fp, "%s=%s\n", 
+                config->data + i * 128,
+                config->data + i * 128 + 64);
+    }
+    
+    pthread_mutex_unlock(&config->mutex);
+    fclose(fp);
+    
+    return NL_OK;
+}
+
+const char* nl_config_get(nl_config_t* config, const char* key) {
+    if (!config || !key) return NULL;
+    
+    pthread_mutex_lock(&config->mutex);
+    
+    for (int i = 0; i < config->count; i++) {
+        if (strcmp(config->data + i * 128, key) == 0) {
+            pthread_mutex_unlock(&config->mutex);
+            return config->data + i * 128 + 64;
+        }
+    }
+    
+    pthread_mutex_unlock(&config->mutex);
+    return NULL;
+}
+
+void nl_config_set(nl_config_t* config, const char* key, const char* value) {
+    if (!config || !key || !value) return;
+    
+    pthread_mutex_lock(&config->mutex);
+    
+    for (int i = 0; i < config->count; i++) {
+        if (strcmp(config->data + i * 128, key) == 0) {
+            // 用 snprintf 保证 NUL 终止并清空槽位残留（旧 token/密码不会被带出）
+            snprintf(config->data + i * 128 + 64, 64, "%s", value);
+            pthread_mutex_unlock(&config->mutex);
+            return;
+        }
+    }
+    
+    if (config->count < 100) {
+        snprintf(config->data + config->count * 128, 64, "%s", key);
+        snprintf(config->data + config->count * 128 + 64, 64, "%s", value);
+        config->count++;
+    }
+    
+    pthread_mutex_unlock(&config->mutex);
+}
+
+nl_buffer_t* nl_buffer_create(size_t capacity) {
+    nl_buffer_t* buffer = calloc(1, sizeof(nl_buffer_t));
+    if (!buffer) return NULL;
+    
+    buffer->data = malloc(capacity);
+    if (!buffer->data) {
+        free(buffer);
+        return NULL;
+    }
+    
+    buffer->capacity = capacity;
+    pthread_mutex_init(&buffer->mutex, NULL);
+    return buffer;
+}
+
+void nl_buffer_destroy(nl_buffer_t* buffer) {
+    if (!buffer) return;
+    if (buffer->data) free(buffer->data);
+    pthread_mutex_destroy(&buffer->mutex);
+    free(buffer);
+}
+
+void nl_buffer_clear(nl_buffer_t* buffer) {
+    if (!buffer) return;
+    pthread_mutex_lock(&buffer->mutex);
+    buffer->length = 0;
+    pthread_mutex_unlock(&buffer->mutex);
+}
+
+size_t nl_buffer_write(nl_buffer_t* buffer, const void* data, size_t len) {
+    if (!buffer || !data) return 0;
+    
+    pthread_mutex_lock(&buffer->mutex);
+    
+    if (buffer->length + len > buffer->capacity) {
+        len = buffer->capacity - buffer->length;
+    }
+    
+    if (len > 0) {
+        memcpy(buffer->data + buffer->length, data, len);
+        buffer->length += len;
+    }
+    
+    pthread_mutex_unlock(&buffer->mutex);
+    return len;
+}
+
+size_t nl_buffer_read(nl_buffer_t* buffer, void* data, size_t len) {
+    if (!buffer || !data) return 0;
+    
+    pthread_mutex_lock(&buffer->mutex);
+    
+    if (len > buffer->length) {
+        len = buffer->length;
+    }
+    
+    if (len > 0) {
+        memcpy(data, buffer->data, len);
+        memmove(buffer->data, buffer->data + len, buffer->length - len);
+        buffer->length -= len;
+    }
+    
+    pthread_mutex_unlock(&buffer->mutex);
+    return len;
+}
+
+size_t nl_buffer_size(nl_buffer_t* buffer) {
+    if (!buffer) return 0;
+    pthread_mutex_lock(&buffer->mutex);
+    size_t size = buffer->length;
+    pthread_mutex_unlock(&buffer->mutex);
+    return size;
+}
+
+/* nl_log_set_level / nl_log_set_callback 已下沉到 src/common/nl_logsys.c */
+
+const char* nl_version_string(void) {
+    return NETLEAF_VERSION;
+}
+
+int nl_version_major(void) {
+    return NETLEAF_VERSION_MAJOR;
+}
+
+int nl_version_minor(void) {
+    return NETLEAF_VERSION_MINOR;
+}
+
+int nl_version_patch(void) {
+    return NETLEAF_VERSION_PATCH;
+}
+
+// ================================================
+// 高级服务器API - Linux实现
+// ================================================
+
+struct nl_file_server {
+    char directory[4096];
+    char index_file[256];
+    int port;
+    int sock;
+    pthread_t thread;
+    volatile int running;
+    int enable_easter_egg;
+};
+
+struct nl_route {
+    char path[256];
+    nl_http_method_t method;
+    nl_http_handler_t handler;
+    void* user_data;
+    struct nl_route* next;
+};
+
+struct nl_router {
+    struct nl_route* routes;
+    char static_dir[4096];
+    pthread_mutex_t mutex;
+};
+
+static volatile int g_file_server_running = 0;
+
+/* 第192轮：以下文件服务辅助已下沉 src/common/nl_filesrv.c（三平台一份实现）。
+ * 保留旧名字的宏别名，全部调用点零改动。 */
+#define get_file_extension nl_filesrv_ext
+#define get_mime_type      nl_filesrv_mime
+#define read_file          nl_filesrv_read
+#define send_http_response nl_filesrv_send_response
+#define send_http_error    nl_filesrv_send_error
+#define send_418_response  nl_filesrv_send_teapot
+#define is_april_fools_day nl_filesrv_is_teapot_day
+
+static void* file_server_thread(void* arg) {
+    nl_file_server_t* server = (nl_file_server_t*)arg;
+    
+    while (server->running) {
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        
+        int client = accept(server->sock, (struct sockaddr*)&client_addr, &client_len);
+        
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            // Use poll instead of busy-wait usleep
+            struct pollfd pfd = { .fd = server->sock, .events = POLLIN };
+            poll(&pfd, 1, 100);
+            continue;
+        }
+
+        /* A4 同构：文件服务的阻塞 recv 原先无超时，静默连接会永久卡死整个
+         * 单线程文件服务循环（router_server_thread 已加，此处漏加）。 */
+        struct timeval frtv;
+        frtv.tv_sec = 5;
+        frtv.tv_usec = 0;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &frtv, sizeof(frtv));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &frtv, sizeof(frtv));
+
+        char buffer[8192];
+        ssize_t received = recv(client, buffer, sizeof(buffer) - 1, 0);
+        
+        if (received <= 0) {
+            close(client);
+            continue;
+        }
+        
+        buffer[received] = '\0';
+        
+        char method[16], path[4096], protocol[32];
+        size_t rl_len = strcspn(buffer, "\r\n");
+        if (nl_px_parse_request_line(buffer, rl_len, method, sizeof(method),
+                                     path, sizeof(path), protocol, sizeof(protocol)) != 0) {
+            send_http_error(client, 400, "Bad Request");
+            close(client);
+            continue;
+        }
+        
+        /* 第192轮：RFC 3986 端点规范化（剥 query/fragment、percent-decode、
+         * dot-segment 归一）。非法端点 400，越根 403。 */
+        char norm_path[4096];
+        int uri_rc = nl_uri_normalize(path, norm_path, sizeof(norm_path));
+        if (uri_rc != NL_URI_OK) {
+            int esc = (uri_rc == NL_URI_ESCAPES);
+            send_http_error(client, esc ? 403 : 400,
+                            esc ? "Forbidden" : "Bad Request");
+            close(client);
+            continue;
+        }
+
+        if (server->enable_easter_egg && is_april_fools_day()) {
+            const char* tea_path = "/tea";
+            if (strncmp(norm_path, tea_path, strlen(tea_path)) == 0) {
+                send_418_response(client);
+                close(client);
+                continue;
+            }
+        }
+
+        /* 物理文件隔离：请求路径 → 磁盘的拼接统一经 nl_uri_resolve_file */
+        char filepath[8192];
+        int fr = nl_uri_resolve_file(server->directory, norm_path,
+                                     filepath, sizeof(filepath));
+        if (fr != NL_URI_OK) {
+            int deny403 = (fr == NL_URI_ESCAPES || fr == NL_URI_EROOT);
+            send_http_error(client, deny403 ? 403 : 400,
+                            deny403 ? "Forbidden" : "Bad Request");
+            close(client);
+            continue;
+        }
+
+        // Check if it's a directory
+        struct stat path_stat;
+        if (stat(filepath, &path_stat) == 0 && S_ISDIR(path_stat.st_mode)) {
+            char index_path[8192];
+            /* 有界拼接：filepath/index_file 均可达缓冲上限，snprintf 会触发
+             * -Wformat-truncation；改手写拼接并在放不下时直接判 404 */
+            size_t fl = strlen(filepath), il = strlen(server->index_file);
+            int fit = (fl + 1 + il + 1 <= sizeof(index_path));
+            if (fit) {
+                memcpy(index_path, filepath, fl); index_path[fl] = '/';
+                memcpy(index_path + fl + 1, server->index_file, il + 1);
+            }
+            /* index_file 来自配置，拼接后仍做一次根目录隔离二次校验 */
+            if (fit && stat(index_path, &path_stat) == 0 &&
+                nl_uri_is_under(server->directory, index_path)) {
+                strncpy(filepath, index_path, sizeof(filepath));
+            } else {
+                send_http_error(client, 404, "Not Found");
+                close(client);
+                continue;
+            }
+        }
+        
+        size_t file_size;
+        char* file_content = read_file(filepath, &file_size);
+        
+        if (!file_content) {
+            send_http_error(client, 404, "Not Found");
+            close(client);
+            continue;
+        }
+        
+        char ext[32];
+        get_file_extension(filepath, ext, sizeof(ext));
+        const char* mime_type = get_mime_type(ext);
+        
+        send_http_response(client, mime_type, file_content, file_size);
+        
+        free(file_content);
+        close(client);
+    }
+    
+    return NULL;
+}
+
+nl_file_server_t* nl_file_server_create(const char* directory, int port) {
+    if (!directory) return NULL;
+    
+    nl_file_server_t* server = (nl_file_server_t*)calloc(1, sizeof(nl_file_server_t));
+    if (!server) return NULL;
+    
+    char full_dir[4096];
+    if (realpath(directory, full_dir)) {
+        strncpy(server->directory, full_dir, sizeof(server->directory));
+    } else {
+        strncpy(server->directory, directory, sizeof(server->directory));
+    }
+    server->directory[sizeof(server->directory) - 1] = '\0';
+    
+    strncpy(server->index_file, "index.html", sizeof(server->index_file));
+    server->port = port;
+    server->running = 0;
+    
+    return server;
+}
+
+void nl_file_server_destroy(nl_file_server_t* server) {
+    if (!server) return;
+    
+    if (server->running) {
+        nl_file_server_stop(server);
+    }
+    
+    free(server);
+}
+
+int nl_file_server_start(nl_file_server_t* server) {
+    if (!server) return -1;
+    if (server->running) return 0;
+    
+    server->sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (server->sock < 0) {
+        return -1;
+    }
+    
+    int opt = 1;
+    setsockopt(server->sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((unsigned short)server->port);
+    
+    if (bind(server->sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(server->sock);
+        return -1;
+    }
+    
+    if (listen(server->sock, SOMAXCONN) < 0) {
+        close(server->sock);
+        return -1;
+    }
+    
+    server->running = 1;
+    pthread_create(&server->thread, NULL, file_server_thread, server);
+    return 0;
+}
+
+void nl_file_server_stop(nl_file_server_t* server) {
+    if (!server || !server->running) return;
+    
+    server->running = 0;
+    
+    pthread_join(server->thread, NULL);
+    
+    if (server->sock >= 0) {
+        close(server->sock);
+        server->sock = -1;
+    }
+}
+
+void nl_file_server_set_index(nl_file_server_t* server, const char* index_file) {
+    if (!server || !index_file) return;
+    strncpy(server->index_file, index_file, sizeof(server->index_file) - 1);
+    server->index_file[sizeof(server->index_file) - 1] = '\0';
+}
+
+void nl_file_server_set_easter_egg(nl_file_server_t* server, int enable) {
+    if (!server) return;
+    server->enable_easter_egg = enable;
+}
+
+static nl_file_server_t* g_simple_server = NULL;
+
+int nl_serve_files(const char* directory, int port) {
+    if (g_simple_server) {
+        nl_file_server_stop(g_simple_server);
+        nl_file_server_destroy(g_simple_server);
+    }
+    
+    g_simple_server = nl_file_server_create(directory, port);
+    if (!g_simple_server) return -1;
+    
+    return nl_file_server_start(g_simple_server);
+}
+
+// ================================================
+// Router API - Linux实现
+// ================================================
+
+nl_router_t* nl_router_create(void) {
+    nl_router_t* router = (nl_router_t*)calloc(1, sizeof(nl_router_t));
+    if (!router) return NULL;
+    
+    pthread_mutex_init(&router->mutex, NULL);
+    return router;
+}
+
+void nl_router_destroy(nl_router_t* router) {
+    if (!router) return;
+    
+    pthread_mutex_lock(&router->mutex);
+    struct nl_route* route = router->routes;
+    while (route) {
+        struct nl_route* next = route->next;
+        free(route);
+        route = next;
+    }
+    router->routes = NULL;
+    pthread_mutex_unlock(&router->mutex);
+    
+    pthread_mutex_destroy(&router->mutex);
+    free(router);
+}
+
+void nl_router_add_route(nl_router_t* router, const char* path, nl_http_method_t method, nl_http_handler_t handler, void* user_data) {
+    if (!router || !path || !handler) return;
+    
+    struct nl_route* route = (struct nl_route*)calloc(1, sizeof(struct nl_route));
+    if (!route) return;
+    
+    strncpy(route->path, path, sizeof(route->path) - 1);
+    route->path[sizeof(route->path) - 1] = '\0';
+    route->method = method;
+    route->handler = handler;
+    route->user_data = user_data;
+    
+    pthread_mutex_lock(&router->mutex);
+    route->next = router->routes;
+    router->routes = route;
+    pthread_mutex_unlock(&router->mutex);
+}
+
+void nl_router_set_static_dir(nl_router_t* router, const char* directory) {
+    if (!router) return;
+    
+    pthread_mutex_lock(&router->mutex);
+    if (directory) {
+        char full_dir[4096];
+        if (realpath(directory, full_dir)) {
+            strncpy(router->static_dir, full_dir, sizeof(router->static_dir));
+        } else {
+            strncpy(router->static_dir, directory, sizeof(router->static_dir));
+        }
+        router->static_dir[sizeof(router->static_dir) - 1] = '\0';
+    } else {
+        router->static_dir[0] = '\0';
+    }
+    pthread_mutex_unlock(&router->mutex);
+}
+
+static struct nl_route* router_find_route(nl_router_t* router, const char* path, nl_http_method_t method) {
+    pthread_mutex_lock(&router->mutex);
+    struct nl_route* route = router->routes;
+    while (route) {
+        if (route->method == method && strcmp(route->path, path) == 0) {
+            pthread_mutex_unlock(&router->mutex);
+            return route;
+        }
+        route = route->next;
+    }
+    pthread_mutex_unlock(&router->mutex);
+    return NULL;
+}
+
+typedef struct {
+    nl_router_t* router;
+    int port;
+    int sock;
+    pthread_t thread;
+    volatile int running;
+} router_server_t;
+
+static void* router_server_thread(void* arg) {
+    router_server_t* rs = (router_server_t*)arg;
+
+    signal(SIGPIPE, SIG_IGN);   /* A1 同构：half-open 对端首帧 write 不再杀死进程 */
+
+    while (rs->running) {
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        
+        int client = accept(rs->sock, (struct sockaddr*)&client_addr, &client_len);
+
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            // Use poll instead of busy-wait usleep
+            struct pollfd pfd = { .fd = rs->sock, .events = POLLIN };
+            poll(&pfd, 1, 100);
+            continue;
+        }
+
+        /* A4：阻塞 recv 前设读写超时（沿用本文件既有 5s 约定），静默连接不再
+         * 永久挂死本单线程 router 循环——原 recv 无超时，一个连上却不发数据
+         * 的连接会卡死整个服务循环，后续连接全部得不到处理。超时后
+         * received<=0，走既有 close 分支踢除该连接。 */
+        struct timeval rtv;
+        rtv.tv_sec = 5;
+        rtv.tv_usec = 0;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+
+        char buffer[8192];
+        ssize_t received = recv(client, buffer, sizeof(buffer) - 1, 0);
+        
+        if (received <= 0) {
+            close(client);
+            continue;
+        }
+        
+        buffer[received] = '\0';
+        
+        char method_str[16], path[4096], protocol[32];
+        size_t rl_len = strcspn(buffer, "\r\n");
+        if (nl_px_parse_request_line(buffer, rl_len, method_str, sizeof(method_str),
+                                     path, sizeof(path), protocol, sizeof(protocol)) != 0) {
+            send_http_error(client, 400, "Bad Request");
+            close(client);
+            continue;
+        }
+        
+        /* 第192轮：RFC 3986 端点规范化；路由匹配/静态回退用 norm_path，
+         * handler 仍收原始 path（既有 handler 会自行从 path 截取 query）。 */
+        char norm_path[4096];
+        int uri_rc = nl_uri_normalize(path, norm_path, sizeof(norm_path));
+        if (uri_rc != NL_URI_OK) {
+            int esc = (uri_rc == NL_URI_ESCAPES);
+            send_http_error(client, esc ? 403 : 400,
+                            esc ? "Forbidden" : "Bad Request");
+            close(client);
+            continue;
+        }
+
+        /* 第206轮去重：method 解析统一走 nl_px_parse_method（三平台同一份） */
+        nl_http_method_t method = (nl_http_method_t)nl_px_parse_method(method_str);
+        
+        char* body_start = strstr(buffer, "\r\n\r\n");
+        const char* body = NULL;
+        size_t body_size = 0;
+        
+        if (body_start) {
+            body = body_start + 4;
+            body_size = (size_t)(received - (body - buffer));
+        }
+        
+        struct nl_route* route = router_find_route(rs->router, norm_path, method);
+        if (route) {
+            char* response = NULL;
+            size_t response_size = 0;
+            route->handler(path, method, body, body_size, &response, &response_size, route->user_data);
+            
+            // BUG-002: *response 必须堆分配（malloc/calloc/realloc）；
+            // 字面量/静态缓冲传到这里 free() 会崩。无响应须置 *response = NULL。
+            if (response) {
+                send_http_response(client, "application/json", response, response_size);
+                free(response);
+            } else {
+                send_http_error(client, 500, "Internal Server Error");
+            }
+        } else if (rs->router->static_dir[0] != '\0') {
+            /* 第192轮：静态目录回退统一走物理文件隔离解析器 */
+            char filepath[8192];
+            int fr = nl_uri_resolve_file(rs->router->static_dir, norm_path,
+                                         filepath, sizeof(filepath));
+
+            if (fr == NL_URI_OK) {
+                struct stat path_stat;
+                if (stat(filepath, &path_stat) == 0 && S_ISDIR(path_stat.st_mode)) {
+                    char index_path[8192];
+                    /* 有界拼接（防 -Wformat-truncation）：放不下则不拼，维持原 stat 失败路径 */
+                    size_t fl = strlen(filepath);
+                    if (fl + sizeof("/index.html") <= sizeof(index_path)) {
+                        memcpy(index_path, filepath, fl);
+                        memcpy(index_path + fl, "/index.html", sizeof("/index.html"));
+                        if (stat(index_path, &path_stat) == 0 &&
+                            nl_uri_is_under(rs->router->static_dir, index_path)) {
+                            strncpy(filepath, index_path, sizeof(filepath));
+                        }
+                    }
+                }
+                
+                size_t file_size;
+                char* file_content = read_file(filepath, &file_size);
+                
+                if (file_content) {
+                    char ext[32];
+                    get_file_extension(filepath, ext, sizeof(ext));
+                    const char* mime_type = get_mime_type(ext);
+                    send_http_response(client, mime_type, file_content, file_size);
+                    free(file_content);
+                    close(client);
+                    continue;
+                }
+            }
+            if (fr != NL_URI_OK) {
+                int deny403 = (fr == NL_URI_ESCAPES || fr == NL_URI_EROOT);
+                send_http_error(client, deny403 ? 403 : 400,
+                                deny403 ? "Forbidden" : "Bad Request");
+            } else {
+                send_http_error(client, 404, "Not Found");
+            }
+        } else {
+            send_http_error(client, 404, "Not Found");
+        }
+        
+        close(client);
+    }
+    
+    return NULL;
+}
+
+static router_server_t* g_router_server = NULL;
+
+int nl_router_serve(nl_router_t* router, int port) {
+    if (!router) return -1;
+    
+    if (g_router_server) {
+        g_router_server->running = 0;
+        if (g_router_server->thread) {
+            pthread_join(g_router_server->thread, NULL);
+        }
+        if (g_router_server->sock >= 0) {
+            close(g_router_server->sock);
+        }
+        free(g_router_server);
+    }
+    
+    router_server_t* rs = (router_server_t*)calloc(1, sizeof(router_server_t));
+    if (!rs) return -1;
+    
+    rs->router = router;
+    rs->port = port;
+    rs->sock = socket(AF_INET, SOCK_STREAM, 0);
+    
+    if (rs->sock < 0) {
+        free(rs);
+        return -1;
+    }
+    
+    int opt = 1;
+    setsockopt(rs->sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((unsigned short)port);
+    
+    if (bind(rs->sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(rs->sock);
+        free(rs);
+        return -1;
+    }
+    
+    if (listen(rs->sock, SOMAXCONN) < 0) {
+        close(rs->sock);
+        free(rs);
+        return -1;
+    }
+    
+    rs->running = 1;
+    pthread_create(&rs->thread, NULL, router_server_thread, rs);
+    
+    g_router_server = rs;
+    return 0;
+}
+
+static nl_http_handler_t g_default_handler = NULL;
+static void* g_default_handler_data = NULL;
+
+static void default_server_handler(const char* path, nl_http_method_t method,
+                                  const char* body, size_t body_size,
+                                  char** response, size_t* response_size,
+                                  void* user_data) {
+    (void)user_data;
+    if (g_default_handler) {
+        g_default_handler(path, method, body, body_size, response, response_size, g_default_handler_data);
+    } else {
+        const char* default_resp = "{\"message\":\"NetLeaf v2.4.0\"}";
+        *response_size = strlen(default_resp);
+        *response = (char*)malloc(*response_size + 1);
+        if (*response) {
+            strcpy(*response, default_resp);
+        } else {
+            *response_size = 0;
+        }
+    }
+}
+
+int nl_serve(int port, nl_http_handler_t default_handler, void* user_data) {
+    g_default_handler = default_handler;
+    g_default_handler_data = user_data;
+    
+    nl_router_t* router = nl_router_create();
+    if (!router) return -1;
+    
+    nl_router_add_route(router, "/", NL_METHOD_GET, default_server_handler, NULL);
+    
+    return nl_router_serve(router, port);
+}
+
+// =========================================
+// Inline HTML/Vue Modern Web Server - Linux
+// =========================================
+
+// Route type enumeration
+typedef enum {
+    NL_ROUTE_TYPE_CONTENT = 0,    // Static content (html/vue/json)
+    NL_ROUTE_TYPE_FILE = 1,       // File-based (hot reload)
+    NL_ROUTE_TYPE_REDIRECT = 2,   // HTTP 302 redirect
+    NL_ROUTE_TYPE_PROXY = 3,      // Reverse proxy (upstream http/https/tcp)
+    NL_ROUTE_TYPE_DIR = 4,        // 第203轮：目录/文件端点（端点即根）
+    NL_ROUTE_TYPE_WS = 5          // 第206轮：WebSocket 端点（HTTP/WS 同端口升级）
+} nl_route_type_t;
+
+// 上游协议类型（反代使用）
+typedef enum {
+    NL_PROXY_HTTP = 0,           // 明文 HTTP 上游
+    NL_PROXY_HTTPS = 1,          // TLS 上游
+    NL_PROXY_TCP = 2             // 原始 TCP 字节透传
+} nl_proxy_protocol_t;
+
+typedef struct nl_web_route {
+    char path[256];
+    char* content;
+    size_t content_size;
+    char content_type[64];
+    nl_route_type_t type;         // Route type
+    char file_path[512];          // File path for hot reload
+    char redirect_url[512];       // Redirect URL for 302
+    char upstream[512];           // 反代上游地址 host:port（不带 scheme）
+    nl_proxy_protocol_t protocol; // 反代上游协议
+    unsigned char is_prefix;      // 第195轮：1=目录（前缀）路由（nginx location 语义）
+    char up_uri[256];             // 第195轮：上游 URI 部分（如 "/v1/"，空=路径原样透传）
+    /* 第206轮：WS 端点回调（type==NL_ROUTE_TYPE_WS 时有效，其余类型恒 NULL） */
+    nl_web_ws_on_message ws_on_message;
+    nl_web_ws_on_close   ws_on_close;
+    void*                ws_user_data;
+    struct nl_web_route* next;
+} nl_web_route_t;
+
+// ============ 上游 keep-alive 连接池（公共层 nl_px_pool，单线程引擎持有）============
+// 分桶、探活、回收策略统一在 src/common/nl_px_pool.c；这里只提供平台动作。
+// 当前毫秒（单调时钟，用于空闲回收）
+static int64_t pr_pool_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+// 关闭池中 fd（平台差异集中于此）
+static void pr_pool_close_fd(intptr_t fd) { if (fd >= 0) close((int)fd); }
+// 探测空闲上游连接是否仍存活：poll 无事件=健康；有可读/挂起事件=对端已关或有残留数据，丢弃
+static int pr_pool_probe_alive(intptr_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, 0);
+    if (r < 0) return 0;
+    return (r == 0);   // 0=无事件（健康）
+}
+static const nl_px_pool_ops g_pr_pool_ops = {
+    pr_pool_now_ms, pr_pool_probe_alive, pr_pool_close_fd
+};
+
+/* ------------------------------------------------------------------
+ * P1: nl_web_engine_t 子结构（第107轮设计）
+ * 把现有 pr_* 数组 + epfd 封装为独立引擎实例，
+ * server 持有 engines[N]，单实例先跑通，后续扩展为 SO_REUSEPORT 多实例。
+ * ------------------------------------------------------------------ */
+typedef struct {
+    int      epfd;              // epoll fd（-1=未启用）
+    int      sock;              // 本实例监听 socket
+    int      idx;               // 本实例在 server->engines[] 中的槽位号（伸缩/日志用）
+    int      cap;               // ring 容量（按核数动态定，上限 4096）
+    int      count;             // 当前活动 proxy 连接数
+    int      free_top;          // 回收栈顶（O(1) 取 free slot）
+    int*     free;             // 回收栈（int 数组，存空闲 idx）
+    // per-slot 数组（与 ring 对齐）
+    int*     pr_fd_client;     // [idx] -> 客户端 fd
+    int*     pr_fd_upstream;   // [idx] -> 上游 fd（0=未连接）
+    int*     pr_route_idx;     // [idx] -> 该连接对应 route 在 server->routes 的下标
+    void**   pr_route_ptr;     // [idx] -> 该连接命中的 route 指针（P5 热路径锁竞争优化：accept 时缓存，后续不再拿 s->mutex 遍历路由表）
+    uint8_t* pr_state;         // [idx] -> 状态位（bit0 方向 / bit3 EOF / bit7 活跃）
+    char**   pr_hbuf;          // [idx] -> 每连接 8KB 首包缓冲
+    char**   pr_hbuf_out;      // [idx] -> 每连接 8KB 上游请求构造缓冲
+    char**   pr_up_buf;        // [idx] -> 每连接 64KB 上游响应→客户端方向缓冲
+    int*     pr_hdr_len;       // [idx] -> 当前连接已收到的请求头累计字节数
+    int*     pr_remain;        // [idx] -> 该方向已收待发的剩余字节数
+    // 上游 keep-alive 连接池（公共层实现，单线程引擎持有，无需锁）
+    nl_px_pool* up_pool;
+    // 响应 framing 解析（每上游连接一份状态，旁路判定响应是否完整可复用）
+    nl_px_upstate* pr_up;     // [idx] -> framing 状态（解析状态/CL/chunk/HEAD）
+    char**    pr_up_key;      // [idx] -> 池 key（归还时使用，slot 归还即释放）
+    // ---- P2: 全异步输出（替代"临时切阻塞"）----
+    uint8_t*  pr_role;        // [idx] -> ROLE_LOCAL / ROLE_PROXY
+    uint8_t*  pr_phase;       // [idx] -> 状态机阶段（见 PR_PHASE_*）
+    char**    pr_outbuf;      // [idx] -> 本地响应输出缓冲（头+body 当前块）
+    int*      pr_out_len;     // [idx] -> outbuf 有效长度
+    int*      pr_out_off;     // [idx] -> 已发出偏移
+    void**    pr_body_src;    // [idx] -> 当前读取位置（BODY_FILE 时指向 FILE*，BODY_SENDFILE 时为 fd）
+    int64_t*  pr_body_remain; // [idx] -> body 剩余字节数
+    uint8_t*  pr_body_kind;   // [idx] -> BODY_MEM / BODY_FILE / BODY_SENDFILE / BODY_NONE
+    int64_t*  pr_body_offset; // [idx] -> BODY_SENDFILE 时的文件偏移
+    // 第204轮：连接状态机 —— 请求 body 待消费余量（DRAIN_REQ 阶段递减，0=无 body）
+    int64_t*  pr_req_drain;
+    // P4: chunked 编码（未知长度动态内容边生成边发）
+    uint8_t*  pr_use_chunked; // [idx] -> 是否 chunked 分块发送（每块 %x\r\n 前缀 + 末尾 0\r\n\r\n）
+    // P7: 空闲超时（slowloris 防护）
+    int64_t*  pr_last_active_ms; // [idx] -> 最后活跃时间（ms，clock_gettime(CLOCK_MONOTONIC)）
+    // HTTPS 上游 TLS 隧道：线程完成回收 + 唤醒管道（单线程引擎不能被隧道线程直接改 ring）
+    int*      pr_tls_done;      // [idx] -> 隧道线程已结束，等待引擎回收槽位
+    int       wake_pipe[2];     // [0]=读端（注册 epoll），[1]=隧道线程写端
+    volatile int pr_tls_threads; // 存活隧道线程数（拆卸时等待归零）
+    // 第188轮：运行时伸缩状态。scale_state 受 server->engine_lock 保护写入，
+    // retire/exited 由引擎线程与伸缩线程跨线程访问，均用原子操作。
+    volatile int scale_state;  // 0=空闲槽 1=运行中 2=退役排空中
+    volatile int retire;       // 1=请求停止 accept 并排空剩余连接后退出
+    volatile int exited;       // 1=引擎线程已返回（等待 join）
+    volatile int overload;     // ring 满触发次数（扩容信号，评估时清零）
+    // 第190轮：ring 满背压。ring 满时把 listen 从 epoll 摘除，让连接留在内核
+    // backlog 排队（而不是 accept 后直接 close 造成无响应 RST）；有槽位归还时
+    // 由 pr_free_slot 重新挂回，避免电平触发 listen 事件忙等。
+    int ring_full;             // 1=listen 已摘除（仅引擎线程读写）
+    // 回指针
+    nl_web_server_t* server;
+} nl_web_engine_t;
+
+struct nl_web_server {
+    int port;
+    int sock;
+    int af;                 // 监听地址族（AF_INET6 双栈 / AF_INET）
+    int listen_mode;        // -1 = 未设置（读环境变量）；NL_PX_LISTEN_* 见 nl_px_local.h
+    pthread_t thread;
+    volatile int running;
+    nl_web_route_t* routes;
+    pthread_mutex_t mutex;
+    char encoding[32];
+    struct nl_web_server* next;
+    int auto_encoding_enabled;
+    char fallback_encoding[32];
+    int error_suggestions_enabled;
+    char error_page_templates[8][256];
+    // 工作池：accept 线程 + 动态 worker 线程池（堆分配，容量可运行时调整）
+    pthread_t* workers;       // 动态分配，容量由 worker_capacity 决定
+    int worker_capacity;      // workers 数组当前分配容量
+    int worker_count;         // 实际已启动/在跑的 worker 数
+    int worker_active;
+    // 路由 hash 表（加速 O(n) -> O(1) 查找）
+    nl_web_route_t** route_hash;
+    int route_hash_size;
+    int route_hash_count;
+    // 数据驱动反向代理引擎（epoll 多路复用 + ring buffer 状态表）：
+    // P1: 抽取为 nl_web_engine_t 子结构，server 持有 engines[N]
+    // P6: SO_REUSEPORT 多实例（N 线程各自独占一条 ring，内核按四元组哈希分派连接）
+    nl_web_engine_t* engines;   // 引擎实例数组（P6：[N]，N=engine_count）
+    int engine_count;           // 引擎槽数组容量（伸缩后仍为槽位总数，不回缩）
+    int* engine_slots;          // [engine_idx] -> 当前活动连接数（统计用）
+    pthread_t* engine_threads;  // P6: [engine_count] 引擎线程句柄（多实例时各线程 join）
+    int engine_threads_ready;   // P6: 已就绪线程数（用于优雅关闭前等待）
+    // 第188轮：运行时自动伸缩（仅 auto 模式启用）
+    int engine_max;             // 伸缩上限 = 槽位数组容量（auto: 逻辑核数，1..32）
+    int engine_autoscale;       // 1=按负载在 [1, engine_max] 间自动增减实例
+    pthread_mutex_t engine_lock;// 保护 engines[] 槽位状态与线程句柄的增减
+    pthread_t scaler_thread;    // 伸缩监督线程（engine_autoscale 时存在）
+    int scaler_alive;           // 1=监督线程已启动（stop 时先 join 它）
+    // P6/P7 配置
+    int engine_threads_cfg;     // P6: 引擎实例数（0=自动=逻辑核数间伸缩；>0=固定实例数）
+    int max_conns_cfg;          // P6: 总连接预算（0=自动=ncpu*64；按 N 均分到每实例 ring cap）
+    int idle_timeout_ms;        // P7: 空闲超时（ms），防 slowloris；0=默认 30s
+    int force_legacy_pool;      // P5: 回退 legacy worker 池开关（1=旧行为，默认 0=引擎）
+    nl_redirect_type_t redirect_type; // 重定向默认类型（301/302），set/get_redirect_type 控制
+    // 第205轮 CONNECT：目标白名单（固定 16 条，不 malloc；host 精确匹配不区分
+    // 大小写，port=0 任意端口；空名单 = 拒绝所有 CONNECT，默认安全）
+    char connect_allow_host[16][256];
+    int  connect_allow_port[16];
+    int  connect_allow_cnt;
+};
+
+// 数据驱动 ring 容量：按"逻辑核数 × 64"动态定，1 核=64、8 核=512、16 核=1024，
+// 高压上限 4096（单线程 epoll 驱动 4k 连接无压力），避免小机器 ring 过大浪费内存。
+static int nl_web_proxy_ring_capacity(void) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    int cap = (int)ncpu * 64;
+    if (cap > 4096) cap = 4096;
+    if (cap < 64)  cap = 64;
+    return cap;
+}
+
+static struct nl_web_server* g_web_servers = NULL;
+static pthread_mutex_t g_web_servers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_auto_cleanup_enabled = 0;
+
+// 路由 hash 表辅助：FNV-1a 哈希
+static const int NL_ROUTE_HASH_SIZE = 128;
+
+static unsigned nl_route_hash(const char* path) {
+    /* 第192轮：FNV-1a 实现已下沉 src/common/nl_util.c（三平台一份实现） */
+    return nl_hash_fnv1a(path) % NL_ROUTE_HASH_SIZE;
+}
+
+static void nl_route_hash_init(nl_web_server_t* server) {
+    if (server->route_hash) return;
+    server->route_hash_size = NL_ROUTE_HASH_SIZE;
+    server->route_hash_count = 0;
+    server->route_hash = (nl_web_route_t**)calloc(NL_ROUTE_HASH_SIZE, sizeof(nl_web_route_t*));
+}
+
+// 重建 hash 表（清空后重新遍历主链表插入；route_hash[bucket] 存指向 route 的指针）
+// 采用线性探测：同桶碰撞时探测下一个桶位。桶存 route* 指针，不修改 route->next。
+static void nl_route_hash_insert_simple(nl_web_server_t* server, nl_web_route_t* route) {
+    if (!server->route_hash) return;
+    int start = (int)nl_route_hash(route->path);
+    for (int i = 0; i < server->route_hash_size; i++) {
+        int idx = (start + i) % server->route_hash_size;
+        if (server->route_hash[idx] == NULL) {
+            server->route_hash[idx] = route;
+            server->route_hash_count++;
+            return;
+        }
+        if (strcmp(server->route_hash[idx]->path, route->path) == 0) {
+            // 已存在，替换
+            server->route_hash[idx] = route;
+            return;
+        }
+    }
+    // 桶已满，降级为不插入
+}
+
+static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, const char* path) {
+    if (!server->route_hash) return NULL;
+    int start = (int)nl_route_hash(path);
+    for (int i = 0; i < server->route_hash_size; i++) {
+        int idx = (start + i) % server->route_hash_size;
+        nl_web_route_t* r = server->route_hash[idx];
+        if (r == NULL) return NULL;
+        if (strcmp(r->path, path) == 0) return r;
+    }
+    return NULL;
+}
+
+// 重建 hash 表：清空后遍历主链表逐个重新插入（需在持有 server->mutex 时调用）
+static void nl_route_hash_rebuild(nl_web_server_t* server) {
+    if (!server->route_hash) nl_route_hash_init(server);
+    for (int i = 0; i < server->route_hash_size; i++) server->route_hash[i] = NULL;
+    server->route_hash_count = 0;
+    for (nl_web_route_t* r = server->routes; r; r = r->next) {
+        nl_route_hash_insert_simple(server, r);
+    }
+}
+
+// Modern responsive CSS base
+static const char* nl_responsive_css = 
+    "<style>\n"
+    "  * { margin:0; padding:0; box-sizing:border-box; }\n"
+    "  body { font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); min-height:100vh; padding:20px; }\n"
+    "  .container { max-width:800px; margin:0 auto; background:#fff; border-radius:16px; box-shadow:0 20px 60px rgba(0,0,0,0.3); padding:40px; animation:fadeIn 0.5s ease-out; }\n"
+    "  @keyframes fadeIn { from{opacity:0; transform:translateY(-20px);} to{opacity:1; transform:translateY(0);} }\n"
+    "  h1 { color:#2d3748; font-size:2.5rem; margin-bottom:24px; }\n"
+    "  .btn { background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); color:white; border:none; padding:14px 28px; font-size:1rem; border-radius:8px; cursor:pointer; transition:transform 0.2s, box-shadow 0.2s; margin:8px; }\n"
+    "  .btn:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(102,126,234,0.4); }\n"
+    "  .btn:active { transform:translateY(0); }\n"
+    "  .counter { font-size:4rem; font-weight:800; color:#667eea; text-align:center; margin:24px 0; }\n"
+    "  input, textarea { width:100%%; padding:12px; border:2px solid #e2e8f0; border-radius:8px; font-size:1rem; transition:border-color 0.2s; margin:8px 0; }\n"
+    "  input:focus, textarea:focus { outline:none; border-color:#667eea; }\n"
+    "  .card { background:#f7fafc; border-radius:12px; padding:24px; margin:16px 0; border-left:4px solid #667eea; }\n"
+    "  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px,1fr)); gap:16px; }\n"
+    "  .stat { background:white; padding:24px; border-radius:12px; text-align:center; box-shadow:0 4px 12px rgba(0,0,0,0.1); }\n"
+    "  .stat-value { font-size:2.5rem; font-weight:800; color:#667eea; }\n"
+    "  .stat-label { color:#718096; font-size:0.9rem; margin-top:8px; }\n"
+    "</style>\n";
+
+static const char* nl_vue_cdn = 
+    "<script src=\"https://unpkg.com/vue@3/dist/vue.global.js\"></script>\n";
+
+// 连接上游服务器，成功返回套接字，失败返回 -1。
+// 依据 route 中已解析好的 upstream(host:port) 与 protocol 建立 TCP/TLS 连接。
+static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
+    char host[512];
+    int port = 0;
+    nl_proxy_protocol_t proto = route->protocol;
+
+    // 拆分 host:port（统一支持 [::1]:8080；缺省端口按协议补）
+    int def_port = (proto == NL_PROXY_HTTPS) ? 443 : 80;
+    port = def_port;
+    if (!nl_px_split_hostport(route->upstream, host, sizeof(host), &port, def_port)) {
+        snprintf(host, sizeof(host), "%s", route->upstream);
+        port = def_port;
+    }
+
+    // 地址解析：AF_UNSPEC 同时支持 IPv4 / IPv6 字面量与域名
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
+        // 保持旧行为：解析失败按本机回环处理（本地反代场景）
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+        if (getaddrinfo("127.0.0.1", portbuf, &hints, &res) != 0 || !res) return -1;
+    }
+
+    int up_sock = socket(res->ai_family, SOCK_STREAM, 0);
+    if (up_sock < 0) { freeaddrinfo(res); return -1; }
+
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (connect(up_sock, res->ai_addr, res->ai_addrlen) < 0) {
+        close(up_sock);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+
+    // 完成反代：HTTPS 上游需要 TLS 会话能力。契约由公共层统一探测与描述，
+    // 不满足必须让连接失败 —— 绝不"回退明文"（那会把本该加密的请求以明文
+    // 发往 TLS 端口，既泄漏内容又让上游返回乱码）。
+    if (proto == NL_PROXY_HTTPS) {
+        nl_px_tls_api api;
+        if (!nl_px_tls_contract_get(&api)) {
+            nl_log(NL_LOG_ERROR, "proxy: %s", nl_px_tls_contract_missing());
+            close(up_sock);
+            return -1;
+        }
+        /* TLS 握手/加密由后端隧道线程的连接会话（api.conn_wrap）完成；
+         * 此处只确认契约完整，不能要求旧版 api.handshake 钩子。 */
+    }
+
+    return up_sock;
+}
+
+/* 第205轮 CONNECT：直连隧道目标（getaddrinfo → socket → connect），逐地址族
+ * 尝试（IPv4/IPv6），5 秒收发超时防挂死。不复用 nl_proxy_connect_upstream
+ * （它按 route 取地址且解析失败回退回环 —— CONNECT 语义绝不允许回退）。
+ * 成功返回 fd（仍为阻塞态，调用方用完切非阻塞），失败返回 -1。 */
+static int pr_connect_direct(const char* host, int port) {
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+/* 路由查找在下方实现（进程内分发回调需要提前声明） */
+static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t** out_r);
+/* 第206轮：WS 关闭通知（pr_free_slot 统一收口调用，定义在后方帧阶段块） */
+static void pr_ws_notify_close(nl_web_engine_t* eng, int idx);
+
+/* ============================================================
+ * 进程内路由分发（H2 stream 直调，免去本机回放 socket 一跳）
+ * 回调由公共层 nl_px_local_dispatch 调用：只查路由 / 建上游连接。
+ * ============================================================ */
+/* 第204轮：请求级路由预查缓存（线程本地）——引擎 dispatch 已查过一次路由，
+ * plan_build 内部回调命中此缓存可免二次拿 s->mutex（引擎线程数↑时锁竞争是
+ * 吞吐下降主因之一）。仅引擎分发路径写入、同请求内 plan_build 一次性消费；
+ * H2 桥接 / legacy 等其他调用方为 NULL，走原查询路径。 */
+static __thread nl_web_route_t* g_pr_pre_route = NULL;
+static __thread char g_pr_pre_path[4096];
+
+static int pr_local_lookup_linux(void* ctx, const char* path, nl_px_local_route* out) {
+    nl_web_server_t* s = (nl_web_server_t*)ctx;
+    if (!s || !path || !out) return 0;
+    nl_web_route_t* r = NULL;
+    if (g_pr_pre_route && strcmp(g_pr_pre_path, path) == 0) {
+        r = g_pr_pre_route;
+        g_pr_pre_route = NULL;   /* 一次性命中即清，杜绝陈旧指针 */
+    } else if (pr_lookup_route(s, path, &r) < 0 || !r) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    out->redirect_code = (s->redirect_type == NL_REDIRECT_PERMANENT) ? 301 : 302;
+    switch (r->type) {
+    case NL_ROUTE_TYPE_CONTENT:
+        out->type = NL_PX_LOCAL_CONTENT;
+        out->content = r->content;
+        out->content_len = r->content_size;
+        out->content_type = r->content_type;
+        return 1;
+    case NL_ROUTE_TYPE_FILE:
+        out->type = NL_PX_LOCAL_FILE;
+        out->file_path = r->file_path;
+        out->content_type = r->content_type;
+        return 1;
+    case NL_ROUTE_TYPE_REDIRECT:
+        out->type = NL_PX_LOCAL_REDIRECT;
+        out->redirect_url = r->redirect_url;
+        return 1;
+    case NL_ROUTE_TYPE_PROXY:
+        out->type = NL_PX_LOCAL_PROXY;
+        out->protocol = (r->protocol == NL_PROXY_HTTPS) ? NL_PX_LOCAL_PROTO_HTTPS
+                      : (r->protocol == NL_PROXY_TCP) ? NL_PX_LOCAL_PROTO_TCP
+                      : NL_PX_LOCAL_PROTO_HTTP;
+        out->upstream = r->upstream;
+        out->dir_prefix = r->is_prefix ? r->path : NULL;   // 第195轮：目录转发
+        out->up_uri = r->up_uri;                           // 空=路径原样透传
+        return 1;
+    case NL_ROUTE_TYPE_DIR:
+        // 第203轮：目录/文件端点——端点即根，file_path 存磁盘根（目录或文件）
+        out->type = NL_PX_LOCAL_DIR;
+        out->file_path = r->file_path;
+        out->dir_prefix = r->path;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static intptr_t pr_local_connect_linux(void* ctx, const nl_px_local_route* route) {
+    (void)ctx;
+    if (!route || !route->upstream || route->protocol != NL_PX_LOCAL_PROTO_HTTP) return -1;
+    char host[256];
+    int port = 80;
+    if (!nl_px_split_hostport(route->upstream, host, sizeof(host), &port, 80)) return -1;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, SOCK_STREAM, 0);
+    if (fd < 0) { freeaddrinfo(res); return -1; }
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+    return (intptr_t)fd;
+}
+
+static const nl_px_local_ops g_pr_local_ops_linux = {
+    pr_local_lookup_linux, pr_local_connect_linux
+};
+
+// ============ 数据驱动反向代理引擎（epoll 多路复用 + ring buffer）============
+// 状态位定义（无状态字节，不建对象）：
+//   bit0 = 方向：0 等待上游可读（C->U 已读完请求），1 等待上游可写（U->C 在写响应）
+//   bit1 = 上游 EOF 已发生
+//   bit7 = 该 ring 槽活跃
+// 事件流：epoll data.u32 = idx；查 state[idx] 驱动读/写；EAGAIN 不切方向；
+//         EOF 或写满后 close 双 fd + epoll_ctl DEL + 归还 free 栈。
+
+#define PR_ST_DIR_W     0x01  // 切方向（bit0）
+#define PR_ST_UP_EOF    0x02  // 上游已 EOF
+#define PR_ST_KA        0x04  // 第204轮：客户端请求意图 keep-alive（响应头与复用判定依据）
+#define PR_ST_EPOUT     0x08  // 第211轮：已挂 EPOLLOUT（慢客户端补发）；pr_conn_keep
+                             // 据此只在真挂过时才 MOD 摘除，小响应每请求省 1 次 epoll_ctl
+#define PR_ST_TLS       0x40  // HTTPS 上游：已移交隧道线程，引擎不再投递/关闭其 fd
+#define PR_ST_ACTIVE    0x80  // 槽活跃
+#define PR_PROXY_BUF_SZ 65536
+
+// 上游响应 framing / chunked 状态与公共层（src/common/nl_proxy_core.h）共用同一套取值；
+// 槽位数组按平台生命周期存储，解析逻辑只此一份（三平台不再各写一遍）。
+#define PR_UP_HDR     NL_PX_UP_HDR
+#define PR_UP_CL      NL_PX_UP_CL
+#define PR_UP_CHUNK   NL_PX_UP_CHUNK
+#define PR_UP_DONE    NL_PX_UP_DONE
+#define PR_UP_EOF     NL_PX_UP_EOF
+#define PR_UP_TUNNEL  NL_PX_UP_TUNNEL
+
+#define PR_CHUNK_SIZE    NL_PX_CHUNK_SIZE
+#define PR_CHUNK_DATA    NL_PX_CHUNK_DATA
+#define PR_CHUNK_CRLF    NL_PX_CHUNK_CRLF
+#define PR_CHUNK_TRAILER NL_PX_CHUNK_TRAILER
+
+// ---- P2: 全异步输出状态机 ----
+// 角色：本地服务 vs 代理转发
+#define PR_ROLE_LOCAL  0
+#define PR_ROLE_PROXY  1
+// 状态机阶段（uint8）
+#define PR_PHASE_READ_REQ     0  // 读请求头（首包~到 \n）
+#define PR_PHASE_DISPATCH     1  // 已解析首行，路由查找
+#define PR_PHASE_SERVE_OUT    2  // 本地响应发送中（outbuf 未发完）
+#define PR_PHASE_SERVE_FILE   3  // 本地文件流式发送中（fread 块推进）
+#define PR_PHASE_PROXY_CONN   4  // 上游已连接，等待可写/收响应
+#define PR_PHASE_PROXY_PUMP   5  // 上游 pump 双向透传（已实现）
+#define PR_PHASE_DRAIN_REQ    6  // 第204轮：消费本地路由请求 body 余量（收完按 KA 复用/关闭）
+#define PR_PHASE_CONNECT_TUNNEL 7 // 第205轮：HTTP CONNECT 真隧道（裸字节双向透传，隧道关闭即整体关闭，不回 KA 复用）
+#define PR_PHASE_WS           8  // 第206轮：WS 帧阶段（101 已切换，脱离 HTTP 状态机，EOF/错误直接关）
+// body 来源类型
+#define PR_BODY_NONE  0
+#define PR_BODY_MEM   1  // 内存内容（content 路由）
+#define PR_BODY_FILE  2  // 文件流式（file 路由，fread 块）
+#define PR_BODY_SENDFILE 3  // P10: sendfile 零拷贝（file 路由，Linux 专用）
+
+// 给 proxy 连接分配 ring 槽（O(1) 取回收栈顶），失败返回 -1
+static int pr_alloc_slot(nl_web_engine_t* eng) {
+    if (eng->count >= eng->cap || eng->free_top < 0) return -1;
+    int idx = eng->free[eng->free_top--];
+    /* 第188轮：count 会被伸缩监督线程跨线程读取（负载信号），写侧改原子 */
+    __atomic_add_fetch(&eng->count, 1, __ATOMIC_RELAXED);
+    return idx;
+}
+
+// 归还 ring 槽
+static void pr_free_slot(nl_web_engine_t* eng, int idx) {
+    if (idx < 0 || idx >= eng->cap) return;
+    /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
+     * PR_PHASE_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
+     * 必须在清理 pr_route_ptr/pr_state 之前执行（回调要取路由与 user_data）。 */
+    pr_ws_notify_close(eng, idx);
+    if (eng->pr_hbuf[idx])     { free(eng->pr_hbuf[idx]);     eng->pr_hbuf[idx] = NULL; }
+    if (eng->pr_hbuf_out[idx]) { free(eng->pr_hbuf_out[idx]); eng->pr_hbuf_out[idx] = NULL; }
+    if (eng->pr_up_buf[idx])   { free(eng->pr_up_buf[idx]);   eng->pr_up_buf[idx] = NULL; }
+    if (eng->pr_up_key && eng->pr_up_key[idx]) { free(eng->pr_up_key[idx]); eng->pr_up_key[idx] = NULL; }
+    // P2/P3: 本地响应缓冲 + 文件句柄释放
+    // BODY_FILE: pr_body_src 指向 FILE*，需 fclose
+    // BODY_MEM:  pr_body_src 指向 route->content（引擎持有），不 free
+    if (eng->pr_outbuf[idx])   { free(eng->pr_outbuf[idx]);   eng->pr_outbuf[idx] = NULL; }
+    if (eng->pr_body_src[idx]) {
+        if (eng->pr_body_kind[idx] == PR_BODY_FILE)
+            fclose((FILE*)eng->pr_body_src[idx]);
+        else if (eng->pr_body_kind[idx] == PR_BODY_SENDFILE)
+            close((int)(intptr_t)eng->pr_body_src[idx]);  /* P10: sendfile fd */
+        eng->pr_body_src[idx] = NULL;
+    }
+    eng->pr_state[idx] = 0;
+    eng->pr_fd_client[idx] = -1;
+    eng->pr_fd_upstream[idx] = 0;
+    eng->pr_route_idx[idx] = -1;
+    if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;   // P5: 重置缓存的 route 指针
+    if (eng->pr_last_active_ms) eng->pr_last_active_ms[idx] = 0;  // P7: 重置空闲超时时间戳
+    if (eng->pr_hdr_len) eng->pr_hdr_len[idx] = 0;
+    if (eng->pr_remain) eng->pr_remain[idx] = 0;
+    if (eng->pr_up) nl_px_upstate_reset(&eng->pr_up[idx]);
+    // P2: 重置全异步输出字段
+    if (eng->pr_role) eng->pr_role[idx] = PR_ROLE_LOCAL;
+    if (eng->pr_phase) eng->pr_phase[idx] = PR_PHASE_READ_REQ;
+    if (eng->pr_out_len) eng->pr_out_len[idx] = 0;
+    if (eng->pr_out_off) eng->pr_out_off[idx] = 0;
+    if (eng->pr_body_remain) eng->pr_body_remain[idx] = 0;
+    if (eng->pr_body_offset) eng->pr_body_offset[idx] = 0;
+    if (eng->pr_body_kind) eng->pr_body_kind[idx] = PR_BODY_NONE;
+    if (eng->pr_use_chunked) eng->pr_use_chunked[idx] = 0;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    eng->free[++(eng->free_top)] = idx;
+    if (__atomic_load_n(&eng->count, __ATOMIC_RELAXED) > 0)
+        __atomic_sub_fetch(&eng->count, 1, __ATOMIC_RELAXED);
+    // 第190轮：背压解除 —— ring 满时 listen 已被摘除，有空闲槽位就挂回 epoll。
+    // 必须在 count-- / free_top++ 之后，保证挂回后 accept立刻拿得到槽。
+    if (eng->ring_full && eng->epfd >= 0 && eng->sock >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.u32 = 0xFFFFFFFFu;   // 哨兵：listen fd（与注册处一致）
+        if (epoll_ctl(eng->epfd, EPOLL_CTL_ADD, eng->sock, &ev) == 0)
+            eng->ring_full = 0;
+    }
+}
+
+/* ---------------- HTTPS 上游 TLS 隧道（Linux） ----------------
+ * 线程独占两个 fd 完成 TLS 握手与双向收发；结束后只写完成标记并唤醒管道，
+ * 槽位一律由引擎线程回收（单线程 epoll 模型不允许多线程改 ring）。
+ * ------------------------------------------------------------ */
+typedef struct pr_tls_tunnel_arg_linux {
+    nl_web_engine_t* eng;
+    int  idx;
+    int  cfd, ufd;
+    int  init_len;
+    char* init;
+    char host[512];
+} pr_tls_tunnel_arg_linux_t;
+
+static void* pr_tls_tunnel_thread_linux(void* param) {
+    pr_tls_tunnel_arg_linux_t* a = (pr_tls_tunnel_arg_linux_t*)param;
+    nl_web_engine_t* eng = a->eng;
+    int idx = a->idx, cfd = a->cfd, ufd = a->ufd;
+    int init_len = a->init_len;
+    char* init = a->init;
+    char host[512];
+    memcpy(host, a->host, sizeof(host));
+    free(a);
+
+    nl_px_tls_api api;
+    void* tls_conn = NULL;
+    const char* alpn = NULL;
+    if (nl_px_tls_contract_get(&api) && api.conn_wrap && api.conn_read &&
+        api.conn_write && api.conn_free)
+        tls_conn = api.conn_wrap(ufd, host, &alpn);
+
+    if (!tls_conn) {
+        nl_log(NL_LOG_ERROR,
+                  "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)", host);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        close(ufd);
+    } else if (alpn && strcmp(alpn, "h2") == 0) {
+        /* 上游协商出 h2：改用 H2 帧交换（内部负责关闭双方 fd 与释放 TLS 会话） */
+        (void)nl_px_h2_upstream_run((intptr_t)cfd, (intptr_t)ufd, tls_conn, &api,
+                                    init, init_len, 60000);
+    } else {
+        (void)nl_px_tls_tunnel_run((intptr_t)cfd, (intptr_t)ufd, tls_conn, &api,
+                                   init, init_len, 60000);
+    }
+    free(init);
+
+    eng->pr_fd_client[idx] = -1;
+    eng->pr_fd_upstream[idx] = 0;
+    __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
+    char b = 1;
+    ssize_t wn = write(eng->wake_pipe[1], &b, 1);
+    (void)wn;
+    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* 把已建立的上游连接移交隧道线程；成功 1，失败已回 502 并回收槽位。 */
+static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int ufd,
+                                     const char* host, const char* init, int init_len) {
+    int slot_ok = (eng && idx >= 0 && idx < eng->cap &&
+                   eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
+    if (!slot_ok || !init || init_len <= 0) {
+        if (cfd >= 0) { send_http_error(cfd, 502, "Bad Gateway"); close(cfd); }
+        if (ufd > 0) close(ufd);
+        if (slot_ok) { eng->pr_fd_client[idx] = -1; eng->pr_fd_upstream[idx] = 0; pr_free_slot(eng, idx); }
+        return 0;
+    }
+
+    pr_tls_tunnel_arg_linux_t* a = (pr_tls_tunnel_arg_linux_t*)calloc(1, sizeof(*a));
+    if (a) {
+        a->init = (char*)malloc((size_t)init_len);
+        if (!a->init) { free(a); a = NULL; }
+    }
+    if (!a) {
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        close(ufd);
+        eng->pr_fd_client[idx] = -1;
+        eng->pr_fd_upstream[idx] = 0;
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    memcpy(a->init, init, (size_t)init_len);
+    a->init_len = init_len;
+    a->eng = eng;
+    a->idx = idx;
+    a->cfd = cfd;
+    a->ufd = ufd;
+    snprintf(a->host, sizeof(a->host), "%s", host ? host : "");
+
+    // 引擎不再监听客户端 fd（上游 fd 从未注册）；fd 由隧道线程最终 close
+    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+    eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
+
+    __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, pr_tls_tunnel_thread_linux, a) != 0) {
+        __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        close(ufd);
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
+/* ------------------------------------------------------------
+ * HTTP/2 明文（h2c）桥接：整条连接移交公共层 nl_px_h2（平台无关）。
+ * 槽位复用 PR_ST_TLS 语义：引擎不再监听该 fd，线程退出后写完成标记并
+ * 唤醒管道，槽位仍由引擎线程统一回收（单线程 epoll 不允许跨线程改 ring）。
+ * ------------------------------------------------------------ */
+typedef struct pr_h2_arg_linux {
+    nl_web_engine_t* eng;
+    int  idx;
+    int  cfd;
+    int  init_len;
+    int  is_upgrade;
+    char* init;
+} pr_h2_arg_linux_t;
+
+static void* pr_h2_thread_linux(void* param) {
+    pr_h2_arg_linux_t* a = (pr_h2_arg_linux_t*)param;
+    nl_web_engine_t* eng = a->eng;
+    int idx = a->idx, cfd = a->cfd;
+    int init_len = a->init_len, is_upgrade = a->is_upgrade;
+    char* init = a->init;
+    unsigned short port = (unsigned short)eng->server->port;
+    free(a);
+
+    (void)nl_px_h2_bridge_run((intptr_t)cfd, (int)port, init,
+                              (size_t)init_len, is_upgrade, 60000,
+                              eng->server, &g_pr_local_ops_linux);
+    free(init);
+
+    eng->pr_fd_client[idx] = -1;
+    eng->pr_fd_upstream[idx] = 0;
+    __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
+    char b = 1;
+    ssize_t wn = write(eng->wake_pipe[1], &b, 1);
+    (void)wn;
+    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* 移交成功返回 1；失败已回 502 并回收槽位（返回 0） */
+static int pr_h2_start_bridge_linux(nl_web_engine_t* eng, int idx, int cfd,
+                                    const char* init, int init_len, int is_upgrade) {
+    int slot_ok = (eng && idx >= 0 && idx < eng->cap &&
+                   eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
+    if (!slot_ok || !init || init_len <= 0) {
+        if (cfd >= 0) { send_http_error(cfd, 502, "Bad Gateway"); close(cfd); }
+        if (slot_ok) { eng->pr_fd_client[idx] = -1; eng->pr_fd_upstream[idx] = 0; pr_free_slot(eng, idx); }
+        return 0;
+    }
+
+    pr_h2_arg_linux_t* a = (pr_h2_arg_linux_t*)calloc(1, sizeof(*a));
+    if (a) {
+        a->init = (char*)malloc((size_t)init_len);
+        if (!a->init) { free(a); a = NULL; }
+    }
+    if (!a) {
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        eng->pr_fd_client[idx] = -1;
+        eng->pr_fd_upstream[idx] = 0;
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    memcpy(a->init, init, (size_t)init_len);
+    a->init_len = init_len;
+    a->eng = eng;
+    a->idx = idx;
+    a->cfd = cfd;
+    a->is_upgrade = is_upgrade;
+
+    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+    eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
+
+    __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, pr_h2_thread_linux, a) != 0) {
+        __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
+// 忽略大小写前缀判断已下沉 src/common/nl_proxy_core.c（nl_px_ci_starts），
+// 三平台共用同一份实现；此处只保留“槽位数组 ↔ 解析上下文”的映射。
+
+// 旁路解析被转发的上游字节（bytes 方向：上游→客户端），判定响应是否完整可复用。
+// 绝不修改 bytes（转发必须字节级原样）。状态映射已统一在 nl_px_upstate。
+static void pr_parse_upstream_bytes(nl_web_engine_t* eng, int idx, const char* data, size_t len) {
+    if (!eng || !eng->pr_up || !eng->pr_hbuf_out || !eng->pr_hbuf_out[idx]) return;
+    (void)nl_px_upstate_feed(&eng->pr_up[idx], eng->pr_hbuf_out[idx], 8192, data, len);
+}
+
+// 读 route 表，找 path 命中的 route（用于 pr_route_idx 下标定位）
+// 在路由表里按 path 查找，返回下标；同时（可选）把命中 route 指针写入 *out_r。
+// 一次拿锁同时得到 idx + 指针，避免热路径二次拿锁遍历（P5 锁竞争优化）。
+// 第203轮：路径匹配三阶段（path 可能含 query，来自引擎请求行）：
+//   ① 字面精确（剥 query、不解码不折叠）—— 保持"精确 > 前缀"；
+//   ② DIR 字面前缀（最长优先，边界 = 下一字符 '/' 或结尾）—— 目录端点把
+//      端点当根，"/web/../../x" 这类全局越根路径必须先按字面命中 /web
+//      端点，再由公共层 clamp 解释，不能被 normalize 折叠成 /x 后错配；
+//   ③ 规范化匹配（nl_px_path_match 内部 normalize，精确 > 最长前缀；
+//      DIR 路由不参与 —— 其前缀匹配由②带边界负责，避免 /webx 被 /web 吞掉）。
+// 命中优先级：精确 > DIR 前缀 > 其它前缀。
+static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t** out_r) {
+    char lit[4096];                               // 字面 path（剥 query/fragment；引擎 path 缓冲 4096）
+    size_t ln = 0;
+    while (path[ln] && path[ln] != '?' && path[ln] != '#') ln++;
+    if (ln >= sizeof(lit)) ln = sizeof(lit) - 1;  // 超长截断 → 与 normalize ENOSPC 同为拒绝
+    memcpy(lit, path, ln);
+    lit[ln] = '\0';
+
+    int idx = 0;
+    int dir_idx = -1, best_idx = -1;
+    size_t dir_len = 0, best_len = 0;
+    nl_web_route_t* dir_r = NULL;
+    nl_web_route_t* best_r = NULL;
+    if (out_r) *out_r = NULL;
+    pthread_mutex_lock(&s->mutex);
+    for (nl_web_route_t* r = s->routes; r; r = r->next, idx++) {
+        if (strcmp(r->path, lit) == 0) {          // ① 字面精确
+            if (out_r) *out_r = r;
+            pthread_mutex_unlock(&s->mutex);
+            return idx;
+        }
+        if (r->type == NL_ROUTE_TYPE_DIR) {       // ② DIR 字面前缀
+            size_t plen = strlen(r->path);
+            if (ln >= plen && memcmp(r->path, lit, plen) == 0 &&
+                (lit[plen] == '\0' || lit[plen] == '/') &&
+                (dir_idx < 0 || plen > dir_len)) {
+                dir_len = plen;
+                dir_idx = idx;
+                dir_r = r;
+            }
+        }
+    }
+    idx = 0;
+    for (nl_web_route_t* r = s->routes; r; r = r->next, idx++) {
+        if (r->type == NL_ROUTE_TYPE_DIR) continue;       // ③ 排除 DIR（边界由②负责）
+        if (nl_px_path_match(r->path, path)) {
+            if (out_r) *out_r = r;
+            pthread_mutex_unlock(&s->mutex);
+            return idx;
+        }
+        if (r->is_prefix && nl_px_path_match_prefix(r->path, path)) {
+            size_t plen = strlen(r->path);
+            if (best_r == NULL || plen > best_len) {   // 最长前缀；同长取链表先出现者
+                best_len = plen;
+                best_idx = idx;
+                best_r = r;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->mutex);
+    if (dir_idx >= 0) {                         // DIR 端点优先于其它前缀
+        if (out_r) *out_r = dir_r;
+        return dir_idx;
+    }
+    if (best_r) {
+        if (out_r) *out_r = best_r;
+        return best_idx;
+    }
+    return -1;
+}
+
+// 把 proxy 连接注册进 epoll：客户端 + 上游双 fd，EAGAIN 自动 re-attach
+static void pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.u32 = (uint32_t)idx;
+    epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &ev);
+    if (ufd > 0) {
+        ev.data.u32 = (uint32_t)idx | 0x40000000u;  // 高位 0x40000000 标记"上游侧"
+        epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &ev);
+    }
+}
+
+// ---- P2: 全异步本地输出辅助函数 ----
+
+// 构造本地响应到 outbuf（header + body 头），设置 pr_phase / pr_body_kind 等。
+// 返回 1=成功（outbuf 已构造，需进入发送流程），0=失败（已直接写错误响应）。
+// redirect 路由：直接构造 302 到 outbuf；
+// content 路由：header + 全部 body 塞进 outbuf（P2 阶段内存整块）；
+// file 路由：header 塞进 outbuf，body 走 fread 分块（PR_BODY_FILE）。
+static int pr_build_local_response(nl_web_engine_t* eng, int idx,
+                                   const nl_web_route_t* r,
+                                   const char* method, const char* path,
+                                   char* out, int out_cap) {
+    (void)r;   /* 路由信息由公共层按 path 重新查表，避免两处状态不一致 */
+    // RFC 7231: HEAD 与 GET 返回相同头（含 Content-Length），但不带 body。
+    int is_head = (method && strcmp(method, "HEAD") == 0);
+    int cfd = eng->pr_fd_client[idx];
+    /* 第204轮：keep-alive 由状态机在解析阶段判定（PR_ST_KA 位），传入 plan_build
+     * 让 200/3xx 响应头的 Connection 与实际复用行为一致（修复空壳响应）。 */
+    int ka = (eng->pr_state[idx] & PR_ST_KA) != 0;
+
+    // 查路由 + 状态码 + 响应头统一由公共层生成（与 H2 进程内分发同源）。
+    nl_px_local_plan plan;
+    if (nl_px_local_plan_build(eng->server, &g_pr_local_ops_linux, path, is_head, ka, &plan) != 1 ||
+        plan.head_len == 0 || plan.head_len >= (size_t)out_cap) {
+        const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
+        return 0;
+    }
+
+    /* >=400 错误响应：plan_build 契约固定 Connection: close，同步写出后调用方
+     * 必须关闭连接；status<400 的 3xx 重定向走下方异步路径（头随 ka 判定）。 */
+    if (plan.status >= 400) {
+        send(cfd, plan.head, plan.head_len, MSG_NOSIGNAL);
+        return 0;
+    }
+
+    // P10: file 路由先打开 fd（sendfile 零拷贝），失败回 404 后关闭。
+    int ffd = -1;
+    if (plan.type == NL_PX_LOCAL_FILE) {
+        ffd = open(plan.file_path, O_RDONLY);
+        if (ffd < 0) {
+            const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
+            return 0;
+        }
+    }
+
+    // 头拷进输出缓冲（调用方传入的 out 就是 pr_outbuf[idx]，只拷一次）
+    memcpy(out, plan.head, plan.head_len);
+    eng->pr_out_len[idx]      = (int)plan.head_len;
+    eng->pr_out_off[idx]      = 0;
+    eng->pr_role[idx]         = PR_ROLE_LOCAL;
+    eng->pr_phase[idx]        = PR_PHASE_SERVE_OUT;
+    eng->pr_use_chunked[idx]  = 0;   // 公共层统一给出 Content-Length
+
+    if (plan.type == NL_PX_LOCAL_FILE) {
+        eng->pr_body_src[idx]    = (void*)(intptr_t)ffd;   /* P10: 存 fd */
+        eng->pr_body_remain[idx] = is_head ? 0 : plan.file_size;
+        eng->pr_body_kind[idx]   = PR_BODY_SENDFILE;
+        eng->pr_body_offset[idx] = 0;                      /* sendfile 起始偏移 */
+    } else if (plan.type == NL_PX_LOCAL_CONTENT && plan.body && plan.body_len > 0 &&
+               !is_head &&
+               (size_t)plan.head_len + plan.body_len <= (size_t)out_cap) {
+        /* 第190轮：小 body 直接拼进 outbuf —— 头+body 一次 send 发完，
+         * 省掉一次 epoll 往返 + 一次 send 系统调用（短连接小响应是最高频路径）。
+         * 放不下（head+body > out_cap）才退回原分块流式发送。 */
+        memcpy(out + plan.head_len, plan.body, plan.body_len);
+        eng->pr_out_len[idx]     = (int)((size_t)plan.head_len + plan.body_len);
+        eng->pr_body_src[idx]    = NULL;
+        eng->pr_body_remain[idx] = 0;
+        eng->pr_body_kind[idx]   = PR_BODY_NONE;
+    } else {
+        // CONTENT：body 借用路由表内容；REDIRECT：无 body。
+        eng->pr_body_src[idx]    = (void*)plan.body;
+        eng->pr_body_remain[idx] = is_head ? 0 : (int64_t)plan.body_len;
+        eng->pr_body_kind[idx]   = plan.body_len ? PR_BODY_MEM : PR_BODY_NONE;
+    }
+    return 1;
+}
+
+// 全异步发送 outbuf（head/body 已构造在 pr_outbuf[idx]）。
+// 若 EAGAIN 则注册 EPOLLOUT，由事件循环补发。
+// 返回值：1=已全部发出（可进入 FILE 续读，或经 pr_conn_finish 按状态机复用/关闭），0=仍有剩余等 EPOLLOUT，-1=错误需关闭。
+static int pr_flush_local_out(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    int* out_len = eng->pr_out_len;
+    int* out_off = eng->pr_out_off;
+    char* buf = eng->pr_outbuf[idx];
+    while (out_off[idx] < out_len[idx]) {
+        ssize_t w = send(cfd, buf + out_off[idx], (size_t)(out_len[idx] - out_off[idx]), MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // 注册 EPOLLOUT，等下次事件补发
+                struct epoll_event ouv;
+                memset(&ouv, 0, sizeof(ouv));
+                ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                ouv.data.u32 = (uint32_t)idx;
+                epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
+                eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
+                return 0;
+            }
+            return -1;
+        }
+        if (w == 0) return -1;
+        out_off[idx] += (int)w;
+    }
+    return 1;  // 全部发出
+}
+
+/* ============================================================
+ * 第204轮：连接状态机统一收尾（缺陷1/2/3 修复核心）
+ * 响应完成 / 错误路径一律经此收口：不存在"头声称 close 却悬空不关"
+ * 或"复用却不清理状态导致下一请求 400"的分叉路径。
+ * ============================================================ */
+
+/* 上游连接释放：framing 判定可复用则归池，否则摘除并关闭（与空闲扫描同语义） */
+static void pr_conn_release_up(nl_web_engine_t* eng, int idx) {
+    int ufd = eng->pr_fd_upstream[idx];
+    if (ufd <= 0) return;
+    int poolable = (eng->pr_up && eng->pr_up[idx].up_parse == PR_UP_DONE &&
+                    eng->pr_up_key && eng->pr_up_key[idx] &&
+                    eng->pr_up_key[idx][0] && eng->up_pool);
+    if (poolable) {
+        nl_px_pool_put(eng->up_pool, eng->pr_up_key[idx], ufd);
+    } else {
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
+        close(ufd);
+    }
+    eng->pr_fd_upstream[idx] = 0;
+}
+
+/* 关闭连接并归还槽位（客户端与上游一并释放，无 fd 泄漏） */
+static void pr_conn_close(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    pr_conn_release_up(eng, idx);
+    /* 第211轮：close 会自动把 fd 从 epoll 集摘除（内核 eventpoll_release），
+     * 此前的 epoll_ctl(DEL) 是冗余 syscall；单线程引擎内 close 后 fd 才可能
+     * 被下一次 accept 复用，无竞态。 */
+    if (cfd >= 0) close(cfd);
+    pr_free_slot(eng, idx);
+}
+
+/* keep-alive 复用：释放本请求响应资源、清 per-请求状态、摘 EPOLLOUT，
+ * 保留槽位与连接。hbuf 中的管道化残留（pr_hdr_len）刻意保留 —— 调用方
+ * 据此立即调 pr_parse_dispatch 处理下一请求，无需等待新事件。 */
+static void pr_conn_keep(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    /* 第211轮：先取 EPOLLOUT 挂载标志 —— 下方状态重置会清掉该位。
+     * 小响应从不挂 EPOLLOUT，此前无条件 MOD 是每 keep-alive 请求 1 次
+     * 冗余 epoll_ctl（水平触发下不摘也不会忙等，因为根本没挂上）。 */
+    int epout = (eng->pr_state[idx] & PR_ST_EPOUT) != 0;
+    /* 流式响应资源（与 pr_free_slot 相同语义，但槽位不归还） */
+    if (eng->pr_body_src[idx]) {
+        if (eng->pr_body_kind[idx] == PR_BODY_FILE)
+            fclose((FILE*)eng->pr_body_src[idx]);
+        else if (eng->pr_body_kind[idx] == PR_BODY_SENDFILE)
+            close((int)(intptr_t)eng->pr_body_src[idx]);
+        eng->pr_body_src[idx] = NULL;
+    }
+    pr_conn_release_up(eng, idx);   /* 上游归池/关闭，避免残留 fd 被下次分发误用 */
+    /* 清 per-请求状态；保留 hbuf（管道化残留）/ outbuf / up_buf 等可复用缓冲 */
+    eng->pr_state[idx]       = PR_ST_ACTIVE;   /* 清 DIR_W / KA / UP_EOF */
+    eng->pr_role[idx]        = PR_ROLE_LOCAL;
+    eng->pr_phase[idx]       = PR_PHASE_READ_REQ;
+    eng->pr_route_idx[idx]   = -1;
+    if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;
+    eng->pr_out_len[idx]     = 0;
+    eng->pr_out_off[idx]     = 0;
+    eng->pr_remain[idx]      = 0;
+    eng->pr_body_remain[idx] = 0;
+    eng->pr_body_offset[idx] = 0;
+    eng->pr_body_kind[idx]   = PR_BODY_NONE;
+    eng->pr_use_chunked[idx] = 0;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    if (eng->pr_up) nl_px_upstate_reset(&eng->pr_up[idx]);
+    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    /* 摘掉 EPOLLOUT（写方向已无未尽事项，不摘会被水平触发可写打成忙等），只留可读 */
+    if (cfd >= 0 && epout) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLRDHUP;
+        ev.data.u32 = (uint32_t)idx;
+        epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev);
+    }
+}
+
+/* 响应完成统一出口：先按需消费未读请求 body（带未读数据 close 会触发 RST
+ * 冲掉客户端已收响应，故 ka=0 也先收完再关），再按 keep-alive 决定去向。
+ * 返回 1=连接已复用且 hbuf 有残留需立即处理；0=已关闭或进入 DRAIN。 */
+static int pr_conn_finish(nl_web_engine_t* eng, int idx) {
+    if (eng->pr_req_drain && eng->pr_req_drain[idx] > 0) {
+        eng->pr_phase[idx] = PR_PHASE_DRAIN_REQ;
+        if (eng->pr_fd_client[idx] >= 0) {
+            struct epoll_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.events = EPOLLIN | EPOLLRDHUP;   /* 摘 EPOLLOUT 防可写事件风暴 */
+            ev.data.u32 = (uint32_t)idx;
+            epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ev);
+            eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
+        }
+        return 0;
+    }
+    if (eng->pr_state[idx] & PR_ST_KA) {
+        pr_conn_keep(eng, idx);
+        return 1;
+    }
+    pr_conn_close(eng, idx);
+    return 0;
+}
+
+// P3 统一流式 body 推进：按 pr_body_kind 拉取下一块到 outbuf，再 pr_flush_local_out。
+// 在 PR_PHASE_SERVE_FILE 阶段由事件循环调用（outbuf 排空后自动推进）。
+// P4: chunked 模式（pr_use_chunked[idx]）下，每块前加 "%x\r\n" 前缀，body 排空后发 "0\r\n\r\n"。
+// BODY_MEM：pr_body_src 指向 r->content（引擎持有），每次推进指针 + 剩余量。
+//   header 发完后 outbuf 直接复用（不 realloc 循环），body 块拷入同一缓冲。
+// BODY_FILE：pr_body_src 指向 FILE*，fread 64KB 块到独立 body 块缓冲（header 已发完）。
+static int pr_body_next_chunk(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    int64_t remain = eng->pr_body_remain[idx];
+    int use_chunked = eng->pr_use_chunked ? eng->pr_use_chunked[idx] : 0;
+
+    if (remain <= 0) {
+        // body 排空
+        if (use_chunked) {
+            // P4: 发终止 chunk "0\r\n\r\n"
+            // 第190轮：修复 UAF —— 旧代码 realloc(buf,8) 后又 free(buf)：
+            // realloc 原地返回时 pr_outbuf[idx] 悬垂（后续 use-after-free），
+            // 搬移返回时则是 double-free。outbuf 基础容量 8192 足够，直接原地写。
+            const char* tail = "0\r\n\r\n";
+            char* buf = eng->pr_outbuf[idx];
+            if (!buf) return -1;
+            memcpy(buf, tail, 5);
+            eng->pr_out_len[idx] = 5;
+            eng->pr_out_off[idx] = 0;
+        }
+        // 进入完成态，下次 flush 后关闭
+        eng->pr_phase[idx] = PR_PHASE_SERVE_OUT;
+        return 1;
+    }
+    int chunk = 65536;
+    if (remain < chunk) chunk = (int)remain;
+
+    if (eng->pr_body_kind[idx] == PR_BODY_MEM) {
+        // 指针推进：把下一块拷进现有 outbuf
+        // src 直接从 pr_body_src 取（每轮已推进过），不用 pr_out_off 偏移
+        char* buf = eng->pr_outbuf[idx];
+        // P4: chunked 模式下块前需加 "%x\r\n" 前缀，outbuf 需多留前缀空间
+        int prefix_len = use_chunked ? 16 : 0;   // "100000\r\n" 最多 8 字节，留 16
+        // header 块（8KB）发完后 outbuf 容量不足，需扩到 64KB + prefix_len
+        // 只扩一次，后续轮次 outbuf 已是 64KB 直接复用
+        if ((size_t)eng->pr_out_len[idx] < ((size_t)chunk + (size_t)prefix_len) &&
+            eng->pr_out_off[idx] >= eng->pr_out_len[idx]) {
+            // outbuf 已排空（header 发完或上一 body 块发完），扩到 64KB + prefix
+            char* nb = (char*)realloc(eng->pr_outbuf[idx], (size_t)65536 + (size_t)prefix_len + 1);
+            if (!nb) {
+                const char* e500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(cfd, e500, strlen(e500), MSG_NOSIGNAL);
+                return -1;
+            }
+            eng->pr_outbuf[idx] = nb;
+            buf = nb;
+        }
+        int off = 0;
+        if (use_chunked) {
+            // P4: 写 chunked 前缀 "%x\r\n"
+            off = snprintf(buf, 16, "%x\r\n", (unsigned)chunk);
+            if (off <= 0) off = 4;
+        }
+        const char* src = (const char*)eng->pr_body_src[idx];
+        memcpy(buf + off, src, (size_t)chunk);
+        eng->pr_out_len[idx] = off + chunk;
+        eng->pr_out_off[idx] = 0;   // 同步置 0，防 flush EAGAIN 时重复发
+        eng->pr_body_src[idx] = (char*)eng->pr_body_src[idx] + chunk;
+        eng->pr_body_remain[idx] -= chunk;
+        eng->pr_phase[idx] = PR_PHASE_SERVE_OUT;
+        return 1;
+    }
+
+    // P10: BODY_SENDFILE —— sendfile() 零拷贝（Linux 专用）。
+    // 内核直接把页缓存数据送进 socket，不经过用户态缓冲（省去 fread + memcpy + send 三步）。
+    // 文件路由固定 Content-Length（非 chunked），无需 chunk 前缀。
+    // pr_body_src 存 fd（intptr_t 转换），pr_body_offset 记录文件偏移（sendfile 自动推进）。
+    if (eng->pr_body_kind[idx] == PR_BODY_SENDFILE) {
+        int ffd = (int)(intptr_t)eng->pr_body_src[idx];
+        // 一次事件内循环发送直到 EAGAIN 或发完，减少 epoll 事件往返开销
+        while (eng->pr_body_remain[idx] > 0) {
+            size_t want = (size_t)eng->pr_body_remain[idx];
+            if (want > 1048576u) want = 1048576u;   // 单次上限 1MB，防长时间占用事件循环
+            ssize_t ns = sendfile(cfd, ffd, (off_t*)&eng->pr_body_offset[idx], want);
+            if (ns < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    // socket 写满：注册 EPOLLOUT，等下次可写事件续传
+                    struct epoll_event ouv;
+                    memset(&ouv, 0, sizeof(ouv));
+                    ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                    ouv.data.u32 = (uint32_t)idx;
+                    epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
+                    eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
+                    return 0;   // 有剩余，等 EPOLLOUT
+                }
+                return -1;      // 硬错误，调用方关闭
+            }
+            if (ns == 0) return -1;  // 文件被截断等异常（remain>0 但 sendfile 得 0）
+            eng->pr_body_remain[idx] -= ns;
+        }
+        // 全部发出：进入排空态（flush 返回 1 → remain==0 → 关闭，fd 由 pr_free_slot 关闭）
+        eng->pr_phase[idx] = PR_PHASE_SERVE_OUT;
+        return 1;
+    }
+
+    // BODY_FILE：fread 块到复用式 body 缓冲（outbuf 容量够则直接复用，不够 realloc 扩）
+    // 避免 P2 旧版"每块 malloc/free 新 64KB 块"的高频抖动；header 发完后 outbuf 只装 body 块。
+    FILE* fp = (FILE*)eng->pr_body_src[idx];
+    int prefix_len = use_chunked ? 16 : 0;
+    char* buf = eng->pr_outbuf[idx];
+    // outbuf 排空（header 发完或上一块发完）且容量不足 chunk+prefix → realloc 扩到 64KB+prefix
+    if ((size_t)eng->pr_out_len[idx] < ((size_t)chunk + (size_t)prefix_len) &&
+        eng->pr_out_off[idx] >= eng->pr_out_len[idx]) {
+        char* nb = (char*)realloc(buf, (size_t)65536 + (size_t)prefix_len + 1);
+        if (!nb) {
+            const char* e500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(cfd, e500, strlen(e500), MSG_NOSIGNAL);
+            return -1;
+        }
+        eng->pr_outbuf[idx] = nb;
+        buf = nb;
+    }
+    int off = 0;
+    if (use_chunked) {
+        off = snprintf(buf, 16, "%x\r\n", (unsigned)chunk);
+        if (off <= 0) off = 4;
+    }
+    size_t rd = fread(buf + off, 1, (size_t)chunk, fp);
+    eng->pr_out_len[idx] = off + (int)rd;
+    eng->pr_out_off[idx] = 0;
+    eng->pr_body_remain[idx] -= (int64_t)rd;
+    eng->pr_phase[idx] = PR_PHASE_SERVE_OUT;
+    return 1;
+}
+
+// 非阻塞泵：先补发上次未发完的余量（pr_remain），再读新数据转发。
+// 返回：1=可继续（EAGAIN/读满），0=对端 EOF，-1=错误。
+// 泵送状态机（含半包余量前移、旁路喂解析器）统一在 src/common/nl_px_io.c。
+static int pr_io_recv(intptr_t fd, char* buf, int cap) {
+    ssize_t n = recv((int)fd, buf, (size_t)cap, 0);
+    if (n > 0) return (int)n;
+    if (n == 0) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_PX_IO_WANT;
+    return NL_PX_IO_ERR;
+}
+static int pr_io_send(intptr_t fd, const char* buf, int len) {
+    ssize_t w = send((int)fd, buf, (size_t)len, MSG_NOSIGNAL);
+    if (w > 0) return (int)w;
+    if (w == 0) return 0;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return NL_PX_IO_WANT;
+    return NL_PX_IO_ERR;
+}
+static const nl_px_io_ops g_pr_io_ops = { pr_io_recv, pr_io_send };
+
+typedef struct {
+    nl_web_engine_t* eng;
+    int idx;
+    int parse_up;
+} pr_pump_cb_t;
+
+static void pr_pump_on_bytes(void* ud, const char* data, size_t len) {
+    pr_pump_cb_t* c = (pr_pump_cb_t*)ud;
+    if (c->eng->pr_last_active_ms) c->eng->pr_last_active_ms[c->idx] = pr_pool_now_ms();
+    if (c->parse_up) pr_parse_upstream_bytes(c->eng, c->idx, data, len);
+}
+
+static int pr_pump_once(nl_web_engine_t* eng, int idx, int from, int to, char* buf, size_t cap, int parse_up) {
+    pr_pump_cb_t cb;
+    cb.eng = eng;
+    cb.idx = idx;
+    cb.parse_up = parse_up;
+    return nl_px_pump(&g_pr_io_ops, from, to, buf, cap, &eng->pr_remain[idx],
+                      pr_pump_on_bytes, &cb);
+}
+
+// 把已收请求首行 + 剩余头构造为上游请求，写入 out，返回字节数（-1=失败）。
+// 调用方负责拿到字节数后用 send 发出；TCP 协议原样转发 raw_hdrs 字节。
+static int pr_build_upstream_http(nl_web_engine_t* eng, int idx,
+                                  const char* method, const char* path,
+                                  const char* proto,
+                                  const char* raw_hdrs, size_t raw_hdrs_len,
+                                  char* out, size_t out_cap) {
+    nl_web_server_t* s = eng->server;
+    // 持锁解析路由并复制上游地址：解锁后不再解引用共享路由对象（避免并发删路由的悬垂读）
+    nl_web_route_t* r = NULL;
+    pthread_mutex_lock(&s->mutex);
+    int rd = eng->pr_route_idx[idx];
+    int cur = 0;
+    for (nl_web_route_t* it = s->routes; it; it = it->next, cur++) {
+        if (cur == rd) { r = it; break; }
+    }
+    if (rd < 0 || !r) { pthread_mutex_unlock(&s->mutex); return -1; }
+    int is_tcp = (r->protocol == NL_PROXY_TCP);
+    char upstream[512];
+    snprintf(upstream, sizeof(upstream), "%s", r->upstream);
+    /* 第195轮：目录转发改写所需字段一并复制（解锁后不再解引用共享路由） */
+    int is_prefix = r->is_prefix;
+    char match_path[256], up_uri[256];
+    snprintf(match_path, sizeof(match_path), "%s", r->path);
+    snprintf(up_uri, sizeof(up_uri), "%s", r->up_uri);
+    pthread_mutex_unlock(&s->mutex);
+
+    if (is_tcp) return nl_px_passthrough(out, out_cap, raw_hdrs, raw_hdrs_len);
+
+    // 真实客户端 IP（旧实现硬编码 X-Forwarded-For: 127.0.0.1）
+    char peer_ip[48];
+    peer_ip[0] = '\0';
+    struct sockaddr_storage pa;
+    socklen_t pa_len = sizeof(pa);
+    memset(&pa, 0, sizeof(pa));
+    if (getpeername(eng->pr_fd_client[idx], (struct sockaddr*)&pa, &pa_len) == 0)
+        (void)nl_px_sockaddr_ip((const struct sockaddr*)&pa, peer_ip, sizeof(peer_ip));
+    /* 第195轮：目录转发路径改写（nginx proxy_pass URI 拼接语义）；
+     * up_uri 为空时 nl_px_dir_rewrite 原样拷贝，热路径开销仅为一次 strlen。 */
+    char rpath[4096];
+    const char* fwd_path = path;
+    if (up_uri[0]) {
+        if (nl_px_dir_rewrite(match_path, is_prefix, up_uri, path,
+                              rpath, sizeof(rpath)) > 0)
+            fwd_path = rpath;
+    }
+    // 请求行改写 / Host / XFF / 客户端头透传 / 空行终止符：公共层实现
+    return nl_px_build_request(out, out_cap, method, fwd_path, proto, upstream,
+                               raw_hdrs, raw_hdrs_len, peer_ip[0] ? peer_ip : NULL);
+}
+
+// 事件驱动主循环：在 web_server_thread 中运行（不建 worker 池，单线程泵 N 条连接）
+// P6: ring_cap_override > 0 时按指定容量初始化（多实例时 total_conns/N），否则按 ncpu*64
+
+/* 把 listen fd 上已排队的连接全部 accept 进 ring（EPOLLET/排空语义共用体）。
+ * 事件分支与缩容退役前的最终排空都走这里：退役时必须先把 backlog 收完，
+ * 否则关闭 listen fd 会把队列里未 accept 的连接直接 RST 掉。 */
+static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
+    for (;;) {
+        /* 第190轮：ring 满背压 —— 不 accept、不 close，把 listen 从 epoll 摘除，
+         * 连接留在内核 backlog 排队（SOMAXCONN），等 pr_free_slot 归还槽位时再挂回。
+         * 旧实现 accept 后直接 close，客户端收到无响应 RST（压测 13.8% 错误全因此）。 */
+        if (__atomic_load_n(&eng->count, __ATOMIC_RELAXED) >= eng->cap || eng->free_top < 0) {
+            if (!eng->ring_full) {
+                eng->ring_full = 1;
+                __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, listen_fd, NULL);
+            }
+            return;
+        }
+        /* 第211轮：accept4 一次拿到非阻塞 fd（省 accept+2×fcntl 共 3 次
+         * 系统调用），并补关 Nagle —— legacy 路径第205轮已关，engine 此前
+         * 漏设，小响应包与未发完的请求 ACK 粘连会引入约 40ms 延迟。 */
+        int cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK);
+        if (cfd < 0) break;
+        set_tcp_nodelay(cfd, 1);
+        int idx = pr_alloc_slot(eng);
+        if (idx < 0) {
+            /* 理论不可达（上方已按 count/free_top 拦截）；兜底：记扩容信号并关闭 */
+            __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
+            close(cfd);
+            continue;
+        }
+        eng->pr_fd_client[idx] = cfd;
+        eng->pr_state[idx] = PR_ST_ACTIVE;
+        // 每连接独立 8KB 首包缓冲 + 8KB 上游请求构造缓冲（pr_up_buf 改为 proxy 路由按需分配，见 P5 内存控制）
+        eng->pr_hbuf[idx]     = (char*)malloc(8193);  // +1：hbuf[*hlen]='\0' 终止符
+        // 第190轮：hbuf_out（上游请求构造/响应 framing 草稿）与 up_key（连接池 key）
+        // 只有 proxy 路由用得上，延迟到分发时分配 —— 本地路由每连接省 8768 字节 + 2 次 malloc/free
+        eng->pr_hdr_len[idx]  = 0;
+        eng->pr_remain[idx]   = 0;
+        // 第205轮内存优化：outbuf 不再在 accept 时预分配，延迟到首次构造
+        // 本地响应时按需分配（proxy 连接全程用不到 outbuf，见 pr_parse_dispatch）
+        eng->pr_out_len[idx]  = 0;
+        eng->pr_out_off[idx]  = 0;
+        eng->pr_role[idx]     = PR_ROLE_LOCAL;
+        eng->pr_phase[idx]    = PR_PHASE_READ_REQ;
+        eng->pr_body_src[idx] = NULL;
+        eng->pr_body_remain[idx] = 0;
+        eng->pr_body_kind[idx] = PR_BODY_NONE;
+        eng->pr_use_chunked[idx] = 0;
+        // P7: 空闲超时（slowloris 防护）
+        eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+        // 重置上游响应 framing 状态
+        nl_px_upstate_reset(&eng->pr_up[idx]);
+        // hbuf_out / up_key / up_buf / outbuf 均按需分配（第190轮/第205轮）
+        if (!eng->pr_hbuf[idx]) {
+            close(cfd);
+            pr_free_slot(eng, idx);
+            continue;
+        }
+        pr_register(eng, idx, cfd, 0);
+    }
+}
+
+/* ============================================================
+ * 第206轮：WebSocket 进引擎（HTTP 与 WS 同端口）—— Linux epoll 版
+ *
+ * 升级：路由类型 NL_ROUTE_TYPE_WS + 合法升级头（公共层
+ * nl_px_ws_upgrade_check）→ 101 → PR_PHASE_WS。
+ * 帧阶段：该槽脱离 HTTP 状态机 —— 不走 pr_conn_finish / DRAIN / KA
+ * 复用收口；EOF、写错误、协议违规直接关，关前经 pr_ws_notify_close
+ * 调 on_close（pr_free_slot 统一兜底，CLOSE 帧路径提前通知一次）。
+ *
+ * 入帧累积：复用每连接 hbuf（accept 时 malloc(8193)）+ pr_hdr_len 记
+ * 已收字节。容量不变量：hbuf 实际容量恒 >= 8193 —— 帧总长 >8193 时
+ * 按需 realloc(total+1)（上限 NL_WS_ACC_MAX=1MB），realloc 返回值即
+ * 权威容量，无需新增 per-slot 容量数组；每消费一个完整帧就把余量
+ * memmove 到缓冲头，半帧恒在偏移 0，recv 空间按 8192-hlen（帧头未齐）
+ * 或 total-hlen（payload 续收）计算，均在容量内。
+ *
+ * 出帧：pr_up_buf(64KB 固定容量) + pr_remain 复用为出帧排队缓冲
+ * （WS 阶段无 proxy 活动，两字段空闲）。send 先直发，EAGAIN 余量入队
+ * 并挂 EPOLLOUT，事件循环补发（与 proxy remain 补发同构）。
+ * ============================================================ */
+
+/* 回调 conn 句柄：栈上小结构，仅回调期间有效（API 文档约定） */
+struct pr_ws_conn {
+    nl_web_engine_t* eng;
+    int idx;
+};
+
+/* WS 关闭通知（幂等）：先摘 PR_PHASE_WS 标记再回调，防 free_slot 二次通知，
+ * 也让回调内的 nl_web_ws_send 按契约被拒（连接正在关闭）。 */
+static void pr_ws_notify_close(nl_web_engine_t* eng, int idx) {
+    if (!eng->pr_phase || eng->pr_phase[idx] != PR_PHASE_WS) return;
+    eng->pr_phase[idx] = PR_PHASE_READ_REQ;
+    nl_web_route_t* r = eng->pr_route_ptr ? eng->pr_route_ptr[idx] : NULL;
+    if (r && r->ws_on_close) {
+        struct pr_ws_conn c;
+        c.eng = eng;
+        c.idx = idx;
+        r->ws_on_close(&c, r->ws_user_data);
+    }
+}
+
+/* 出帧（服务端帧，不掩码）。慢客户端：余量入 pr_up_buf + pr_remain，
+ * 由事件循环 EPOLLOUT 补发。返回 0=已发出或已入队，-1=失败。 */
+static int pr_ws_send_impl(nl_web_engine_t* eng, int idx,
+                           const void* data, size_t len, int opcode) {
+    if (!eng || idx < 0 || idx >= eng->cap) return -1;
+    if (!eng->pr_phase || eng->pr_phase[idx] != PR_PHASE_WS) return -1;
+    if (!data && len > 0) return -1;
+    /* 出帧缓冲固定 64KB（帧头最多 10 字节）。另 nl_ws_build_frame 的
+     * >=65536 payload 分支拷贝有缺陷（公共层只读不改），上限一并规避。 */
+    if (len + 10 > (size_t)PR_PROXY_BUF_SZ) return -1;
+    char sbuf[256];
+    char* fb = sbuf;
+    size_t flen = 0;
+    if (len + 10 > sizeof(sbuf)) {
+        fb = (char*)malloc(len + 10);
+        if (!fb) return -1;
+    }
+    nl_ws_build_frame((const char*)data, len, (nl_ws_opcode_t)opcode, fb, &flen);
+    int rc = 0;
+    int cfd = eng->pr_fd_client[idx];
+    if (eng->pr_remain[idx] == 0) {
+        /* 无排队帧：先直发（省一次缓冲拷贝）；EAGAIN 部分发则余量入队 */
+        size_t off = 0;
+        while (off < flen) {
+            ssize_t w = send(cfd, fb + off, flen - off, MSG_NOSIGNAL);
+            if (w < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                rc = -1;
+                break;
+            }
+            if (w == 0) { rc = -1; break; }
+            off += (size_t)w;
+        }
+        if (rc != 0) goto done;
+        if (off == flen) goto done;              /* 全部发出，无需排队 */
+        memmove(fb, fb + off, flen - off);
+        flen -= off;
+    }
+    /* 入队追加（remain>0 时排在既有帧之后，保持帧序）；容量 64KB 固定 */
+    if (!eng->pr_up_buf[idx]) eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
+    if (!eng->pr_up_buf[idx]) { rc = -1; goto done; }
+    if ((size_t)eng->pr_remain[idx] + flen > (size_t)PR_PROXY_BUF_SZ) { rc = -1; goto done; }
+    memcpy(eng->pr_up_buf[idx] + eng->pr_remain[idx], fb, flen);
+    eng->pr_remain[idx] += (int)flen;
+    {   /* 挂 EPOLLOUT 补发（对已注册槽是幂等 MOD） */
+        struct epoll_event ouv;
+        memset(&ouv, 0, sizeof(ouv));
+        ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+        ouv.data.u32 = (uint32_t)idx;
+        epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
+        eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
+    }
+done:
+    if (fb != sbuf) free(fb);
+    return rc;
+}
+
+/* nl_web_ws_send 公共 API（回调内推送一帧） */
+int nl_web_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    struct pr_ws_conn* c = (struct pr_ws_conn*)conn;
+    if (!c) return -1;
+    return pr_ws_send_impl(c->eng, c->idx, data, len, opcode);
+}
+
+/* WS 帧阶段收包/派发（事件循环读分支与升级残留处理共用）。
+ * 返回 0 = 连接仍存活；-1 = 连接已关闭（on_close 已调、槽位已回收）。
+ * 水平触发 epoll：数据不足 recv 到 EAGAIN 即返回等下次事件。 */
+static int pr_ws_on_read(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    char* hbuf = eng->pr_hbuf[idx];
+    if (!hbuf || cfd < 0) return -1;
+    for (;;) {
+        size_t hlen = (size_t)eng->pr_hdr_len[idx];
+        size_t total = 0, hdrn = 0, plen = 0;
+        int op = 0;
+        int fr = nl_px_ws_frame_header(hbuf, hlen, &total, &hdrn, &plen, &op);
+        if (fr == -1) {
+            /* 帧头未收齐：此时 hlen < 10，按 8KB 安全下限续收（容量恒 >=8193） */
+            ssize_t n = recv(cfd, hbuf + hlen, 8192 - hlen, 0);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                pr_conn_close(eng, idx);
+                return -1;
+            }
+            if (n == 0) { pr_conn_close(eng, idx); return -1; }
+            eng->pr_hdr_len[idx] += (int)n;
+            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+            continue;
+        }
+        if (fr == -2) { pr_conn_close(eng, idx); return -1; }   /* 协议违规/超限 */
+        /* 头齐：容量按需扩容（见块注释不变量）；半帧恒在偏移 0 */
+        if (total + 1 > 8193) {
+            char* nb = (char*)realloc(hbuf, total + 1);
+            if (!nb) { pr_conn_close(eng, idx); return -1; }
+            eng->pr_hbuf[idx] = nb;
+            hbuf = nb;
+        }
+        if (hlen < total) {
+            ssize_t n = recv(cfd, hbuf + hlen, total - hlen, 0);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                pr_conn_close(eng, idx);
+                return -1;
+            }
+            if (n == 0) { pr_conn_close(eng, idx); return -1; }
+            eng->pr_hdr_len[idx] += (int)n;
+            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+            continue;
+        }
+        /* 完整帧：掩码原地还原（nl_ws_parse_frame 就地解码安全 —— 写位 i
+         * 恒低于读位 hdrn+4+i，hdrn+4 >= 6）→ 派发 → 消费该帧 */
+        size_t pay = 0;
+        nl_ws_opcode_t pop = NL_WS_TEXT;
+        if (nl_ws_parse_frame(hbuf, hlen, hbuf, plen + 1, &pay, &pop) != 0) {
+            pr_conn_close(eng, idx);
+            return -1;
+        }
+        nl_web_route_t* r = eng->pr_route_ptr ? eng->pr_route_ptr[idx] : NULL;
+        if (!r || r->type != NL_ROUTE_TYPE_WS) { pr_conn_close(eng, idx); return -1; }
+        if (pop == NL_WS_CLOSE) {
+            /* CLOSE 帧：关前调 on_close（幂等标记在此摘除），随后关连接 */
+            pr_ws_notify_close(eng, idx);
+            pr_conn_close(eng, idx);
+            return -1;
+        }
+        if (pop == NL_WS_PING) {
+            /* 服务端行为：先自动回 PONG（载荷原样），再派发给回调 */
+            (void)pr_ws_send_impl(eng, idx, hbuf, pay, (int)NL_WS_PONG);
+        }
+        {
+            struct pr_ws_conn c;
+            c.eng = eng;
+            c.idx = idx;
+            if (r->ws_on_message)
+                r->ws_on_message(&c, hbuf, pay, (int)pop, r->ws_user_data);
+        }
+        /* 消费该帧：余量前移（回调只经 send_fn，不碰 hbuf） */
+        size_t rest = hlen - total;
+        if (rest > 0) memmove(hbuf, hbuf + total, rest);
+        eng->pr_hdr_len[idx] = (int)rest;
+        if (eng->pr_phase[idx] != PR_PHASE_WS) return -1;   /* 防御：回调后槽位已非 WS */
+    }
+}
+
+/* 第206轮：WS 升级判定与 101 切换。
+ * 返回 1 = 已接管（升级成功、或 101 发送失败已关连接），调用方必须 return；
+ * 返回 0 = 非合法升级请求，继续按普通 HTTP 路由处理（回 404，与现状一致）。 */
+static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
+                             char* hdr_end, char* line_end) {
+    const char* hdrs = line_end + 1;
+    size_t hdrs_len = (size_t)(hdr_end + 4 - hdrs);
+    if (!nl_px_ws_upgrade_check(hdrs, hdrs_len)) return 0;
+
+    /* 构造 101（公共层：校验 Upgrade/Key 并算 Sec-WebSocket-Accept） */
+    char resp[NL_WS_101_RESP_MAX];
+    size_t rlen = 0;
+    if (nl_ws_build_101_response(hbuf, resp, sizeof(resp), &rlen) != 0) return 0;
+
+    /* 同步发 101（临时切阻塞，与 CONNECT 200 / 本地响应同策略；101 <= 512B） */
+    int cfd = eng->pr_fd_client[idx];
+    int cfl = fcntl(cfd, F_GETFL, 0);
+    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
+    size_t sent = 0;
+    while (sent < rlen) {
+        ssize_t w = send(cfd, resp + sent, rlen - sent, MSG_NOSIGNAL);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
+    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl);   /* 恢复原非阻塞态 */
+    if (sent != rlen) { pr_conn_close(eng, idx); return 1; }
+
+    /* 切 WS 阶段：脱离 HTTP 状态机（此后不走 pr_conn_finish/DRAIN/KA 收口） */
+    eng->pr_phase[idx]   = PR_PHASE_WS;
+    eng->pr_role[idx]    = PR_ROLE_LOCAL;
+    eng->pr_state[idx]   = PR_ST_ACTIVE;      /* 清 KA / DIR_W / UP_EOF */
+    eng->pr_remain[idx]  = 0;                 /* 出帧排队余量（pr_up_buf 复用） */
+    eng->pr_out_len[idx] = 0;
+    eng->pr_out_off[idx] = 0;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    g_pr_pre_route = NULL;                    /* 预查缓存不再消费（升级不走 plan） */
+
+    /* 头后残留（与握手同包到达的帧前缀）移到缓冲头，立即按帧消费 */
+    int hdr_total = (int)(hdr_end + 4 - hbuf);
+    int residue = eng->pr_hdr_len[idx] - hdr_total;
+    if (residue < 0) residue = 0;
+    if (residue > 0) memmove(hbuf, hbuf + hdr_total, (size_t)residue);
+    eng->pr_hdr_len[idx] = residue;
+
+    (void)pr_ws_on_read(eng, idx);   /* 残留帧立即处理；不足则 EAGAIN 等事件 */
+    return 1;
+}
+
+/* ============================================================
+ * 第204轮：请求头解析 + 路由分发（从事件循环抽出）。
+ * 事件路径在收到首包后调入；keep-alive 复用 / drain 完成后若 hbuf 中
+ * 残留管道化下一请求，也会主动调入处理（无需等待新事件，否则水平触发
+ * 在 socket 无新数据时不会再唤醒，残留请求会饿死）。
+ * ============================================================ */
+static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
+    nl_web_server_t* s = eng->server;
+    char*  hbuf = eng->pr_hbuf[idx];
+    int*   hlen = &eng->pr_hdr_len[idx];
+    if (!hbuf || !hlen) return;
+
+    /* HTTP/2 明文（h2c prior-knowledge）：首包即连接预流，必须在
+     * 请求行解析之前判定，否则 "PRI * HTTP/2.0" 会被当成 HTTP/1。 */
+    if (eng->pr_fd_upstream[idx] == 0) {
+        int h2 = nl_px_h2_preface_check(hbuf, (size_t)*hlen);
+        if (h2 == 2) {
+            (void)pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
+                                           hbuf, *hlen, 0);
+            return;
+        }
+        if (h2 == 1) return;   /* 预流未收满 24 字节，继续收 */
+    }
+
+    if (eng->pr_fd_upstream[idx] == 0) {
+        // 找首行结束符 \r\n（HTTP 首行结束）
+        char* line_end = memchr(hbuf, '\n', (size_t)*hlen);
+        if (!line_end) {
+            // 首行未收齐：缓冲未满则等下次 EPOLLIN，满则 400
+            if (*hlen < 8192) return;
+            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            close(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
+        // 解析 method / path / protocol（公共层统一实现；按长度解析，
+        // 不修改首行字节，保证后续反代透传逐字节原样）
+        char method[16] = {0}, path[4096] = {0}, proto[32] = {0};
+        if (nl_px_parse_request_line(hbuf, (size_t)(line_end - hbuf),
+                                     method, sizeof(method),
+                                     path, sizeof(path),
+                                     proto, sizeof(proto)) != 0) {
+            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+            if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            close(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
+
+        /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
+         * path 是 authority（host:port，无 '/'），查路由表必 404 —— 必须在
+         * pr_lookup_route 之前分发。空名单 = 拒绝所有 CONNECT（默认安全）。
+         * 隧道自成一体：不走第204轮 pr_conn_finish/DRAIN 状态机收口。 */
+        if (strcmp(method, "CONNECT") == 0) {
+            /* a. 白名单检查：host 精确匹配（不区分大小写），port=0 任意端口 */
+            char thost[256];
+            int tport = 443;
+            int allowed = 0;
+            if (nl_px_split_hostport(path, thost, sizeof(thost), &tport, 443)) {
+                pthread_mutex_lock(&s->mutex);
+                /* 第206轮去重：白名单匹配统一走 nl_px_connect_allowed（三平台同一份） */
+                allowed = nl_px_connect_allowed(s->connect_allow_host,
+                                                s->connect_allow_port,
+                                                s->connect_allow_cnt, thost, tport);
+                pthread_mutex_unlock(&s->mutex);
+            }
+            if (!allowed) {
+                send_http_error(eng->pr_fd_client[idx], 403, "Forbidden");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            /* 请求头必须收齐（\r\n\r\n）：否则等更多字节，满 8KB 则 400
+             * 第211轮：memchr 定位替代逐字节 4 次比较（libc SIMD 加速） */
+            char* che = (char*)nl_px_find_hdr_end(
+                hbuf + (line_end - hbuf) + 1,
+                (size_t)(*hlen - ((int)(line_end - hbuf) + 1)));
+            if (!che) {
+                if (*hlen < 8192) return;
+                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            /* b. 建连：阻塞 connect（5 秒超时），不走 route/up_pool */
+            int ufd = pr_connect_direct(thost, tport);
+            if (ufd < 0) {
+                send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            /* c. 回 200 Connection Established（临时切阻塞保证一次写完） */
+            /* 第206轮去重：隧道 200 响应头统一用 NL_PX_CONNECT_OK_HDR（三平台同一份） */
+            static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
+            int cfl = fcntl(eng->pr_fd_client[idx], F_GETFL, 0);
+            if (cfl >= 0) fcntl(eng->pr_fd_client[idx], F_SETFL, cfl & ~O_NONBLOCK);
+            size_t ok_sent = 0;
+            while (ok_sent < sizeof(ok_hdr) - 1) {
+                ssize_t w = send(eng->pr_fd_client[idx], ok_hdr + ok_sent,
+                                 sizeof(ok_hdr) - 1 - ok_sent, MSG_NOSIGNAL);
+                if (w <= 0) break;
+                ok_sent += (size_t)w;
+            }
+            if (cfl >= 0) fcntl(eng->pr_fd_client[idx], F_SETFL, cfl | O_NONBLOCK);
+            if (ok_sent != sizeof(ok_hdr) - 1) {
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                close(ufd);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
+            int hdr_total = (int)(che + 4 - hbuf);
+            int leftn = *hlen - hdr_total;
+            if (leftn > 0) {
+                ssize_t off = 0;
+                while (off < leftn) {
+                    ssize_t w = send(ufd, hbuf + hdr_total + off,
+                                     (size_t)(leftn - off), MSG_NOSIGNAL);
+                    if (w <= 0) break;
+                    off += w;
+                }
+            }
+            /* d. 进入隧道泵：两侧非阻塞 + 上游 fd 注册 epoll；
+             *    up_parse=TUNNEL 让泵只做裸字节透传，不再做 HTTP 解析 */
+            int uf = fcntl(ufd, F_GETFL, 0);
+            if (uf >= 0) fcntl(ufd, F_SETFL, uf | O_NONBLOCK);
+            eng->pr_fd_upstream[idx] = ufd;
+            eng->pr_role[idx]           = PR_ROLE_PROXY;
+            eng->pr_phase[idx]          = PR_PHASE_CONNECT_TUNNEL;
+            eng->pr_up[idx].up_parse    = PR_UP_TUNNEL;
+            eng->pr_state[idx]         &= (uint8_t)~PR_ST_KA;   /* 隧道不回 KA 复用 */
+            eng->pr_remain[idx]         = 0;
+            eng->pr_route_idx[idx]      = -1;
+            if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;
+            *hlen = 0;   /* 请求头已消费，之后字节全是隧道负载 */
+            struct epoll_event uev;
+            memset(&uev, 0, sizeof(uev));
+            uev.events = EPOLLIN | EPOLLRDHUP;
+            uev.data.u32 = (uint32_t)idx | 0x40000000u;   /* 高位=上游侧 */
+            epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
+            return;
+        }
+
+        // P5: 一次拿锁同时拿到 idx + route 指针，缓存到 pr_route_ptr，热路径不再二次拿锁遍历
+        nl_web_route_t* r = NULL;
+        int ridx = pr_lookup_route(s, path, &r);
+        eng->pr_route_idx[idx] = ridx;
+        if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = r;
+        if (!r) {
+            send_http_error(eng->pr_fd_client[idx], 404, "Not Found");
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            close(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
+        /* 缺陷4：本请求路由已查到，缓存给 plan_build 内部 lookup 免二次拿
+         * s->mutex（一次请求两次全局锁是引擎线程数↑吞吐↓的主因之一）。 */
+        g_pr_pre_route = r;
+        /* 第211轮：path 由 nl_px_parse_request_line 保证 NUL 结尾且 <4096，
+         * 直接 strcpy（snprintf 格式化解析比拷贝慢一个量级） */
+        strcpy(g_pr_pre_path, path);
+
+        /* ---- 第204轮：统一等待完整请求头（本地路由也不再"首行即分发"）----
+         * 头没收齐就响应会让 keep-alive 无从判定，且半截头会随复用污染
+         * 下一请求的解析（缺陷2 的 400 即源于此）。TCP 原始透传豁免：
+         * 不需要 HTTP 头结构，整包直接交给上游。 */
+        int is_tcp_proxy = (r->type == NL_ROUTE_TYPE_PROXY && r->protocol == NL_PROXY_TCP);
+        char* hdr_end = NULL;
+        int trace_built = 0;   /* 第205轮：TRACE 回显已构造（分发处据此跳过 plan） */
+        if (!is_tcp_proxy) {
+            int hstart = (int)(line_end - hbuf) + 1;
+            /* 第211轮：memchr 定位头终止符（libc SIMD 加速），替代逐字节 4 比较 */
+            hdr_end = (char*)nl_px_find_hdr_end(hbuf + hstart,
+                                                (size_t)(*hlen - hstart));
+            if (!hdr_end) {
+                // 头未收齐：缓冲未满则等下次 EPOLLIN，满则 400
+                if (*hlen < 8192) return;
+                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            /* keep-alive / Content-Length 判定（公共层统一规则：HTTP/1.1
+             * 默认持久、1.0 默认关闭；chunked 或非法 CL 一律关闭）。
+             * 第211轮：单遍行扫描同时得出 ka+cl（原为两次完整头扫描）。 */
+            char*  hdrs = hbuf + (line_end - hbuf) + 1;
+            size_t hdrs_len = (size_t)((hdr_end + 4) - hdrs);
+            int ka = 0;
+            long long cl = nl_px_req_eval(proto, hdrs, hdrs_len, &ka);
+            if (ka) eng->pr_state[idx] |= PR_ST_KA;
+            else    eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
+            if (cl < 0) {
+                /* A7/A8/A9：dup-CL 值冲突 / chunked 请求体 / 非法 Content-Length
+                 * 一律 400 拒绝并关闭。原实现仅关 keep-alive 后按 cl=0 继续：
+                 * 非法值仍回 200，chunked 残体滞留缓冲被当成下一请求解析，
+                 * 状态机等不齐余量而挂起。 */
+                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+
+            /* 第206轮：WS 路由 + 合法升级头 → 101 切换进帧阶段（HTTP/WS 同端口）；
+             * 升级头不合法 → 返回 0 继续按普通路由处理（plan 查 WS 类型未命中
+             * 回 404，与现状一致）。TRACE/CONNECT 等既有行为不变。 */
+            if (r->type == NL_ROUTE_TYPE_WS &&
+                pr_ws_try_upgrade(eng, idx, hbuf, hdr_end, line_end))
+                return;
+
+            /* 第205轮：TRACE 回显（RFC 9110 §9.3.1）—— 200 + Content-Type:
+             * message/http，body = 原始请求（行+头）。必须在下方 body 剥离
+             * 之前取原始字节（剥离会 memmove 掉头块）。outbuf 按需分配且按
+             * 实际长度申请（头块最大 8KB + 响应头，超出常规 8KB）。 */
+            if (r->type != NL_ROUTE_TYPE_PROXY && strcmp(method, "TRACE") == 0) {
+                int raw_len = (int)(hdr_end + 4 - hbuf);   /* 请求行+头（含空行） */
+                if (raw_len < 0) raw_len = 0;
+                char shead[256];
+                /* 第206轮去重：TRACE 响应头统一走 nl_px_trace_header（三平台同一份） */
+                int hn = nl_px_trace_header(shead, sizeof(shead), ka, raw_len);
+                if (hn > 0 && !eng->pr_outbuf[idx]) {
+                    eng->pr_outbuf[idx] = (char*)malloc((size_t)hn + (size_t)raw_len + 1);
+                    if (eng->pr_outbuf[idx]) {
+                        memcpy(eng->pr_outbuf[idx], shead, (size_t)hn);
+                        memcpy(eng->pr_outbuf[idx] + hn, hbuf, (size_t)raw_len);
+                        eng->pr_out_len[idx] = hn + raw_len;
+                        eng->pr_out_off[idx]      = 0;
+                        eng->pr_role[idx]         = PR_ROLE_LOCAL;
+                        eng->pr_phase[idx]        = PR_PHASE_SERVE_OUT;
+                        eng->pr_use_chunked[idx]  = 0;
+                        eng->pr_body_remain[idx]  = 0;
+                        eng->pr_body_kind[idx]    = PR_BODY_NONE;
+                        trace_built = 1;
+                    }
+                }
+                if (!trace_built) {
+                    send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
+                    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                    close(eng->pr_fd_client[idx]);
+                    pr_free_slot(eng, idx);
+                    return;
+                }
+            }
+
+            /* 本地路由：请求 body 无人消费，复用前必须从缓冲剥离 ——
+             * body 已全到 → 压缩保留其后的管道化残留；未到全 → 记入 drain
+             * 等响应完成后收齐（DRAIN_REQ 阶段）。proxy 路由不剥离：
+             * hdr_end 之后的首包 body 还要转发给上游。 */
+            if (r->type != NL_ROUTE_TYPE_PROXY) {
+                int body_off = (int)(hdr_end + 4 - hbuf);
+                int already = *hlen - body_off;
+                if (cl > 0) {
+                    if ((long long)already >= cl) {
+                        int tail = (int)((long long)already - cl);
+                        if (tail > 0) memmove(hbuf, hbuf + body_off + (int)cl, (size_t)tail);
+                        *hlen = tail;
+                        if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+                    } else {
+                        *hlen = 0;
+                        if (eng->pr_req_drain) eng->pr_req_drain[idx] = cl - already;
+                    }
+                } else {
+                    if (already > 0) memmove(hbuf, hbuf + body_off, (size_t)already);
+                    *hlen = already;
+                    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+                }
+                hbuf[*hlen] = '\0';   /* hbuf 分配 8193，终止符安全 */
+            }
+        }
+
+        // 完整路由分发（解决混合路由限制：引擎同时处理 PROXY + CONTENT + FILE + REDIRECT）
+        // P2: 非 proxy 路由全异步（pr_build_local_response + pr_flush_local_out）；
+        // proxy 路由保持非阻塞走引擎 pump 链路。
+        if (r->type != NL_ROUTE_TYPE_PROXY) {
+            // 第205轮内存优化：outbuf 按需分配 —— 首次构造本地响应时才申请 8KB
+            if (!eng->pr_outbuf[idx])
+                eng->pr_outbuf[idx] = (char*)malloc(8192);
+            if (!eng->pr_outbuf[idx]) {
+                send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                return;
+            }
+            int built = trace_built ? 1
+                                    : pr_build_local_response(eng, idx, r, method, path,
+                                                              eng->pr_outbuf[idx], 8192);
+            if (built) {
+                // outbuf 已构造，立即尝试全异步发送
+                int fr = pr_flush_local_out(eng, idx);
+                if (fr > 0) {
+                    // 全部发出
+                    if (eng->pr_body_remain[idx] > 0) {
+                        // 还有 body 剩余（BODY_MEM/BODY_FILE）：进入 SERVE_FILE 阶段分块流式
+                        eng->pr_phase[idx] = PR_PHASE_SERVE_FILE;
+                        // 注册 EPOLLOUT（此时 outbuf 已发完，等下次可写事件推进 body 块）
+                        struct epoll_event ouv;
+                        memset(&ouv, 0, sizeof(ouv));
+                        ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                        ouv.data.u32 = (uint32_t)idx;
+                        epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ouv);
+                        eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
+                        return;
+                    }
+                    // 无 body 或已读完：按状态机复用/排空/关闭（残留立即处理）
+                    if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                        pr_parse_dispatch(eng, idx);
+                    return;
+                }
+                if (fr == 0) {
+                    // EAGAIN：已注册 EPOLLOUT，等事件补发（不继续读请求）
+                    return;
+                }
+                // fr == -1：写错误，关闭
+                pr_conn_close(eng, idx);
+                return;
+            }
+            // built == 0：pr_build_local_response 已直接写错误响应（固定 close），关闭
+            pr_conn_close(eng, idx);
+            return;
+        }
+
+        // ---------- 反代分发（非 TCP：头已在上方收齐并判定 keep-alive） ----------
+        /* HTTP/1.1 Upgrade: h2c —— 请求头已收齐时移交公共层 H2 桥接，
+         * 该请求本身作为 stream 1；此后平台不再处理这条连接。 */
+        if (!is_tcp_proxy && hdr_end &&
+            nl_px_h2_upgrade_check(line_end + 1,
+                (size_t)(hdr_end - (line_end + 1))) == 1) {
+            (void)pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
+                                           hbuf, *hlen, 1);
+            return;
+        }
+
+        // 原始客户端头（首行之后、空行之前）与首包中已到的 body
+        const char* raw;
+        size_t raw_len, body_off;
+        if (is_tcp_proxy) {
+            raw = hbuf;
+            raw_len = (size_t)*hlen;
+            body_off = (size_t)*hlen;
+        } else {
+            raw = line_end + 1;
+            raw_len = (size_t)(hdr_end - raw);
+            body_off = (size_t)(hdr_end - hbuf) + 4;
+        }
+        size_t body_len = (size_t)*hlen - body_off;
+
+        // proxy 路由：标记角色，连接上游
+        eng->pr_role[idx] = PR_ROLE_PROXY;
+        eng->pr_phase[idx] = PR_PHASE_PROXY_CONN;
+        // 第190轮：hbuf_out / up_key 延迟到 proxy 分发时才分配（本地路由不需要）
+        if (!eng->pr_hbuf_out[idx])
+            eng->pr_hbuf_out[idx] = (char*)malloc(8192);
+        if (!eng->pr_up_key[idx])
+            eng->pr_up_key[idx] = (char*)malloc(576);
+        // 第205轮内存优化：64KB pr_up_buf 不在此分配，推迟到首次收到上游数据
+        //（pr_pump_once 前）才 malloc —— HTTPS 隧道等从不读上游响应的连接不白背
+        if (!eng->pr_hbuf_out[idx] || !eng->pr_up_key[idx]) {
+            send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            close(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
+        eng->pr_up[idx].req_is_head = (strcmp(method, "HEAD") == 0) ? 1 : 0;
+        char up_host[512];
+        int  up_port = 0;
+        {
+            char uc[512];
+            snprintf(uc, sizeof(uc), "%s", r->upstream);
+            char* colon = strrchr(uc, ':');
+            if (colon) { *colon = '\0'; up_port = atoi(colon + 1); snprintf(up_host, sizeof(up_host), "%s", uc); }
+            else { up_port = (r->protocol == NL_PROXY_HTTPS) ? 443 : 80; snprintf(up_host, sizeof(up_host), "%s", uc); }
+            if (up_port <= 0) up_port = (r->protocol == NL_PROXY_HTTPS) ? 443 : 80;
+        }
+        int ufd = -1;
+        // HTTPS 上游带 TLS 会话状态，不能复用裸 socket 池
+        if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS && eng->up_pool)
+            ufd = (int)nl_px_pool_get(eng->up_pool, up_host, up_port, (int)r->protocol);
+        if (ufd < 0) ufd = nl_proxy_connect_upstream(r);
+        if (ufd < 0) {
+            send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            close(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
+        eng->pr_fd_upstream[idx] = ufd;
+        // 记录池 key（tcp 不参与池，置空），响应完成归还池时使用
+        if (eng->pr_up_key[idx]) {
+            if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS)
+                nl_px_pool_make_key(eng->pr_up_key[idx], 576, up_host, up_port, (int)r->protocol);
+            else
+                eng->pr_up_key[idx][0] = '\0';
+        }
+        int uf = fcntl(ufd, F_GETFL, 0);
+        fcntl(ufd, F_SETFL, uf | O_NONBLOCK);
+        eng->pr_route_idx[idx] = ridx;
+        // 构造上游请求：TCP 透传 / HTTP 重组（输出到本连接独立缓冲）
+        char* ubuf = eng->pr_hbuf_out[idx];
+        int build_n = pr_build_upstream_http(eng, idx, method, path, proto,
+                                             raw, raw_len, ubuf, 8192);
+        // 首包中已到的 body 追加到请求尾部（一次发完，避免拆包乱序）
+        if (build_n > 0 && body_len > 0) {
+            size_t need = (size_t)build_n + body_len;
+            if (need > 8192) {
+                char* nb = (char*)realloc(eng->pr_hbuf_out[idx], need);
+                if (nb) { eng->pr_hbuf_out[idx] = nb; ubuf = nb; }
+                else build_n = -1;
+            }
+            if (build_n > 0) {
+                memcpy(ubuf + build_n, hbuf + body_off, body_len);
+                build_n += (int)body_len;
+            }
+        }
+        // HTTPS 上游：整条连接移交 TLS 隧道线程（握手与双向收发都在线程内）
+        if (r->protocol == NL_PROXY_HTTPS) {
+            (void)pr_tls_start_tunnel_linux(eng, idx, eng->pr_fd_client[idx], ufd,
+                                            up_host, ubuf, build_n);
+            *hlen = 0;
+            return;
+        }
+        if (build_n > 0) {
+            // 临时切阻塞把整个上游请求（头 + 首包 body）一次发完：
+            // 非阻塞部分发送在本链路没有补发机制，会丢字节
+            int fl = fcntl(ufd, F_GETFL, 0);
+            if (fl >= 0) fcntl(ufd, F_SETFL, fl & ~O_NONBLOCK);
+            ssize_t off = 0;
+            while (off < build_n) {
+                ssize_t w = send(ufd, ubuf + off, (size_t)(build_n - off), MSG_NOSIGNAL);
+                if (w <= 0) break;
+                off += w;
+            }
+            if (fl >= 0) fcntl(ufd, F_SETFL, fl | O_NONBLOCK);
+        }
+        *hlen = 0;   // 首包（请求头 + 已到 body）已全部交给上游
+        // 注册上游侧 EPOLLIN
+        struct epoll_event uev;
+        memset(&uev, 0, sizeof(uev));
+        uev.events = EPOLLIN | EPOLLRDHUP;
+        uev.data.u32 = (uint32_t)idx | 0x40000000u;
+        epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
+        /* |= 保留 PR_ST_KA：proxy 响应完成点要据此判定客户端连接能否复用 */
+        eng->pr_state[idx] |= PR_ST_DIR_W;
+        return;
+    }
+}
+
+void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_override) {
+    nl_web_server_t* s = eng->server;
+
+    eng->epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (eng->epfd < 0) return;
+
+    // 初始化 ring 容量（P6: 多实例时按 ring_cap_override 指定，否则 ncpu*64 自动）
+    int cap = (ring_cap_override > 0) ? ring_cap_override : nl_web_proxy_ring_capacity();
+    eng->cap = cap;
+    __atomic_store_n(&eng->count, 0, __ATOMIC_RELAXED);
+    eng->pr_fd_client = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_fd_upstream = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_route_idx = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_route_ptr = (void**)calloc((size_t)cap, sizeof(void*));   // P5: 缓存命中 route 指针，消除热路径锁竞争
+    eng->pr_state = (uint8_t*)calloc((size_t)cap, 1);
+    eng->pr_hbuf = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_hbuf_out = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_up_buf = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_hdr_len = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_remain = (int*)calloc((size_t)cap, sizeof(int));
+    eng->free = (int*)malloc((size_t)cap * sizeof(int));
+    // 上游 framing 解析状态（单数组）+ 连接池 key
+    eng->pr_up          = (nl_px_upstate*)calloc((size_t)cap, sizeof(nl_px_upstate));
+    eng->pr_up_key      = (char**)calloc((size_t)cap, sizeof(char*));
+    // P2: 全异步输出数组
+    eng->pr_role        = (uint8_t*)calloc((size_t)cap, 1);
+    eng->pr_phase       = (uint8_t*)calloc((size_t)cap, 1);
+    eng->pr_outbuf      = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_out_len     = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_out_off     = (int*)calloc((size_t)cap, sizeof(int));
+    eng->pr_body_src    = (void**)calloc((size_t)cap, sizeof(void*));
+    eng->pr_body_remain = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    eng->pr_body_kind   = (uint8_t*)calloc((size_t)cap, 1);
+    eng->pr_body_offset = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    // 第204轮：请求 body 消费余量（keep-alive 状态机）
+    eng->pr_req_drain   = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    // P4: chunked 编码标记
+    eng->pr_use_chunked = (uint8_t*)calloc((size_t)cap, 1);
+    // P7: 空闲超时（slowloris 防护）
+    eng->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
+    eng->free_top = cap - 1;
+    if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
+        !eng->pr_route_ptr ||
+        !eng->pr_state || !eng->pr_hbuf || !eng->pr_hbuf_out || !eng->pr_up_buf || !eng->pr_hdr_len ||
+        !eng->pr_remain || !eng->free || !eng->pr_up || !eng->pr_up_key ||
+        !eng->pr_role || !eng->pr_phase || !eng->pr_outbuf ||
+        !eng->pr_out_len || !eng->pr_out_off || !eng->pr_body_src ||
+        !eng->pr_body_remain || !eng->pr_body_kind || !eng->pr_body_offset || !eng->pr_req_drain ||
+        !eng->pr_use_chunked ||
+        !eng->pr_last_active_ms) {
+        close(eng->epfd); eng->epfd = -1;
+        return;
+    }
+    // HTTPS 上游隧道：完成标记数组 + 唤醒管道（隧道线程写，引擎 epoll 读）
+    eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
+    eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
+    if (pipe(eng->wake_pipe) == 0) {
+        for (int p = 0; p < 2; p++) {
+            int pf = fcntl(eng->wake_pipe[p], F_GETFL, 0);
+            fcntl(eng->wake_pipe[p], F_SETFL, pf | O_NONBLOCK);
+        }
+    }
+
+    // 初始化上游 keep-alive 连接池（公共层实现，单线程持有，无需锁）
+    eng->up_pool = (nl_px_pool*)malloc(sizeof(nl_px_pool));
+    if (eng->up_pool) nl_px_pool_init(eng->up_pool, &g_pr_pool_ops, 256, 8, 30000);
+
+    // 注册 listen fd
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.u32 = 0xFFFFFFFFu;  // 哨兵：listen fd
+    epoll_ctl(eng->epfd, EPOLL_CTL_ADD, listen_fd, &ev);
+    if (eng->wake_pipe[0] >= 0) {
+        ev.data.u32 = 0xFFFFFFFEu;   // 哨兵：隧道完成唤醒管道
+        epoll_ctl(eng->epfd, EPOLL_CTL_ADD, eng->wake_pipe[0], &ev);
+    }
+
+    // 设 listen fd 非阻塞，避免 accept 阻塞卡住事件循环
+    int flags = fcntl(listen_fd, F_GETFL, 0);
+    fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK);
+
+    struct epoll_event events[256];
+
+    // P7: 空闲超时（slowloris 防护）。0=默认 30s；<=0 视为默认
+    int idle_ms = s->idle_timeout_ms;
+    if (idle_ms <= 0) idle_ms = 30000;
+    int64_t last_scan_ms = pr_pool_now_ms();
+    // 第188轮：缩容退役用。lfd_open=listen fd 仍在 epoll 中；
+    // retire_since=首次观察到 retire 的时刻（排空超时兜底用）。
+    int lfd_open = 1;
+    int64_t retire_since = 0;
+
+    /* 高可用：引擎事件循环的错误处理须与主监听循环（listener_thread）同策略。
+     * 原实现任何非 EINTR 错误都直接 break，且不置 s->running=0——线程退出并
+     * 关闭 epfd/全部连接后，上层仍认为引擎存活，属典型半死状态。 */
+    int eng_consecutive_err = 0;
+
+    // P12 TSan 修复：nl_web_stop 以原子写清零 running，此处必须原子读配对，
+    // 否则 volatile 读与原子写构成数据竞争（TSan 报告）。
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
+        int n = epoll_wait(eng->epfd, events, 256, 1000);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            /* 瞬时错误：退避 10ms 重试，不终止引擎 */
+            if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == EBUSY || errno == ENOBUFS) {
+                struct timespec backoff = {0, 10 * 1000 * 1000};
+                nanosleep(&backoff, NULL);
+                if (++eng_consecutive_err % 100 == 0) {
+                    nl_log(NL_LOG_WARN, "Linux: 引擎 epoll_wait() 持续瞬时失败(%d次): %s — 引擎继续运行",
+                           eng_consecutive_err, strerror(errno));
+                }
+                continue;
+            }
+            nl_log(NL_LOG_ERROR, "Linux: 引擎 epoll_wait() failed: %s (连续第%d次)",
+                   strerror(errno), eng_consecutive_err + 1);
+            if (++eng_consecutive_err < 50) continue;
+            nl_log(NL_LOG_ERROR, "Linux: 引擎事件循环连续 %d 次致命错误，停止引擎", eng_consecutive_err);
+            __atomic_store_n(&s->running, 0, __ATOMIC_RELAXED);   /* 让上层感知，杜绝半死状态 */
+            break;
+        }
+        eng_consecutive_err = 0;
+        nl_px_pool_reap(eng->up_pool, pr_pool_now_ms());   // 每轮回收空闲超时上游连接
+        // P7: 空闲连接扫描回收（slowloris 防护）：扫描全部 slot，回收超时连接
+        {
+            int64_t now_ms = pr_pool_now_ms();
+            if (now_ms - last_scan_ms >= 1000) {   // 每秒扫一次，降低开销
+                last_scan_ms = now_ms;
+                for (int si = 0; si < eng->cap; si++) {
+                    if (!(eng->pr_state[si] & PR_ST_ACTIVE)) continue;
+                    if (eng->pr_state[si] & PR_ST_TLS) continue;   // 隧道自管超时
+                    /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接语义
+                     * 由应用层 PING/PONG 与 EOF 管理（半开连接随写错误回收）。 */
+                    if (eng->pr_phase[si] == PR_PHASE_WS) continue;
+                    int64_t last = eng->pr_last_active_ms[si];
+                    if (last <= 0 || (now_ms - last) >= idle_ms) {
+                        int cfd = eng->pr_fd_client[si];
+                        int ufd = eng->pr_fd_upstream[si];
+                        if (ufd > 0) {
+                            int poolable = (eng->pr_up[si].up_parse == PR_UP_DONE &&
+                                            eng->pr_up_key && eng->pr_up_key[si] &&
+                                            eng->pr_up_key[si][0] && eng->up_pool);
+                            if (poolable)
+                                nl_px_pool_put(eng->up_pool, eng->pr_up_key[si], ufd);
+                            else {
+                                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
+                                close(ufd);
+                            }
+                        }
+                        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+                        close(cfd);
+                        pr_free_slot(eng, si);
+                    }
+                }
+            }
+        }
+        // 第188轮：缩容退役 —— 停止 accept（摘除 listen fd），排空剩余连接后退出。
+        // 槽位下限为 1，engine 0 永不退役，故这里不必判断是否为 server->sock。
+        if (__atomic_load_n(&eng->retire, __ATOMIC_ACQUIRE)) {
+            if (retire_since == 0) retire_since = pr_pool_now_ms();
+            if (lfd_open) {
+                // 关闭前先把 backlog 里已排队的连接收进来，避免 RST 掉未 accept 的连接
+                pr_engine_accept_all(eng, listen_fd);
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, listen_fd, NULL);
+                if (listen_fd != s->sock) close(listen_fd);   // engine 0 的 listen fd 归 stop 关
+                lfd_open = 0;
+                eng->sock = -1;
+            }
+            int left = __atomic_load_n(&eng->count, __ATOMIC_RELAXED);
+            if (left == 0) break;                                       // 已排空，安全退出
+            if (pr_pool_now_ms() - retire_since >= NL_ENGINE_DRAIN_MS) break;  // 排空超时兜底
+        }
+        for (int i = 0; i < n; i++) {
+            uint32_t ud = events[i].data.u32;
+            if (ud == 0xFFFFFFFFu) {
+                // accept 客户端连接：排空 backlog（每轮只 accept 一个时，
+                // 突发建连下 accept 消费速度跟不上，QPS 被建连开销锁死）
+                if (lfd_open) pr_engine_accept_all(eng, listen_fd);
+                continue;
+            }
+            if (ud == 0xFFFFFFFEu) {
+                // TLS 隧道线程完成唤醒：排空管道并回收完成槽位
+                char tmp[64];
+                while (read(eng->wake_pipe[0], tmp, sizeof(tmp)) > 0) { }
+                for (int ti = 0; ti < eng->cap; ti++) {
+                    if (!__atomic_load_n(&eng->pr_tls_done[ti], __ATOMIC_ACQUIRE)) continue;
+                    __atomic_store_n(&eng->pr_tls_done[ti], 0, __ATOMIC_RELEASE);
+                    // fd 已由隧道线程关闭并置 -1/0；这里仅兜底摘除与回收
+                    if (eng->pr_fd_client[ti] >= 0) {
+                        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[ti], NULL);
+                        close(eng->pr_fd_client[ti]);
+                    }
+                    if (eng->pr_fd_upstream[ti] > 0) {
+                        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_upstream[ti], NULL);
+                        close(eng->pr_fd_upstream[ti]);
+                    }
+                    pr_free_slot(eng, ti);
+                }
+                continue;
+            }
+            int idx = (int)(ud & 0x3FFFFFFFu);
+            int is_up = (ud >> 30) & 1;
+            if (idx < 0 || idx >= eng->cap || !eng->pr_state[idx]) continue;
+            if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
+
+            if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+                /* 第204轮：无论事件来自客户端还是上游，两个 fd 都必须摘除并
+                 * 关闭 —— 旧代码 is_up=1 时客户端 fd 既不 close 也不 DEL，
+                 * fd 泄漏累积到 EMFILE 后 accept 永久失败（缺陷3 死锁）。 */
+                int hup_u = eng->pr_fd_upstream[idx];
+                int hup_c = eng->pr_fd_client[idx];
+                if (hup_u > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, hup_u, NULL); close(hup_u); }
+                if (hup_c >= 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, hup_c, NULL); close(hup_c); }
+                pr_free_slot(eng, idx);
+                continue;
+            }
+
+            if (!is_up) {
+                // 客户端可写：补发上游→客户端方向未发完的余量（客户端写慢导致 send EAGAIN）
+                if (events[i].events & EPOLLOUT) {
+                    int* remain = eng->pr_remain;
+                    int werr = 0;
+
+                    // 第206轮：WS 出帧余量补发（pr_up_buf+pr_remain 复用，见
+                    // pr_ws_send_impl）；排空后摘 EPOLLOUT 防可写忙等。
+                    if (eng->pr_phase[idx] == PR_PHASE_WS) {
+                        while (remain[idx] > 0) {
+                            ssize_t w = send(eng->pr_fd_client[idx], eng->pr_up_buf[idx],
+                                             (size_t)remain[idx], MSG_NOSIGNAL);
+                            if (w < 0) {
+                                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                                werr = 1;
+                                break;
+                            }
+                            if (w == 0) break;
+                            if (w < remain[idx])
+                                memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
+                                        (size_t)(remain[idx] - w));
+                            remain[idx] -= (int)w;
+                        }
+                        if (werr) { pr_conn_close(eng, idx); continue; }
+                        if (remain[idx] == 0) {   /* 排空：摘 EPOLLOUT 防忙等 */
+                            struct epoll_event ouv;
+                            memset(&ouv, 0, sizeof(ouv));
+                            ouv.events = EPOLLIN | EPOLLRDHUP;
+                            ouv.data.u32 = (uint32_t)idx;
+                            epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ouv);
+                            eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
+                        }
+                        continue;
+                    }
+
+                    // P3: 本地路由 body 流式推进（pr_role == LOCAL && pr_phase == SERVE_FILE）
+                    if (eng->pr_role[idx] == PR_ROLE_LOCAL && eng->pr_phase[idx] == PR_PHASE_SERVE_FILE) {
+                        // 仅 outbuf 排空后才拉下一块（上一块 EAGAIN 部分发送时先补发，防覆写未发数据）
+                        if (eng->pr_out_off[idx] >= eng->pr_out_len[idx]) {
+                            int nc = pr_body_next_chunk(eng, idx);
+                            if (nc < 0) {
+                                // 拉块失败（sendfile 硬错误/realloc 失败）：关闭
+                                pr_conn_close(eng, idx);
+                                continue;
+                            }
+                        }
+                        // flush outbuf（SENDFILE 模式下 outbuf 为空，直接返回 1）
+                        int fr = pr_flush_local_out(eng, idx);
+                        if (fr > 0) {
+                            // 该块已发完，判断是否还有剩余
+                            if (eng->pr_body_remain[idx] > 0) {
+                                // 还有剩余：等下次 EPOLLOUT 继续（已注册）
+                                continue;
+                            }
+                            // 全部读完：按状态机复用/排空/关闭（统一收尾，
+                            // 修复缺陷2 —— 流式响应完成后状态残留导致下一请求 400）
+                            if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                                pr_parse_dispatch(eng, idx);
+                            continue;
+                        }
+                        if (fr == 0) {
+                            // EAGAIN：已注册 EPOLLOUT，等下次事件
+                            continue;
+                        }
+                        // fr == -1：错误，关闭
+                        pr_conn_close(eng, idx);
+                        continue;
+                    }
+
+                    // P3: 本地路由 outbuf 补发（pr_role == LOCAL && pr_phase == SERVE_OUT）
+                    if (eng->pr_role[idx] == PR_ROLE_LOCAL && eng->pr_phase[idx] == PR_PHASE_SERVE_OUT) {
+                        int fr = pr_flush_local_out(eng, idx);
+                        if (fr > 0) {
+                            // outbuf 全部发出
+                            if (eng->pr_body_remain[idx] > 0) {
+                                // 还有 body 剩余（BODY_MEM/BODY_FILE）：进入 SERVE_FILE 阶段分块流式
+                                eng->pr_phase[idx] = PR_PHASE_SERVE_FILE;
+                                continue;
+                            }
+                            // 无 body 或已读完：按状态机复用/排空/关闭
+                            if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                                pr_parse_dispatch(eng, idx);
+                            continue;
+                        }
+                        if (fr == 0) {
+                            // EAGAIN：仍写满，保持 EPOLLOUT 等下次
+                            continue;
+                        }
+                        // fr == -1：写错误，关闭
+                        pr_conn_close(eng, idx);
+                        continue;
+                    }
+
+                    // P1 原有 proxy 路径：补发上游→客户端方向的余量
+                    if (eng->pr_role[idx] == PR_ROLE_PROXY) {
+                    while (remain && remain[idx] > 0) {
+                        ssize_t w = send(eng->pr_fd_client[idx], eng->pr_up_buf[idx], (size_t)remain[idx], MSG_NOSIGNAL);
+                        if (w < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;  // 仍写满，保持 EPOLLOUT
+                            werr = 1; break;
+                        }
+                        if (w == 0) break;
+                        // 若只发了 w 字节，剩余前移消除空洞（下次 send 从 buf[0] 发新数据）
+                        if (w > 0 && w < remain[idx])
+                            memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w, (size_t)(remain[idx] - w));
+                        remain[idx] -= (int)w;
+                    }
+                    if (werr) {
+                        // 写错误：连接不可用，关闭两端
+                        pr_conn_close(eng, idx);
+                        continue;
+                    }
+                    if (remain[idx] == 0) {
+                        // 余量排空：恢复客户端 fd 仅注册可读
+                        struct epoll_event rvev;
+                        memset(&rvev, 0, sizeof(rvev));
+                        rvev.events = EPOLLIN | EPOLLRDHUP;
+                        rvev.data.u32 = (uint32_t)idx;
+                        epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &rvev);
+                        eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
+                        // 排空后立即做完成判定：按状态机决定客户端连接复用/关闭
+                        //（上游响应 keep-alive 透传给客户端时连接不再被单向关闭，
+                        // 修复缺陷1 的"头与行为不一致"）
+                        if (eng->pr_up[idx].up_parse == PR_UP_DONE) {
+                            if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                                pr_parse_dispatch(eng, idx);
+                            continue;
+                        }
+                    }
+                    } // end if (PR_ROLE_PROXY)
+                    // 本轮若同时有 EPOLLIN，继续走下面收请求逻辑；否则等下次事件
+                    if (eng->pr_role[idx] == PR_ROLE_PROXY &&
+                        !(events[i].events & (EPOLLIN | EPOLLRDHUP))) continue;
+                }
+                // 已建立上游连接（后续 body / 101 升级隧道）：必须先直达转发。
+                // 注意：不能先 recv 到 hbuf 再走 pump —— pump 会再次 recv，
+                // 非阻塞 socket 返回 EAGAIN 时，刚读到的字节会被直接丢弃。
+                if (eng->pr_fd_upstream[idx] > 0) {
+                    int rc = pr_pump_once(eng, idx, eng->pr_fd_client[idx],
+                                          eng->pr_fd_upstream[idx],
+                                          eng->pr_hbuf[idx], 8192, 0);
+                    /* 第205轮 CONNECT 隧道：客户端 EOF/错误同样整体关闭 ——
+                     * 隧道任一侧结束即关双端回收槽位（普通 proxy body 转发的
+                     * rc==0 语义保持不变：等上游响应，不在此关闭）。 */
+                    if (rc < 0 ||
+                        (rc == 0 && eng->pr_phase[idx] == PR_PHASE_CONNECT_TUNNEL)) {
+                        if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
+                        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                        close(eng->pr_fd_client[idx]);
+                        pr_free_slot(eng, idx);
+                    }
+                    continue;
+                }
+                // 客户端侧：收请求
+                // P2: 本地路由处于 SERVE_OUT/SERVE_FILE 阶段时，不再读请求（请求已处理完）
+                if (eng->pr_role[idx] == PR_ROLE_LOCAL &&
+                    (eng->pr_phase[idx] == PR_PHASE_SERVE_OUT ||
+                     eng->pr_phase[idx] == PR_PHASE_SERVE_FILE))
+                    continue;
+                /* 第204轮：请求 body 消费阶段 —— 响应已发完，按 Content-Length
+                 * 丢弃余量（本地路由 body 无人读）。收完后按 keep-alive 复用或
+                 * 关闭；ka=0 也先收完再关，避免带未读数据 close 触发 RST 冲掉
+                 * 客户端已收响应。 */
+                if (eng->pr_phase[idx] == PR_PHASE_DRAIN_REQ) {
+                    char dt[4096];
+                    int dead = 0;
+                    while (eng->pr_req_drain && eng->pr_req_drain[idx] > 0) {
+                        size_t want = (size_t)eng->pr_req_drain[idx];
+                        if (want > sizeof(dt)) want = sizeof(dt);
+                        ssize_t dn = recv(eng->pr_fd_client[idx], dt, want, 0);
+                        if (dn < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            dead = 1; break;
+                        }
+                        if (dn == 0) { dead = 1; break; }
+                        eng->pr_req_drain[idx] -= dn;
+                        eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+                    }
+                    if (dead) { pr_conn_close(eng, idx); continue; }
+                    if (eng->pr_req_drain && eng->pr_req_drain[idx] > 0) continue;  /* 未收齐等事件 */
+                    if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                        pr_parse_dispatch(eng, idx);
+                    continue;
+                }
+                /* 第206轮：WS 帧阶段 —— 脱离 HTTP 解析，按帧头累积/派发；
+                 * 槽位被回调关闭时 pr_ws_on_read 返回 -1，直接进入下一轮事件。 */
+                if (eng->pr_phase[idx] == PR_PHASE_WS) {
+                    (void)pr_ws_on_read(eng, idx);
+                    continue;
+                }
+                char*  hbuf = eng->pr_hbuf[idx];
+                int*   hlen = &eng->pr_hdr_len[idx];
+                // 每连接 8KB 首包缓冲；上限 8KB 足够覆盖绝大多数首行+部分头
+                int maxsz = 8192;
+                ssize_t nread = recv(eng->pr_fd_client[idx], hbuf + *hlen,
+                                      (size_t)(maxsz - *hlen), 0);
+                if (nread <= 0) {
+                    if (nread < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                    pr_conn_close(eng, idx);
+                    continue;
+                }
+                *hlen += (int)nread;
+                hbuf[*hlen] = '\0';  // 始终 null 终止，安全做字符串操作
+                eng->pr_last_active_ms[idx] = pr_pool_now_ms();  // P7: 刷新空闲时间戳
+
+                // 第204轮：请求头解析与路由分发抽为独立函数（keep-alive 复用 /
+                // drain 完成后的管道化残留也会主动调入处理，无需等待新事件）
+                pr_parse_dispatch(eng, idx);
+                continue;
+                /* 第204轮：反代分发（头完整性检查 / h2c 升级 / 上游连接与首包
+                 * 转发）已并入 pr_parse_dispatch，此处不再重复。 */
+            }
+
+            // 上游侧：读响应 → 写客户端（该方向旁路喂 framing 解析器）
+            // 第205轮内存优化：pr_up_buf 按需分配 —— 首次收到上游数据前才 malloc 64KB
+            if (!eng->pr_up_buf[idx])
+                eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
+            if (!eng->pr_up_buf[idx]) {   // 分配失败：直接关闭回收
+                if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                close(eng->pr_fd_client[idx]);
+                pr_free_slot(eng, idx);
+                continue;
+            }
+            int rc = pr_pump_once(eng, idx, eng->pr_fd_upstream[idx], eng->pr_fd_client[idx], eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, 1);
+            if (rc == 0 || rc < 0) {
+                // 上游 EOF / 错误：连接已不可复用，关闭两端
+                if (rc == 0) eng->pr_state[idx] |= PR_ST_UP_EOF;
+                int ufd = eng->pr_fd_upstream[idx];
+                int cfd = eng->pr_fd_client[idx];
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
+                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+                close(ufd); close(cfd);
+                pr_free_slot(eng, idx);
+                continue;
+            }
+            // 客户端写慢（send EAGAIN）导致仍有未发完的响应余量：
+            // 给客户端 fd 补注册 EPOLLOUT，等可写事件唤醒补发（保留 EPOLLIN，避免破坏收请求）
+            if (rc == 1 && eng->pr_remain[idx] > 0) {
+                struct epoll_event wev;
+                memset(&wev, 0, sizeof(wev));
+                wev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+                wev.data.u32 = (uint32_t)idx;   // 客户端侧（高位 0x40000000 为 0）
+                epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &wev);
+                eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
+            }
+            // 响应 framing 判定完成且已全部转发客户端 → 按状态机决定客户端
+            // 连接复用/关闭（上游归池由 pr_conn_release_up 统一处理；修复缺陷1：
+            // 上游响应 keep-alive 透传给客户端时连接不再被单向关闭）
+            if (eng->pr_up[idx].up_parse == PR_UP_DONE && eng->pr_remain[idx] == 0) {
+                if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
+                    pr_parse_dispatch(eng, idx);
+            }
+        }
+    }
+
+    // 清理所有活动连接
+    for (int i = 0; i < eng->cap; i++) {
+        if (eng->pr_state[i] & PR_ST_ACTIVE) {
+            if (eng->pr_fd_client[i] > 0) close(eng->pr_fd_client[i]);
+            if (eng->pr_fd_upstream[i] > 0) close(eng->pr_fd_upstream[i]);
+            eng->pr_state[i] = 0;
+        }
+        if (eng->pr_hbuf[i])     free(eng->pr_hbuf[i]);
+        if (eng->pr_hbuf_out[i]) free(eng->pr_hbuf_out[i]);
+        if (eng->pr_up_buf[i])   free(eng->pr_up_buf[i]);
+        if (eng->pr_up_key && eng->pr_up_key[i]) free(eng->pr_up_key[i]);
+        // P2/P3: 本地响应缓冲 + 文件句柄（BODY_MEM 指向 route->content 不 free）
+        if (eng->pr_outbuf[i])   free(eng->pr_outbuf[i]);
+        if (eng->pr_body_src[i]) {
+            if (eng->pr_body_kind[i] == PR_BODY_FILE)
+                fclose((FILE*)eng->pr_body_src[i]);
+        }
+    }
+    // 先唤醒并等待 TLS 隧道线程退出，之后才能释放 ring 数组
+    if (__atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0) {
+        for (int i = 0; i < eng->cap; i++) {
+            if (!(eng->pr_state[i] & PR_ST_ACTIVE) || !(eng->pr_state[i] & PR_ST_TLS)) continue;
+            if (eng->pr_fd_client[i] >= 0) shutdown(eng->pr_fd_client[i], SHUT_RDWR);
+            if (eng->pr_fd_upstream[i] > 0) shutdown(eng->pr_fd_upstream[i], SHUT_RDWR);
+        }
+        for (int w = 0; w < 1000 &&
+             __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0; w++)
+            usleep(10000);
+    }
+    if (eng->wake_pipe[0] >= 0) close(eng->wake_pipe[0]);
+    if (eng->wake_pipe[1] >= 0) close(eng->wake_pipe[1]);
+    eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
+
+    // 第188轮：listen fd 归属清理。engine 0 的 listen fd == server->sock，由
+    // nl_web_stop 统一关闭；其余实例此前从未关闭（fd 泄漏），现由本线程关闭。
+    if (lfd_open && listen_fd >= 0 && listen_fd != s->sock) {
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, listen_fd, NULL);
+        close(listen_fd);
+        lfd_open = 0;
+    }
+    eng->sock = -1;
+    // 销毁上游连接池（关闭全部空闲上游连接）
+    if (eng->up_pool) { nl_px_pool_destroy(eng->up_pool); free(eng->up_pool); eng->up_pool = NULL; }
+    close(eng->epfd);
+    eng->epfd = -1;
+    free(eng->pr_fd_client);   free(eng->pr_fd_upstream);   free(eng->pr_route_idx);
+    free(eng->pr_route_ptr);
+    free(eng->pr_state);       free(eng->pr_hbuf);          free(eng->pr_hbuf_out);
+    free(eng->pr_up_buf);
+    free(eng->pr_hdr_len);     free(eng->pr_remain);        free(eng->free);
+    free(eng->pr_up);
+    free(eng->pr_up_key);
+    // P2: 全异步输出数组
+    free(eng->pr_role);        free(eng->pr_phase);       free(eng->pr_outbuf);
+    free(eng->pr_out_len);    free(eng->pr_out_off);      free(eng->pr_body_src);
+    free(eng->pr_body_remain); free(eng->pr_body_kind);
+    free(eng->pr_body_offset); free(eng->pr_use_chunked);   /* P10 遗漏补释放（P12 ASan 发现） */
+    free(eng->pr_req_drain);
+    free(eng->pr_last_active_ms);
+    free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
+    eng->pr_fd_client = NULL;
+    eng->pr_fd_upstream = NULL;
+    eng->pr_route_idx = NULL;
+    eng->pr_route_ptr = NULL;
+    eng->pr_state = NULL;
+    eng->pr_hbuf = NULL;
+    eng->pr_hbuf_out = NULL;
+    eng->pr_up_buf = NULL;
+    eng->pr_hdr_len = NULL;
+    eng->pr_remain = NULL;
+    eng->free = NULL;
+    eng->pr_up = NULL;
+    eng->pr_up_key = NULL;
+    // P2
+    eng->pr_role = NULL;
+    eng->pr_phase = NULL;
+    eng->pr_outbuf = NULL;
+    eng->pr_out_len = NULL;
+    eng->pr_out_off = NULL;
+    eng->pr_body_src = NULL;
+    eng->pr_body_remain = NULL;
+    eng->pr_body_kind = NULL;
+    eng->pr_body_offset = NULL;
+    eng->pr_use_chunked = NULL;
+    eng->pr_req_drain = NULL;
+    eng->pr_last_active_ms = NULL;
+    eng->cap = 0;
+    __atomic_store_n(&eng->count, 0, __ATOMIC_RELAXED);
+}
+
+static void nl_handle_client(nl_web_server_t* server, int client) {
+    char buffer[8192];
+    ssize_t received = recv(client, buffer, sizeof(buffer) - 1, 0);
+    
+    if (received <= 0) {
+        close(client);
+        return;
+    }
+    
+    buffer[received] = '\0';
+
+    /* 取长补短：核心库旧路径原先用 sscanf 粗糙解析（无法提取请求头），
+     * 此处改用与优化层一致的"首行三段 + 请求头"结构化解析，得到
+     * method/path/version 及完整请求头，同时保留核心库特有的
+     * 路由表/反代/静态文件优势。解析失败则返回 400。 */
+    char method[16], path[4096], protocol[32];
+    method[0] = path[0] = protocol[0] = '\0';
+    size_t req_line_end_off = 0;   // 首行结束（含换行）在 buffer 中的偏移，供反代透传定位
+    {
+        char* line_end = memchr(buffer, '\n', (size_t)received);
+        if (!line_end || line_end == buffer) {
+            send_http_error(client, 400, "Bad Request");
+            close(client);
+            return;
+        }
+        req_line_end_off = (size_t)(line_end - buffer) + 1;
+        /* 首行：METHOD SP PATH SP VERSION（公共层统一解析，不修改 buffer 字节） */
+        if (nl_px_parse_request_line(buffer, req_line_end_off - 1,
+                                     method, sizeof(method),
+                                     path, sizeof(path),
+                                     protocol, sizeof(protocol)) != 0) {
+            send_http_error(client, 400, "Bad Request");
+            close(client);
+            return;
+        }
+    }
+
+    /* 第192轮：RFC 3986 端点规范化（剥 query/fragment、percent-decode、
+     * dot-segment 归一）。路由查找与本地响应用 norm_path；代理转发
+     * （反代请求行 / TCP 透传）保留原始 path（含 query，字节原样）。
+     * 第203轮：normalize 失败不再立即拒绝 —— 可能是目录端点的越根 ".."
+     * （clamp 语义），先按字面查表；命中非 DIR 路由才按原规则 403/400。 */
+    char norm_path[4096];
+    int norm_ok = 1;
+    int norm_uri_rc = NL_URI_OK;
+    if (strcmp(path, "*") == 0) {
+        norm_path[0] = '*';        /* OPTIONS *（RFC 7230 §7.1）：无路由，维持 404 */
+        norm_path[1] = '\0';
+    } else {
+        norm_uri_rc = nl_uri_normalize(path, norm_path, sizeof(norm_path));
+        if (norm_uri_rc != NL_URI_OK) {
+            norm_ok = 0;
+            /* 用原始 path 继续查表（DIR 字面前缀可命中；normalize 失败的
+             * nl_px_path_match* 返回 0，不会误中其它路由） */
+            snprintf(norm_path, sizeof(norm_path), "%s", path);
+        }
+    }
+
+    pthread_mutex_lock(&server->mutex);
+    // 使用 hash 表 O(1) 查找路由；若 hash 未初始化则回退到线性链表
+    nl_web_route_t* route = nl_route_hash_lookup_simple(server, norm_path);
+    if (!route) {
+        // 回退：hash 未命中时遍历主链表（兼容早期未初始化 hash 的 server）。
+        // 第195轮：先精确 strcmp（hash 同款语义），未中再按最长前缀挑目录路由
+        // ——"精确 > 最长前缀"与引擎路径 pr_lookup_route 一致。
+        // 第203轮：DIR 路由单独按字面前缀（带边界）匹配，优先于其它前缀；
+        // 其规范化前缀匹配由 nl_px_path_match_prefix 内部 normalize 失败返回 0 排除。
+        // DIR 字面前缀必须试"原始 path 剥 query"—— norm 会吃掉端点前缀
+        // （"/web/../p" → "/p"），仅用 norm_path 匹配将漏掉 DIR 端点。
+        nl_web_route_t* best = NULL;
+        size_t best_len = 0;
+        nl_web_route_t* dir_best = NULL;
+        size_t dir_len = 0;
+        char lit[4096];
+        size_t ln = 0;
+        while (path[ln] && path[ln] != '?' && path[ln] != '#') ln++;
+        if (ln >= sizeof(lit)) ln = sizeof(lit) - 1;
+        memcpy(lit, path, ln);
+        lit[ln] = '\0';
+        for (nl_web_route_t* r = server->routes; r; r = r->next) {
+            if (strcmp(r->path, norm_path) == 0) { route = r; break; }
+            if (r->type == NL_ROUTE_TYPE_DIR) {
+                size_t plen = strlen(r->path);
+                if (ln >= plen && memcmp(r->path, lit, plen) == 0 &&
+                    (lit[plen] == '\0' || lit[plen] == '/') &&
+                    (!dir_best || plen > dir_len)) {
+                    dir_best = r; dir_len = plen;
+                }
+                continue;
+            }
+            if (r->is_prefix && nl_px_path_match_prefix(r->path, norm_path)) {
+                size_t plen = strlen(r->path);
+                if (!best || plen > best_len) { best = r; best_len = plen; }
+            }
+        }
+        if (!route) route = dir_best ? dir_best : best;
+    }
+    if (!norm_ok && (!route || route->type != NL_ROUTE_TYPE_DIR)) {
+        /* 非法端点只有目录端点可 clamp 放行；未命中也按 400（与引擎 plan_build 同规则） */
+        int esc = (norm_uri_rc == NL_URI_ESCAPES);
+        pthread_mutex_unlock(&server->mutex);
+        send_http_error(client, esc ? 403 : 400,
+                        esc ? "Forbidden" : "Bad Request");
+        close(client);
+        return;
+    }
+    if (route) {
+        if (route->type == NL_ROUTE_TYPE_REDIRECT) {
+                // Send redirect（类型由 redirect_type 决定，默认 302）
+                int rcode = (server->redirect_type == NL_REDIRECT_PERMANENT) ? 301 : 302;
+                pthread_mutex_unlock(&server->mutex);
+                char redirect_response[1024];
+                int rn = nl_px_build_redirect_head(redirect_response, sizeof(redirect_response),
+                                                   rcode, route->redirect_url, 0);
+                if (rn > 0 && write(client, redirect_response, (size_t)rn) < 0) { /* best-effort */ }
+                close(client);
+                return;
+            }
+            else if (route->type == NL_ROUTE_TYPE_FILE) {
+                // Hot reload: read file content on each request
+                pthread_mutex_unlock(&server->mutex);
+                
+                // Read file content
+                FILE* fp = fopen(route->file_path, "rb");
+                if (!fp) {
+                    send_http_error(client, 404, "File Not Found");
+                    close(client);
+                    return;
+                }
+                
+                // Get file size
+                fseek(fp, 0, SEEK_END);
+                long file_size = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                
+                if (file_size <= 0 || file_size > 10 * 1024 * 1024) {  // Max 10MB
+                    fclose(fp);
+                    send_http_error(client, 500, "File Too Large");
+                    close(client);
+                    return;
+                }
+                
+                // Allocate and read
+                char* file_content = (char*)malloc(file_size + 1);
+                if (!file_content) {
+                    fclose(fp);
+                    send_http_error(client, 500, "Memory Error");
+                    close(client);
+                    return;
+                }
+                
+                size_t read_size = fread(file_content, 1, file_size, fp);
+                fclose(fp);
+                file_content[read_size] = '\0';
+                
+                // Send response
+                send_http_response(client, route->content_type, file_content, read_size);
+                free(file_content);
+                close(client);
+                return;
+            }
+            else if (route->type == NL_ROUTE_TYPE_DIR) {
+                // 第203轮：目录/文件端点 —— 复用公共层 plan（端点即根、../ clamp、
+                // MIME 猜测、错误码映射均与引擎路径同一份实现）；
+                // keepalive 传 0：legacy 每请求一连接，响应完即关（头与行为一致）
+                pthread_mutex_unlock(&server->mutex);
+                int is_head = (strcmp(method, "HEAD") == 0);
+                nl_px_local_plan plan;
+                if (nl_px_local_plan_build(server, &g_pr_local_ops_linux, path,
+                                           is_head, 0, &plan) != 1 || plan.head_len == 0) {
+                    send_http_error(client, 404, "Not Found");
+                    close(client);
+                    return;
+                }
+                if (write(client, plan.head, plan.head_len) < 0) {
+                    close(client);
+                    return;
+                }
+                if (plan.status == 200 && plan.type == NL_PX_LOCAL_FILE &&
+                    !is_head && plan.file_size > 0) {
+                    FILE* fp = fopen(plan.file_path, "rb");
+                    if (!fp) { close(client); return; }
+                    char chunk[65536];
+                    long long remain = plan.file_size;
+                    while (remain > 0) {
+                        size_t want = (remain > (long long)sizeof(chunk))
+                                      ? sizeof(chunk) : (size_t)remain;
+                        size_t got = fread(chunk, 1, want, fp);
+                        if (got == 0) break;
+                        if (write(client, chunk, got) < 0) break;
+                        remain -= (long long)got;
+                    }
+                    fclose(fp);
+                }
+                close(client);
+                return;
+            }
+            else if (route->type == NL_ROUTE_TYPE_PROXY) {
+                // 反向代理：连接上游并双向透传
+                pthread_mutex_unlock(&server->mutex);
+
+                int up_sock = nl_proxy_connect_upstream(route);
+                if (up_sock < 0) {
+                    send_http_error(client, 502, "Bad Gateway");
+                    close(client);
+                    return;
+                }
+
+                // 高压优化：代理双向透传缓冲。堆分配一次复用，避免 16KB 栈占用；
+                // 两个方向共用同一缓冲（先写完 C->U 再读 U->C，无并发冲突）。
+                char* proxy_buf = (char*)malloc(65536);
+                if (!proxy_buf) {
+                    close(up_sock);
+                    send_http_error(client, 500, "Memory Error");
+                    close(client);
+                    return;
+                }
+
+                // 高压优化：TCP 上游加 5s 超时，避免上游无响应/断连时 worker 线程
+                // 被无限期阻塞占用（连接失败已释放 worker，可被复用）。
+                struct timeval up_tv;
+                up_tv.tv_sec = 5;
+                up_tv.tv_usec = 0;
+                setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, &up_tv, sizeof(up_tv));
+                setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, &up_tv, sizeof(up_tv));
+
+                if (route->protocol == NL_PROXY_TCP) {
+                    /* 完成反代：纯字节透传（TCP 语义），不构造 HTTP 请求行。
+                     * 先把已收到的客户端字节转发上游，再持续双向泵送到
+                     * 任一侧 EOF/超时即结束。 */
+                    ssize_t sent = send(up_sock, buffer, (size_t)received, 0);
+                    if (sent <= 0) {
+                        free(proxy_buf);
+                        close(up_sock);
+                        send_http_error(client, 502, "Bad Gateway");
+                        close(client);
+                        return;
+                    }
+                    ssize_t n;
+                    while ((n = recv(up_sock, proxy_buf, 65536, 0)) > 0) {
+                        if (write(client, proxy_buf, n) < 0) break;
+                    }
+                    free(proxy_buf);
+                    close(up_sock);
+                    close(client);
+                    return;
+                }
+
+                // HTTP/HTTPS：重组 request line + 重写 Host/Connection + 透传
+                // X-Forwarded-For，并原样保留客户端原始请求头与请求体，
+                // 使上游看到完整请求上下文。
+                char upstream_req_full[12288];
+                // 真实客户端 IP（原实现硬编码 127.0.0.1）
+                char peer_ip[48];
+                peer_ip[0] = '\0';
+                struct sockaddr_storage pa;
+                socklen_t pa_len2 = sizeof(pa);
+                memset(&pa, 0, sizeof(pa));
+                if (getpeername(client, (struct sockaddr*)&pa, &pa_len2) == 0)
+                    (void)nl_px_sockaddr_ip((const struct sockaddr*)&pa, peer_ip, sizeof(peer_ip));
+                /* 第195轮：目录转发改写（nginx proxy_pass URI 拼接）；
+                 * up_uri 为空保持原样透传，与引擎路径同一份公共逻辑。 */
+                char rpath[4096];
+                const char* fwd_path = path;
+                if (route->up_uri[0]) {
+                    if (nl_px_dir_rewrite(route->path, route->is_prefix,
+                                          route->up_uri, path,
+                                          rpath, sizeof(rpath)) > 0)
+                        fwd_path = rpath;
+                }
+                int total = snprintf(upstream_req_full, sizeof(upstream_req_full),
+                    "%s %s %s\r\nHost: %s\r\n",
+                    method, fwd_path, protocol, route->upstream);
+                if (total < 0) total = 0;
+                if (peer_ip[0] && (size_t)total < sizeof(upstream_req_full)) {
+                    int xw = snprintf(upstream_req_full + total,
+                                      sizeof(upstream_req_full) - (size_t)total,
+                                      "X-Forwarded-For: %s\r\n", peer_ip);
+                    if (xw > 0 && (size_t)(total + xw) < sizeof(upstream_req_full)) total += xw;
+                }
+                // 原始请求头：req_line_end_off 定位首行之后的位置，
+                // 按 received 字节界逐行透传（原实现用 while(rest[rest_len])
+                // 走 C 字符串，遇到 '\0' 立即停止 → 头与 body 全部丢失）
+                size_t hdr_off = req_line_end_off;
+                size_t hi = hdr_off;
+                while (hi < (size_t)received) {
+                    size_t ls = hi;
+                    while (hi < (size_t)received && buffer[hi] != '\n') hi++;
+                    size_t le = hi;
+                    if (hi < (size_t)received) hi++;
+                    if (le > ls && buffer[le - 1] == '\r') le--;
+                    size_t llen = le - ls;
+                    if (llen == 0) break;   // 空行 = 头结束，其后为 body
+                    size_t nl = 0;
+                    while (nl < llen && buffer[ls + nl] != ':') nl++;
+                    if (nl == 0 || nl >= llen) continue;
+                    if ((nl == 4 && nl_px_ci_starts(buffer + ls, nl, "host")) ||
+                        (nl == 16 && nl_px_ci_starts(buffer + ls, nl, "x-forwarded-for")) ||
+                        (nl == 10 && nl_px_ci_starts(buffer + ls, nl, "connection"))) continue;
+                    if ((size_t)total + llen + 2 >= sizeof(upstream_req_full)) break;
+                    memcpy(upstream_req_full + total, buffer + ls, llen);
+                    total += (int)llen;
+                    upstream_req_full[total++] = '\r';
+                    upstream_req_full[total++] = '\n';
+                }
+                if ((size_t)total + 19 < sizeof(upstream_req_full)) {
+                    memcpy(upstream_req_full + total, "Connection: close\r\n", 19);
+                    total += 19;
+                }
+                if ((size_t)total + 2 < sizeof(upstream_req_full)) {
+                    upstream_req_full[total++] = '\r';
+                    upstream_req_full[total++] = '\n';
+                }
+                // body：空行之后的原始字节（按 received 字节界，避免 C 串截断）
+                if (hi < (size_t)received) {
+                    size_t body_len2 = (size_t)received - hi;
+                    if ((size_t)total + body_len2 < sizeof(upstream_req_full)) {
+                        memcpy(upstream_req_full + total, buffer + hi, body_len2);
+                        total += (int)body_len2;
+                    }
+                }
+                // HTTPS 上游：请求必须经 TLS 会话发送，禁止明文回退
+                if (route->protocol == NL_PROXY_HTTPS) {
+                    nl_px_tls_api tls_api;
+                    char up_host[512];
+                    int up_port = 443;
+                    up_host[0] = '\0';
+                    (void)nl_px_split_hostport(route->upstream, up_host, sizeof(up_host),
+                                               &up_port, 443);
+                    if (!nl_px_tls_contract_get(&tls_api) || !tls_api.conn_wrap) {
+                        nl_log(NL_LOG_ERROR, "proxy: %s", nl_px_tls_contract_missing());
+                        free(proxy_buf);
+                        close(up_sock);
+                        send_http_error(client, 502, "Bad Gateway");
+                        close(client);
+                        return;
+                    }
+                    void* tls_conn = tls_api.conn_wrap(up_sock, up_host, NULL);
+                    if (!tls_conn) {
+                        nl_log(NL_LOG_ERROR,
+                                  "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)",
+                                  up_host);
+                        free(proxy_buf);
+                        close(up_sock);
+                        send_http_error(client, 502, "Bad Gateway");
+                        close(client);
+                        return;
+                    }
+                    /* 隧道内部完成握手后的双向收发，并负责关闭双方 fd 与释放会话 */
+                    (void)nl_px_tls_tunnel_run((intptr_t)client, (intptr_t)up_sock,
+                                               tls_conn, &tls_api,
+                                               upstream_req_full, total, 60000);
+                    free(proxy_buf);
+                    return;
+                }
+                ssize_t sent2 = send(up_sock, upstream_req_full, total, 0);
+                if (sent2 <= 0) {
+                    free(proxy_buf);
+                    close(up_sock);
+                    send_http_error(client, 502, "Bad Gateway");
+                    close(client);
+                    return;
+                }
+
+                // 读取上游响应并透传回客户端
+                ssize_t n;
+                while ((n = recv(up_sock, proxy_buf, 65536, 0)) > 0) {
+                    if (write(client, proxy_buf, n) < 0) break;
+                }
+                free(proxy_buf);
+                close(up_sock);
+                close(client);
+                return;
+            }
+            else {
+                /* 第206轮：legacy 每请求一连接不支持 WS 升级（无状态机可切换），
+                 * WS 路由统一回 404 —— 其 content 为 NULL，走默认分支只会
+                 * 静默空响应（nl_filesrv_send_response 对 NULL 直接返回）。 */
+                if (route->type == NL_ROUTE_TYPE_WS) {
+                    pthread_mutex_unlock(&server->mutex);
+                    send_http_error(client, 404, "Not Found");
+                    close(client);
+                    return;
+                }
+                // Static content
+                pthread_mutex_unlock(&server->mutex);
+                send_http_response(client, route->content_type, route->content, route->content_size);
+                close(client);
+                return;
+            }
+    }
+    pthread_mutex_unlock(&server->mutex);
+    
+    send_http_error(client, 404, "Not Found");
+    close(client);
+}
+
+/* 第189轮 stop 死锁修复：legacy worker 的 accept 无限阻塞时不检查 running，
+ * 而 nl_web_stop 必须先 join 线程才能关 listen fd —— 空闲时 stop 永远卡死
+ * （16 worker 全阻塞 inet_csk_accept，主线程 futex_wait）。
+ * 改为先 poll(200ms) 等可读再 accept：空闲时最多 200ms 唤醒一次检查 running，
+ * 有连接时行为与原阻塞 accept 等价。 */
+static int web_worker_accept(nl_web_server_t* server) {
+    struct pollfd pfd;
+    pfd.fd = server->sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 200);
+    if (rc <= 0) return -1;              /* 超时/出错：回循环头检查 running */
+    int c = accept(server->sock, NULL, NULL);
+    if (c >= 0) set_blocking(c);         /* 非阻塞 listen 上 accept 的新 fd 显式恢复阻塞 */
+    return c;
+}
+
+static void* nl_worker_thread(void* arg) {
+    nl_web_server_t* server = (nl_web_server_t*)arg;
+    // P12 TSan 修复：与 nl_web_stop 的原子写配对（同引擎循环）。
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
+        int client = web_worker_accept(server);
+        if (client < 0) {
+            if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
+            usleep(10000);
+            continue;
+        }
+        nl_handle_client(server, client);
+    }
+    return NULL;
+}
+
+static void* web_server_thread(void* arg) {
+    nl_web_server_t* server = (nl_web_server_t*)arg;
+
+    // 启动 worker 线程池
+    for (int i = 0; i < server->worker_count; i++) {
+        if (pthread_create(&server->workers[i], NULL, nl_worker_thread, server) != 0) {
+            // worker 启动失败：回退为单线程 accept，保证服务可用
+            server->worker_count = i;
+            break;
+        }
+    }
+    server->worker_active = 1;
+
+    // 若 worker 全部启动成功，则 accept 线程退出，让 worker 承担所有连接
+    if (server->worker_count > 0) {
+        // 等待 worker 线程结束
+        for (int i = 0; i < server->worker_count; i++) {
+            if (server->workers[i]) {
+                pthread_join(server->workers[i], NULL);
+                server->workers[i] = 0;
+            }
+        }
+        server->worker_active = 0;
+        return NULL;
+    }
+
+    // 回退：worker 未启动（启动失败或 worker_count=0），accept 线程自己承担主 accept 循环
+    // P12 TSan 修复：与 nl_web_stop 的原子写配对。
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
+        int client = web_worker_accept(server);
+        if (client < 0) {
+            if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
+            usleep(10000);
+            continue;
+        }
+        nl_handle_client(server, client);
+    }
+
+    return NULL;
+}
+
+nl_web_server_t* nl_web_create(int port) {
+    // Check if server already exists on this port
+    pthread_mutex_lock(&g_web_servers_mutex);
+    struct nl_web_server* existing = g_web_servers;
+    while (existing) {
+        if (existing->port == port) {
+            pthread_mutex_unlock(&g_web_servers_mutex);
+            return existing;
+        }
+        existing = existing->next;
+    }
+    
+    nl_web_server_t* server = (nl_web_server_t*)calloc(1, sizeof(nl_web_server_t));
+    if (!server) {
+        pthread_mutex_unlock(&g_web_servers_mutex);
+        return NULL;
+    }
+    
+    server->port = port;
+    server->routes = NULL;
+    server->listen_mode = -1;  // 未显式设置：启动时读 NETLEAF_LISTEN_MODE（默认双栈）
+    server->engines = NULL;
+    server->engine_count = 0;
+    server->engine_slots = NULL;
+    server->engine_threads = NULL;
+    // 第188轮：伸缩相关字段初始化（engine_lock 只在 create 里 init 一次，
+    // 因为 start/stop 可以反复调用）
+    server->engine_max = 0;
+    server->engine_autoscale = 0;
+    server->scaler_alive = 0;
+    pthread_mutex_init(&server->engine_lock, NULL);
+    server->engine_threads_ready = 0;
+    server->engine_threads_cfg = 0;   // 0 = 自动（逻辑核数）
+    server->max_conns_cfg = 0;        // 0 = 自动（ncpu*64）
+    server->idle_timeout_ms = 0;      // 0 = 默认 30s
+    server->force_legacy_pool = 0;    // 0 = 引擎模式（默认）
+    server->redirect_type = NL_REDIRECT_TEMPORARY; // 默认 302
+    pthread_mutex_init(&server->mutex, NULL);
+    nl_route_hash_init(server);
+    strncpy(server->encoding, "UTF-8", sizeof(server->encoding) - 1);
+    server->next = g_web_servers;
+    g_web_servers = server;
+    pthread_mutex_unlock(&g_web_servers_mutex);
+    
+    // 懒启动：create 仅注册并初始化，不绑定 socket、不起线程；
+    // 由调用方显式调用 nl_web_start 启动，降低服务启动阻塞时间。
+    return server;
+}
+
+void nl_web_destroy(nl_web_server_t* server) {
+    if (!server) return;
+    
+    // Remove from global list
+    pthread_mutex_lock(&g_web_servers_mutex);
+    struct nl_web_server** pp = &g_web_servers;
+    while (*pp) {
+        if (*pp == server) {
+            *pp = server->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_web_servers_mutex);
+    
+    if (server->running) {
+        nl_web_stop(server);
+    }
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = server->routes;
+    while (route) {
+        nl_web_route_t* next = route->next;
+        if (route->content) free(route->content);
+        free(route);
+        route = next;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    
+    pthread_mutex_destroy(&server->mutex);
+    pthread_mutex_destroy(&server->engine_lock);   // 第188轮
+    free(server->route_hash);
+    free(server->workers);
+    // P6: 释放引擎子结构（多实例时遍历所有引擎的 pr_* 数组已由各线程自行释放）
+    if (server->engines) { free(server->engines); server->engines = NULL; }
+    if (server->engine_slots) { free(server->engine_slots); server->engine_slots = NULL; }
+    if (server->engine_threads) { free(server->engine_threads); server->engine_threads = NULL; }
+    free(server);
+}
+
+// P6: 多实例引擎线程入口（SO_REUSEPORT）
+struct pr_engine_thread_arg {
+    nl_web_server_t* server;
+    int listen_fd;
+    int ring_cap;   // >0 时按指定容量初始化 ring；0 时自动
+    int index;      // 引擎实例序号（定位 engines[index]）
+};
+
+static void* nl_web_proxy_engine_thread_multi(void* arg) {
+    struct pr_engine_thread_arg* a = (struct pr_engine_thread_arg*)arg;
+    nl_web_server_t* s = a->server;
+    nl_web_engine_t* eng = &s->engines[a->index];
+    eng->sock = a->listen_fd;
+    nl_web_proxy_engine(eng, a->listen_fd, a->ring_cap);
+    /* 第188轮：无论正常退出还是初始化失败，都要置 exited，
+     * 否则缩容线程对退役槽位的 join 会永远等不到。 */
+    __atomic_store_n(&eng->exited, 1, __ATOMIC_RELEASE);
+    free(a);   // P6: 线程自释放 arg（start 不持有，避免泄漏）
+    return NULL;
+}
+
+/* 监听地址：模式由 nl_px_listen_mode_resolve 决定（显式 API > 环境变量 > 双栈）。
+ * DUAL = :: + IPV6_V6ONLY=0；V6 = :: + V6ONLY=1；V4 = 0.0.0.0。
+ * 返回期望地址族；DUAL 创建失败由 nl_web_open_listen 回退 IPv4。 */
+static int nl_web_listen_addr(nl_web_server_t* server, struct sockaddr_storage* ss,
+                              socklen_t* len) {
+    int mode = nl_px_listen_mode_resolve(server->listen_mode);
+    memset(ss, 0, sizeof(*ss));
+    if (mode != NL_PX_LISTEN_V4) {
+        struct sockaddr_in6* a6 = (struct sockaddr_in6*)ss;
+        a6->sin6_family = AF_INET6;
+        a6->sin6_addr = in6addr_any;
+        a6->sin6_port = htons((unsigned short)server->port);
+        *len = (socklen_t)sizeof(*a6);
+        return AF_INET6;
+    }
+    struct sockaddr_in* a4 = (struct sockaddr_in*)ss;
+    a4->sin_family = AF_INET;
+    a4->sin_addr.s_addr = INADDR_ANY;
+    a4->sin_port = htons((unsigned short)server->port);
+    *len = (socklen_t)sizeof(*a4);
+    return AF_INET;
+}
+
+/* 创建并绑定监听 socket；DUAL 创建/绑定失败自动回退 IPv4（*af 同步更新）。 */
+static int nl_web_open_listen(nl_web_server_t* server, struct sockaddr_storage* addr,
+                              socklen_t* addr_len, int* af, int opt) {
+    int mode = nl_px_listen_mode_resolve(server->listen_mode);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int sk = socket(*af, SOCK_STREAM, 0);
+        if (sk >= 0) {
+            if (*af == AF_INET6) {
+                int v6only = (mode == NL_PX_LISTEN_V6) ? 1 : 0;
+                setsockopt(sk, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            }
+            setsockopt(sk, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+            // P6: SO_REUSEPORT（多实例共享 4 元组）
+            setsockopt(sk, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
+            if (bind(sk, (struct sockaddr*)addr, *addr_len) == 0 &&
+                listen(sk, SOMAXCONN) == 0)
+                return sk;
+            close(sk);
+        }
+        if (*af != AF_INET6) return -1;
+        if (mode == NL_PX_LISTEN_V6) return -1;   // 显式要求 V6 时不静默回退
+        // 第188轮：回退 IPv4 必须同时改地址族与地址长度——只改 addr 而 *af 仍是
+        // AF_INET6 时，下一轮 socket()/bind() 照样失败，回退分支等于死代码
+        // （macOS 版本此处是对的，Linux 漏了这两行）。
+        struct sockaddr_in* a4 = (struct sockaddr_in*)addr;
+        memset(addr, 0, sizeof(*addr));
+        a4->sin_family = AF_INET;
+        a4->sin_addr.s_addr = INADDR_ANY;
+        a4->sin_port = htons((unsigned short)server->port);
+        *addr_len = (socklen_t)sizeof(*a4);
+        *af = AF_INET;
+    }
+    return -1;
+}
+
+/* ---------------- 第188轮：引擎实例自动伸缩（auto 模式） ----------------
+ * 监督线程每 100ms 采样一次各实例的活跃连接数与 ring 满拒绝计数：
+ *   扩容：ring 满发生过，或 每实例平均活跃连接 ≥ NL_ENGINE_SCALE_UP_PER_CONN，
+ *         且未达上限、距上次动作 ≥ 500ms；
+ *   缩容：ring 满未发生 且 每实例平均活跃连接 ≤ NL_ENGINE_SCALE_DOWN_PER_CONN
+ *         连续 10s，且距上次动作 ≥ 3s，缩到下限 1 为止（engine 0 永不退役）。
+ * 所有槽位状态变更都在 engine_lock 内完成；nl_web_stop 先 join 本线程，
+ * 再统一 join 引擎线程句柄，避免句柄并发变更。 */
+
+static int nl_web_engine_slots_used(nl_web_server_t* s) {
+    int n = 0;
+    for (int i = 0; i < s->engine_count; i++)
+        if (s->engines[i].scale_state != 0) n++;
+    return n;
+}
+
+/* 为新实例创建 listen socket（复用 nl_web_open_listen 的族回退逻辑） */
+static int nl_web_engine_listen(nl_web_server_t* s) {
+    int opt = 1;
+    struct sockaddr_storage addr;
+    socklen_t alen = 0;
+    int af = nl_web_listen_addr(s, &addr, &alen);
+    if (s->af == AF_INET && af != AF_INET) {
+        // 启动时已回退到 IPv4：新实例必须按 IPv4 建地址
+        struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
+        memset(&addr, 0, sizeof(addr));
+        a4->sin_family = AF_INET;
+        a4->sin_addr.s_addr = INADDR_ANY;
+        a4->sin_port = htons((unsigned short)s->port);
+        alen = (socklen_t)sizeof(*a4);
+        af = AF_INET;
+    }
+    return nl_web_open_listen(s, &addr, &alen, &af, opt);
+}
+
+/* 扩容：在空闲槽位上开一个新引擎实例。调用方必须持有 engine_lock。 */
+static int nl_web_engine_scale_up(nl_web_server_t* s) {
+    if (!s->engines || !s->engine_threads || s->engine_count <= 0) return -1;
+    int slot = -1;
+    for (int i = 0; i < s->engine_count; i++) {
+        if (s->engines[i].scale_state == 0) { slot = i; break; }
+    }
+    if (slot < 0) return -1;   // 无空闲槽位 = 已到上限
+
+    int sk = nl_web_engine_listen(s);
+    if (sk < 0) return -1;
+
+    int live = nl_web_engine_slots_used(s) + 1;
+    int total = s->max_conns_cfg > 0 ? s->max_conns_cfg : nl_web_proxy_ring_capacity();
+    int per_cap = total / (live > 0 ? live : 1);
+    if (per_cap < 64) per_cap = 64;
+    if (per_cap > 4096) per_cap = 4096;
+
+    nl_web_engine_t* e = &s->engines[slot];
+    memset(e, 0, sizeof(*e));
+    e->server = s;
+    e->epfd = -1;
+    e->sock = sk;
+    e->idx = slot;
+    e->scale_state = 1;
+
+    struct pr_engine_thread_arg* a =
+        (struct pr_engine_thread_arg*)malloc(sizeof(struct pr_engine_thread_arg));
+    if (!a) { close(sk); e->sock = -1; e->scale_state = 0; return -1; }
+    a->server = s;
+    a->listen_fd = sk;
+    a->ring_cap = per_cap;
+    a->index = slot;
+    if (pthread_create(&s->engine_threads[slot], NULL,
+                       nl_web_proxy_engine_thread_multi, a) != 0) {
+        free(a); close(sk); e->sock = -1; e->scale_state = 0;
+        return -1;
+    }
+    s->engine_threads_ready++;
+    nl_log(NL_LOG_INFO, "Web: 引擎扩容 -> %d 实例（槽位 %d）",
+              nl_web_engine_slots_used(s), slot);
+    return 0;
+}
+
+/* 缩容：请求最高槽位的运行中实例退役。调用方必须持有 engine_lock。 */
+static int nl_web_engine_scale_down(nl_web_server_t* s) {
+    int slot = -1;
+    for (int i = s->engine_count - 1; i >= 1; i--) {   // engine 0 永不退役
+        if (s->engines[i].scale_state == 1) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    s->engines[slot].scale_state = 2;   // 退役排空中（仍占槽位，回收后释放）
+    __atomic_store_n(&s->engines[slot].retire, 1, __ATOMIC_RELEASE);
+    nl_log(NL_LOG_INFO, "Web: 引擎缩容请求 -> %d 实例（槽位 %d 排空中）",
+              nl_web_engine_slots_used(s), slot);
+    return 0;
+}
+
+/* 回收已退出的退役线程，释放槽位。调用方必须持有 engine_lock。 */
+static void nl_web_engine_reap(nl_web_server_t* s) {
+    for (int i = 0; i < s->engine_count; i++) {
+        nl_web_engine_t* e = &s->engines[i];
+        if (e->scale_state == 2 &&
+            __atomic_load_n(&e->exited, __ATOMIC_ACQUIRE) &&
+            s->engine_threads[i] != 0) {
+            pthread_join(s->engine_threads[i], NULL);
+            s->engine_threads[i] = 0;
+            e->scale_state = 0;
+        }
+    }
+}
+
+static void* nl_web_engine_scaler(void* arg) {
+    nl_web_server_t* s = (nl_web_server_t*)arg;
+    int64_t last_scale_ms = pr_pool_now_ms();
+    int idle_ticks = 0;
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
+        usleep(NL_ENGINE_SCALE_SAMPLE_MS * 1000);   // stop 最多等一个采样周期即可 join 本线程
+        if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
+
+        int64_t now = pr_pool_now_ms();
+        pthread_mutex_lock(&s->engine_lock);
+        nl_web_engine_reap(s);
+        int live = nl_web_engine_slots_used(s);
+        if (live <= 0 || s->engine_max <= 0 || !s->engines) {
+            pthread_mutex_unlock(&s->engine_lock);
+            continue;
+        }
+        int total = 0, over = 0;
+        for (int i = 0; i < s->engine_count; i++) {
+            nl_web_engine_t* e = &s->engines[i];
+            if (e->scale_state != 1) continue;
+            total += __atomic_load_n(&e->count, __ATOMIC_RELAXED);
+            over += __atomic_exchange_n(&e->overload, 0, __ATOMIC_RELAXED);
+        }
+        int acted = 0;
+        if (over > 0 || total >= live * NL_ENGINE_SCALE_UP_PER_CONN) {
+            // 高负载：先清空闲计数，再扩容（ring 满是最强信号，允许 500ms 一次）
+            idle_ticks = 0;
+            if (live < s->engine_max && now - last_scale_ms >= 500) {
+                if (nl_web_engine_scale_up(s) == 0) {
+                    last_scale_ms = now; acted = 1;
+                }
+            }
+        } else if (total <= live * NL_ENGINE_SCALE_DOWN_PER_CONN) {
+            // 持续空闲：累计缩容计数
+            idle_ticks++;
+            if (idle_ticks >= NL_ENGINE_SCALE_DOWN_TICKS &&
+                live > NL_ENGINE_MIN_INSTANCES &&
+                now - last_scale_ms >= NL_ENGINE_SCALE_COOLDOWN_MS) {
+                if (nl_web_engine_scale_down(s) == 0) {
+                    last_scale_ms = now; idle_ticks = 0; acted = 1;
+                }
+            }
+        } else {
+            idle_ticks = 0;
+        }
+        (void)acted;
+        pthread_mutex_unlock(&s->engine_lock);
+    }
+    return NULL;
+}
+
+int nl_web_start(nl_web_server_t* server) {
+    if (!server || server->running) return -1;
+    int opt = 1;
+    struct sockaddr_storage addr;
+    socklen_t addr_len = 0;
+    int af = nl_web_listen_addr(server, &addr, &addr_len);
+    server->af = af;
+
+    // P5/P6: 默认走数据驱动引擎（epoll），除非显式 nl_web_force_legacy_pool(1)
+    // 第188轮：engine_threads_cfg > 0 = 固定实例数；<= 0 = auto 模式 ——
+    // 初始 1 个实例，由伸缩监督线程按负载在 [1, min(逻辑核数,32)] 间自动增减。
+    int n_engines = 0;   // 初始实例数
+    int slots = 0;       // 槽位数组容量 = 伸缩上限（固定模式下 == n_engines）
+    int autoscale = 0;
+    if (server->force_legacy_pool) {
+        n_engines = 0;  // legacy worker 池
+    } else {
+        n_engines = server->engine_threads_cfg;
+        if (n_engines <= 0) {
+            autoscale = 1;
+            n_engines = 1;                       // 起步只开 1 个实例，按需再扩
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpu < 1) ncpu = 1;
+            int mx = (int)ncpu;
+            if (mx > NL_ENGINE_MAX_INSTANCES) mx = NL_ENGINE_MAX_INSTANCES;
+            if (mx < NL_ENGINE_MIN_INSTANCES) mx = NL_ENGINE_MIN_INSTANCES;
+            slots = mx;                          // 槽位容量 = 伸缩上限
+        } else {
+            slots = n_engines;
+        }
+        if (slots < n_engines) slots = n_engines;
+        if (slots > 256) slots = 256;            // listen_fds[] 栈数组容量
+    }
+    server->engine_autoscale = autoscale;
+    server->engine_max = slots;
+
+    if (n_engines >= 1) {
+        // 重启清理：nl_web_stop 不释放 engines/engine_slots（destroy 才释放），
+        // 若上一轮跑过引擎，这里必须先释放，否则覆盖指针造成泄漏。
+        if (server->engines)        { free(server->engines);        server->engines = NULL; }
+        if (server->engine_slots)   { free(server->engine_slots);   server->engine_slots = NULL; }
+        if (server->engine_threads) { free(server->engine_threads); server->engine_threads = NULL; }
+        server->engine_count = 0;
+        server->engine_threads_ready = 0;   // 第188轮：重启时清零（scaler 启动条件依赖它）
+
+        // P6: 多实例 SO_REUSEPORT 分支
+        int listen_fds[256];
+        int sock_cnt = 0;
+        for (int i = 0; i < n_engines && i < 256; i++) {
+            int sk = nl_web_open_listen(server, &addr, &addr_len, &af, opt);
+            if (sk < 0) {
+                for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
+                return -1;
+            }
+            listen_fds[sock_cnt++] = sk;
+        }
+        server->af = af;
+        // 主 sock 记第一个（兜底 nl_web_stop 清理）
+        server->sock = listen_fds[0];
+        // 槽位按伸缩上限 slots 分配；未启用的槽位 sock/epfd 置 -1，
+        // 供伸缩线程按需复用（engine 0 的 sock 即 server->sock，由 stop 关）。
+        server->engines = (nl_web_engine_t*)calloc((size_t)slots, sizeof(nl_web_engine_t));
+        if (!server->engines) {
+            for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
+            server->sock = -1;
+            return -1;
+        }
+        for (int i = 0; i < slots; i++) {
+            nl_web_engine_t* e = &server->engines[i];
+            e->server = server;
+            e->epfd = -1;
+            e->sock = -1;
+            e->idx = i;
+            e->scale_state = 0;
+        }
+        for (int i = 0; i < n_engines; i++) {
+            // 启动前先记归属（线程创建失败时由 start 关闭）；
+            // scale_state=1 必须等线程真的创建成功再置，否则伸缩线程会
+            // 把“有 sock 无线程”的槽位当成运行中实例。
+            server->engines[i].sock = listen_fds[i];
+            server->engines[i].scale_state = 0;
+        }
+        server->engine_count = slots;
+        server->engine_slots = (int*)calloc((size_t)slots, sizeof(int));
+        // P7: 空闲超时
+        // P6: 总连接预算按实例数均分（auto 模式按伸缩上限 slots 均分，
+        //     这样扩容后的实例不会突破 max_conns 预算）
+        int total_conns = server->max_conns_cfg;
+        if (total_conns <= 0) total_conns = nl_web_proxy_ring_capacity();
+        int denom = autoscale ? slots : n_engines;
+        if (denom < 1) denom = 1;
+        int per_cap = total_conns / denom;
+        if (per_cap < 64) per_cap = 64;
+        if (per_cap > 4096) per_cap = 4096;
+
+        // calloc：未启用槽位的线程句柄必须为 0（stop 只 join 非 0 句柄）
+        server->engine_threads = (pthread_t*)calloc((size_t)slots, sizeof(pthread_t));
+        if (!server->engine_threads) {
+            free(server->engines);
+            free(server->engine_slots);
+            server->engines = NULL;
+            server->engine_slots = NULL;
+            server->engine_count = 0;
+            for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
+            server->sock = -1;
+            return -1;
+        }
+        server->running = 1;  // P6: 先置 running，再创建线程（引擎循环检查 s->running）
+        for (int i = 0; i < n_engines; i++) {
+             struct pr_engine_thread_arg* a = (struct pr_engine_thread_arg*)malloc(sizeof(struct pr_engine_thread_arg));
+             if (!a) {
+                 for (int j = 0; j < i; j++) pthread_join(server->engine_threads[j], NULL);
+                 free(server->engine_threads);
+                 free(server->engines);
+                 free(server->engine_slots);
+                 server->engine_threads = NULL;
+                 server->engines = NULL;
+                 server->engine_slots = NULL;
+                 server->engine_count = 0;
+                 for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
+                 server->sock = -1;
+                 server->running = 0;
+                 return -1;
+             }
+             a->server = server;
+             a->listen_fd = listen_fds[i];
+             a->ring_cap = per_cap;
+             a->index = i;
+             int rc = pthread_create(&server->engine_threads[i], NULL,
+                                     (void*(*)(void*))nl_web_proxy_engine_thread_multi, a);
+             if (rc != 0) {
+                 free(a);
+                 // 本槽位及其后未启动实例的 listen fd 一并关闭，槽位回滚为可用
+                 for (int k = i; k < sock_cnt; k++) {
+                     close(listen_fds[k]);
+                     if (k < slots) {
+                         server->engines[k].sock = -1;
+                         server->engines[k].scale_state = 0;
+                     }
+                 }
+                 if (i == 0) server->sock = -1;
+                 nl_log(NL_LOG_ERROR, "Web: 引擎线程创建失败(%d)，已启动 %d 个实例", rc, i);
+                 break;
+             }
+             server->engines[i].scale_state = 1;
+             server->engine_threads_ready++;
+         }
+        // 第188轮：auto 模式启动伸缩监督线程（固定实例数不伸缩）。
+        // 不再把单实例句柄搬到 server->thread —— 实例数运行时会变，
+        // 线程句柄统一由 engine_threads[] 持有、nl_web_stop 统一 join。
+        if (autoscale && server->engine_threads_ready > 0) {
+            if (pthread_create(&server->scaler_thread, NULL,
+                               nl_web_engine_scaler, server) == 0)
+                server->scaler_alive = 1;
+        }
+        return 0;
+    }
+
+    // legacy worker 池分支（P5 回退开关 force_legacy_pool=1）
+    server->sock = nl_web_open_listen(server, &addr, &addr_len, &af, opt);
+    if (server->sock < 0) return -1;
+    /* 第189轮：listen 改非阻塞 —— 多 worker 同时 poll 到 POLLIN 后竞争 accept，
+     * 输家在阻塞 socket 上永久挂起（stop 依旧死锁）。非阻塞下输家拿 EAGAIN
+     * 回循环退避即可。accept 后的新连接 fd 不受此影响（内核会重置为阻塞）。 */
+    set_nonblocking(server->sock);
+    server->af = af;
+    server->running = 1;
+    // 全动态化：worker 池容量按需分配。未显式设置时用 WEB_WORKER_DEFAULT。
+    int target = server->worker_count > 0 ? server->worker_count : WEB_WORKER_DEFAULT;
+    if (target > 64) target = 64;
+    if (server->worker_capacity < target) {
+        pthread_t* new_workers = (pthread_t*)realloc(server->workers,
+                                                     (size_t)target * sizeof(pthread_t));
+        if (!new_workers) { close(server->sock); server->running = 0; return -1; }
+        server->workers = new_workers;
+        server->worker_capacity = target;
+    }
+    server->worker_count = target;
+    pthread_create(&server->thread, NULL, web_server_thread, server);
+    return 0;
+}
+
+// 全动态化：运行时调整 worker 池目标容量（0 = 关闭池，回退 accept 线程自处理）。
+// 在 nl_web_start 前调用生效；已 start 的服务器下次重启后生效。
+int nl_web_set_worker_count(nl_web_server_t* server, int target) {
+    if (!server) return -1;
+    if (target < 0) target = 0;
+    if (target > 64) target = 64;
+    server->worker_count = target;
+    return 0;
+}
+
+// P6: 设置引擎实例数（0 = 自动伸缩：按负载在 [1, min(逻辑核数,32)] 间增减；>0 = 固定实例数）
+// 在 nl_web_start 前调用生效；已 start 的服务器下次重启后生效。
+int nl_web_set_engine_threads(nl_web_server_t* server, int n) {
+    if (!server) return -1;
+    if (n < 0) n = 0;
+    if (n > 128) n = 128;  // 上限保护
+    server->engine_threads_cfg = n;
+    return 0;
+}
+
+// P6: 设置总连接预算（按 engine_count 均分到每实例 ring cap）
+// 0 = 自动（ncpu*64）；在 nl_web_start 前调用生效。
+int nl_web_set_max_conns(nl_web_server_t* server, int total) {
+    if (!server) return -1;
+    if (total < 0) total = 0;
+    server->max_conns_cfg = total;
+    return 0;
+}
+
+// P7: 设置连接空闲超时（ms），防 slowloris；0 = 默认 30s
+int nl_web_set_idle_timeout(nl_web_server_t* server, int ms) {
+    if (!server) return -1;
+    if (ms < 0) ms = 0;
+    server->idle_timeout_ms = ms;
+    return 0;
+}
+
+// P5: 回退到 legacy worker 池（过渡期开关）；enable=1 时 nl_web_start 走 worker 池而非引擎
+int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
+    if (!server) return -1;
+    server->force_legacy_pool = enable ? 1 : 0;
+    return 0;
+}
+
+// 监听地址族模式（须在 nl_web_start 之前设置）。
+int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
+    if (!server) return NL_EINVAL;
+    if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
+        mode != NL_WEB_LISTEN_V6)
+        return NL_EINVAL;
+    server->listen_mode = (int)mode;   /* 与 NL_PX_LISTEN_* 数值一致 */
+    return NL_OK;
+}
+
+void nl_web_stop(nl_web_server_t* server) {
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
+
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
+
+    // 第188轮：先 join 伸缩监督线程（它会再做最后一轮 reap），再 join 引擎线程
+    if (server->scaler_alive) {
+        pthread_join(server->scaler_thread, NULL);
+        server->scaler_alive = 0;
+    }
+
+    if (server->thread) {
+        pthread_join(server->thread, NULL);
+        server->thread = 0;
+    }
+
+    // P6: join 全部引擎线程（含退役排空中实例；已被 reap join 过的句柄为 0，跳过）。
+    // P12 TSan 修复：必须先 join 引擎线程，再兜底清理 epfd/up_pool——
+    // 原先先 close(epfd)/pool_destroy 再 join，引擎线程仍在 epoll_ctl/pool_reap，
+    // 属 use-after-free 竞争（TSan 报 7 处均由此顺序错误 + running 非原子引起）。
+    if (server->engine_threads && server->engine_count > 0) {
+        for (int i = 0; i < server->engine_count; i++) {
+            if (server->engine_threads[i]) {
+                pthread_join(server->engine_threads[i], NULL);
+                server->engine_threads[i] = 0;
+            }
+        }
+        free(server->engine_threads);
+        server->engine_threads = NULL;
+    }
+    // 数据驱动引擎：epfd 由 nl_web_proxy_engine 自行清理并置 -1
+    // P6: 多实例时遍历所有引擎（兜底：若引擎异常未清理，强制关闭）
+    if (server->engines && server->engine_count > 0) {
+        for (int i = 0; i < server->engine_count; i++) {
+            nl_web_engine_t* e = &server->engines[i];
+            // 第188轮：兜底关闭本实例独占的 listen socket（engine 0 的归 server->sock 统一关）
+            if (e->sock >= 0 && e->sock != server->sock) { close(e->sock); }
+            e->sock = -1;
+            if (e->epfd > 0) { close(e->epfd); e->epfd = -1; }
+            if (e->up_pool) { nl_px_pool_destroy(e->up_pool); free(e->up_pool); e->up_pool = NULL; }
+        }
+    }
+
+    // 清理 worker 线程（兜底：正常情况下 web_server_thread 内已 join）
+    for (int i = 0; i < server->worker_count; i++) {
+        if (server->workers && server->workers[i]) {
+            pthread_join(server->workers[i], NULL);
+            server->workers[i] = 0;
+        }
+    }
+
+    if (server->sock >= 0) {
+        close(server->sock);
+        server->sock = -1;
+    }
+}
+
+static void add_web_route(nl_web_server_t* server, const char* path, const char* content, const char* content_type) {
+    if (!server || !path || !content) return;
+    // content_type 为空时给出默认类型，避免后续 strncpy 解引用空指针
+    const char* ctype = content_type ? content_type : "application/octet-stream";
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (route) {
+        strncpy(route->path, path, sizeof(route->path) - 1);
+        route->path[sizeof(route->path) - 1] = '\0';
+        route->content_size = strlen(content);
+        route->content = (char*)malloc(route->content_size + 1);
+        if (route->content) {
+            strcpy(route->content, content);
+        }
+        strncpy(route->content_type, ctype, sizeof(route->content_type) - 1);
+        route->content_type[sizeof(route->content_type) - 1] = '\0';
+        route->type = NL_ROUTE_TYPE_CONTENT;  // Default: static content
+        route->file_path[0] = '\0';
+        route->redirect_url[0] = '\0';
+        route->next = server->routes;
+        server->routes = route;
+        nl_route_hash_insert_simple(server, route);
+    }
+    pthread_mutex_unlock(&server->mutex);
+}
+
+void nl_web_add_html(nl_web_server_t* server, const char* path, const char* html) {
+    add_web_route(server, path, html, "text/html");
+}
+
+void nl_web_add_vue(nl_web_server_t* server, const char* path, const char* vue_code) {
+    char full_html[32768];
+    snprintf(full_html, sizeof(full_html),
+        "<!DOCTYPE html>\n"
+        "<html><head><title>NetLeaf Vue</title>\n"
+        "%s"
+        "%s"
+        "</head><body>\n"
+        "<div id=\"app\">\n"
+        "%s\n"
+        "</div>\n"
+        "<script>\n"
+        "const { createApp, ref, reactive } = Vue;\n"
+        "createApp({\n"
+        "  setup() {\n"
+        "    return { }\n"
+        "  }\n"
+        "}).mount('#app');\n"
+        "</script>\n"
+        "</body></html>",
+        nl_responsive_css, nl_vue_cdn, vue_code);
+    add_web_route(server, path, full_html, "text/html");
+}
+
+void nl_web_set_encoding(nl_web_server_t* server, const char* encoding) {
+    if (!server || !encoding) return;
+    strncpy(server->encoding, encoding, sizeof(server->encoding) - 1);
+}
+
+static char* substitute_variables(const char* template, const char** vars, const char** values, int count) {
+    if (!template) {
+        // template 为空指针时直接返回空字符串，避免 strlen(NULL)
+        char* result = (char*)malloc(1);
+        if (result) result[0] = '\0';
+        return result;
+    }
+    if (!vars || !values || count <= 0) {
+        char* result = (char*)malloc(strlen(template) + 1);
+        if (result) strcpy(result, template);
+        return result;
+    }
+    
+    // 第一遍：完整扫描模板，精确计算替换后所需总长度。
+    // 旧实现仅保证“当前替换点”装得下，未给替换点之后的字面量预留空间，
+    // 且逐字符拷贝分支无边界检查，故改为先扫描计算总长再一次性分配。
+    size_t total_len = 0;
+    const char* scan = template;
+    while (*scan) {
+        if (strncmp(scan, "{{<var>", 7) == 0) {
+            const char* var_start = scan + 7;
+            const char* var_end = strstr(var_start, "</var>}}");
+            if (var_end) {
+                size_t var_len = var_end - var_start;
+                char var_name[256];
+                if (var_len >= sizeof(var_name)) var_len = sizeof(var_name) - 1;
+                strncpy(var_name, var_start, var_len);
+                var_name[var_len] = '\0';
+                const char* replacement = "";
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(vars[i], var_name) == 0) {
+                        replacement = values[i] ? values[i] : "";
+                        break;
+                    }
+                }
+                total_len += strlen(replacement);
+                scan = var_end + 8;
+                continue;
+            }
+        }
+        total_len++;
+        scan++;
+    }
+    
+    // 一次性分配精确容量（+1 存放结尾 '\0'），从根本上杜绝堆越界
+    char* result = (char*)malloc(total_len + 1);
+    if (!result) return NULL;
+    
+    // 第二遍：按同样规则拷贝，逐字符分支同样受剩余容量约束
+    char* ptr = result;
+    const char* src = template;
+    size_t remaining = total_len;
+    while (*src) {
+        if (strncmp(src, "{{<var>", 7) == 0) {
+            const char* var_start = src + 7;
+            const char* var_end = strstr(var_start, "</var>}}");
+            if (var_end) {
+                size_t var_len = var_end - var_start;
+                char var_name[256];
+                if (var_len >= sizeof(var_name)) var_len = sizeof(var_name) - 1;
+                strncpy(var_name, var_start, var_len);
+                var_name[var_len] = '\0';
+                const char* replacement = "";
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(vars[i], var_name) == 0) {
+                        replacement = values[i] ? values[i] : "";
+                        break;
+                    }
+                }
+                size_t rep_len = strlen(replacement);
+                if (rep_len > remaining) rep_len = remaining;
+                if (rep_len > 0) {
+                    memcpy(ptr, replacement, rep_len);
+                    ptr += rep_len;
+                    remaining -= rep_len;
+                }
+                src = var_end + 8;
+                continue;
+            }
+        }
+        if (remaining == 0) break;
+        *ptr++ = *src++;
+        remaining--;
+    }
+    *ptr = '\0';
+    return result;
+}
+
+void nl_web_add_html_with_vars(nl_web_server_t* server, const char* path, const char* html, const char** vars, const char** values, int count) {
+    if (!server || !path || !html) return;
+    
+    char* substituted = substitute_variables(html, vars, values, count);
+    if (substituted) {
+        add_web_route(server, path, substituted, "text/html");
+        free(substituted);
+    }
+}
+
+void nl_web_add_vue_with_vars(nl_web_server_t* server, const char* path, const char* vue_code, const char** vars, const char** values, int count) {
+    if (!server || !path || !vue_code) return;
+    
+    char* substituted = substitute_variables(vue_code, vars, values, count);
+    if (substituted) {
+        char full_html[32768];
+        snprintf(full_html, sizeof(full_html),
+            "<!DOCTYPE html>\n"
+            "<html><head><title>NetLeaf Vue</title>\n"
+            "%s"
+            "%s"
+            "</head><body>\n"
+            "<div id=\"app\">\n"
+            "%s\n"
+            "</div>\n"
+            "<script>\n"
+            "const { createApp, ref, reactive } = Vue;\n"
+            "createApp({\n"
+            "  setup() {\n"
+            "    return { }\n"
+            "  }\n"
+            "}).mount('#app');\n"
+            "</script>\n"
+            "</body></html>",
+            nl_responsive_css, nl_vue_cdn, substituted);
+        add_web_route(server, path, full_html, "text/html");
+        free(substituted);
+    }
+}
+
+void nl_web_add_json(nl_web_server_t* server, const char* path, const char* json) {
+    add_web_route(server, path, json, "application/json");
+}
+
+// Add HTML from external file (hot reload support)
+int nl_web_add_html_file(nl_web_server_t* server, const char* path, const char* file_path) {
+    if (!server || !path || !file_path) return NL_EINVAL;
+
+    // Get absolute path（realpath 要求缓冲区 >= PATH_MAX）
+    char abs_path[PATH_MAX];
+    if (realpath(file_path, abs_path) == NULL) {
+        strncpy(abs_path, file_path, sizeof(abs_path) - 1);
+    }
+    abs_path[sizeof(abs_path) - 1] = '\0';
+    
+    // Verify file exists
+    FILE* fp = fopen(abs_path, "rb");
+    if (!fp) {
+        printf("Error: File not found: %s\n", abs_path);
+        return NL_EFILE;
+    }
+    fclose(fp);
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (!route) {
+        pthread_mutex_unlock(&server->mutex);
+        return NL_ENOMEM;
+    }
+    
+    strncpy(route->path, path, sizeof(route->path) - 1);
+    route->path[sizeof(route->path) - 1] = '\0';
+    strncpy(route->file_path, abs_path, sizeof(route->file_path) - 1);
+    route->file_path[sizeof(route->file_path) - 1] = '\0';
+    strncpy(route->content_type, "text/html", sizeof(route->content_type) - 1);
+    route->type = NL_ROUTE_TYPE_FILE;
+    route->content = NULL;
+    route->content_size = 0;
+    route->redirect_url[0] = '\0';
+    route->next = server->routes;
+    server->routes = route;
+    nl_route_hash_insert_simple(server, route);
+    pthread_mutex_unlock(&server->mutex);
+    
+    printf("Added HTML file route: %s -> %s (hot reload)\n", path, abs_path);
+    return NL_OK;
+}
+
+// Add Vue from external file (hot reload support)
+int nl_web_add_vue_file(nl_web_server_t* server, const char* path, const char* file_path) {
+    if (!server || !path || !file_path) return NL_EINVAL;
+
+    char abs_path[PATH_MAX];
+    if (realpath(file_path, abs_path) == NULL) {
+        strncpy(abs_path, file_path, sizeof(abs_path) - 1);
+    }
+    abs_path[sizeof(abs_path) - 1] = '\0';
+    
+    FILE* fp = fopen(abs_path, "rb");
+    if (!fp) {
+        printf("Error: File not found: %s\n", abs_path);
+        return NL_EFILE;
+    }
+    fclose(fp);
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (!route) {
+        pthread_mutex_unlock(&server->mutex);
+        return NL_ENOMEM;
+    }
+    
+    strncpy(route->path, path, sizeof(route->path) - 1);
+    route->path[sizeof(route->path) - 1] = '\0';
+    strncpy(route->file_path, abs_path, sizeof(route->file_path) - 1);
+    route->file_path[sizeof(route->file_path) - 1] = '\0';
+    strncpy(route->content_type, "text/html", sizeof(route->content_type) - 1);
+    route->type = NL_ROUTE_TYPE_FILE;
+    route->content = NULL;
+    route->content_size = 0;
+    route->redirect_url[0] = '\0';
+    route->next = server->routes;
+    server->routes = route;
+    nl_route_hash_insert_simple(server, route);
+    pthread_mutex_unlock(&server->mutex);
+    
+    printf("Added Vue file route: %s -> %s (hot reload)\n", path, abs_path);
+    return NL_OK;
+}
+
+// Add JSON from external file (hot reload support)
+int nl_web_add_json_file(nl_web_server_t* server, const char* path, const char* file_path) {
+    if (!server || !path || !file_path) return NL_EINVAL;
+
+    char abs_path[PATH_MAX];
+    if (realpath(file_path, abs_path) == NULL) {
+        strncpy(abs_path, file_path, sizeof(abs_path) - 1);
+    }
+    abs_path[sizeof(abs_path) - 1] = '\0';
+    
+    FILE* fp = fopen(abs_path, "rb");
+    if (!fp) {
+        printf("Error: File not found: %s\n", abs_path);
+        return NL_EFILE;
+    }
+    fclose(fp);
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (!route) {
+        pthread_mutex_unlock(&server->mutex);
+        return NL_ENOMEM;
+    }
+    
+    strncpy(route->path, path, sizeof(route->path) - 1);
+    route->path[sizeof(route->path) - 1] = '\0';
+    strncpy(route->file_path, abs_path, sizeof(route->file_path) - 1);
+    route->file_path[sizeof(route->file_path) - 1] = '\0';
+    strncpy(route->content_type, "application/json", sizeof(route->content_type) - 1);
+    route->type = NL_ROUTE_TYPE_FILE;
+    route->content = NULL;
+    route->content_size = 0;
+    route->redirect_url[0] = '\0';
+    route->next = server->routes;
+    server->routes = route;
+    nl_route_hash_insert_simple(server, route);
+    pthread_mutex_unlock(&server->mutex);
+    
+    printf("Added JSON file route: %s -> %s (hot reload)\n", path, abs_path);
+    return NL_OK;
+}
+
+// Add HTTP 302 temporary redirect
+void nl_web_add_redirect(nl_web_server_t* server, const char* path, const char* target_url) {
+    nl_web_add_redirect_302(server, path, target_url);
+}
+
+void nl_web_add_redirect_302(nl_web_server_t* server, const char* path, const char* target_url) {
+    if (!server || !path || !target_url) return;
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (route) {
+        strncpy(route->path, path, sizeof(route->path) - 1);
+        route->path[sizeof(route->path) - 1] = '\0';
+        strncpy(route->redirect_url, target_url, sizeof(route->redirect_url) - 1);
+        route->redirect_url[sizeof(route->redirect_url) - 1] = '\0';
+        strncpy(route->content_type, "text/html", sizeof(route->content_type) - 1);
+        route->type = NL_ROUTE_TYPE_REDIRECT;
+        route->content = NULL;
+        route->content_size = 0;
+        route->file_path[0] = '\0';
+        route->next = server->routes;
+        server->routes = route;
+        nl_route_hash_insert_simple(server, route);
+    }
+    pthread_mutex_unlock(&server->mutex);
+    
+    printf("Added redirect: %s -> %s (302)\n", path, target_url);
+}
+
+/* 第206轮：注册 WebSocket 端点（HTTP/WS 同端口）。路径精确匹配（查表时剥
+ * query），仅引擎路径支持升级；升级失败按普通路由处理（plan 未命中回 404）。 */
+int nl_web_add_ws(nl_web_server_t* server, const char* path,
+                  nl_web_ws_on_message on_message, nl_web_ws_on_close on_close,
+                  void* user_data) {
+    if (!server || !path || !path[0]) return NL_EINVAL;
+
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (!route) {
+        pthread_mutex_unlock(&server->mutex);
+        return NL_ENOMEM;
+    }
+    strncpy(route->path, path, sizeof(route->path) - 1);
+    route->path[sizeof(route->path) - 1] = '\0';
+    route->type = NL_ROUTE_TYPE_WS;
+    route->content = NULL;
+    route->content_size = 0;
+    route->file_path[0] = '\0';
+    route->ws_on_message = on_message;
+    route->ws_on_close = on_close;
+    route->ws_user_data = user_data;
+    route->next = server->routes;
+    server->routes = route;
+    nl_route_hash_insert_simple(server, route);
+    pthread_mutex_unlock(&server->mutex);
+    return NL_OK;
+}
+
+void nl_web_set_redirect_type(nl_web_server_t* server, nl_redirect_type_t type) {
+    if (!server) return;
+    if (type != NL_REDIRECT_PERMANENT && type != NL_REDIRECT_TEMPORARY) {
+        printf("nl_web_set_redirect_type: invalid type %d, keeping %d\n",
+               (int)type, (int)server->redirect_type);
+        return;
+    }
+    pthread_mutex_lock(&server->mutex);
+    server->redirect_type = type;
+    pthread_mutex_unlock(&server->mutex);
+}
+
+nl_redirect_type_t nl_web_get_redirect_type(nl_web_server_t* server) {
+    if (!server) return NL_REDIRECT_TEMPORARY;
+    pthread_mutex_lock(&server->mutex);
+    nl_redirect_type_t t = server->redirect_type;
+    pthread_mutex_unlock(&server->mutex);
+    return t;
+}
+
+// 解析 upstream 字符串为 host + port + protocol（支持 scheme 前缀或默认端口）
+// 第195轮：新增 uri_out —— authority 之后的第一个 '/' 起为上游 URI 部分
+// （如 http://backend/v1/ 的 "/v1/"），供目录转发的 proxy_pass URI 拼接使用。
+// 返回 0 成功，-1 失败。host/port/uri 由调用方提供足够缓冲。
+static int nl_parse_upstream(const char* upstream, char* host, size_t host_size,
+                             int* port_out, nl_proxy_protocol_t* proto_out,
+                             char* uri_out, size_t uri_cap) {
+    if (!upstream || upstream[0] == '\0') return -1;
+    if (uri_out && uri_cap > 0) uri_out[0] = '\0';
+
+    const char* p = upstream;
+    nl_proxy_protocol_t proto = NL_PROXY_HTTP;
+
+    if (strncmp(p, "https://", 8) == 0) {
+        proto = NL_PROXY_HTTPS;
+        p += 8;
+    } else if (strncmp(p, "http://", 7) == 0) {
+        proto = NL_PROXY_HTTP;
+        p += 7;
+    } else if (strncmp(p, "tcp://", 6) == 0) {
+        proto = NL_PROXY_TCP;
+        p += 6;
+    }
+
+    // 分离 authority 与 URI（第一个 '/' 起为 URI；IPv6 [::1]:8080 不含 '/' 不受影响）
+    const char* slash = strchr(p, '/');
+    char host_port[512];
+    size_t len = slash ? (size_t)(slash - p) : strlen(p);
+    if (len >= sizeof(host_port)) len = sizeof(host_port) - 1;
+    memcpy(host_port, p, len);
+    host_port[len] = '\0';
+    if (slash && uri_out && uri_cap > 0) snprintf(uri_out, uri_cap, "%s", slash);
+
+    int port = 0;
+    char* colon = strrchr(host_port, ':');
+    char* host_end = host_port;
+    if (colon && colon != host_port) {
+        *colon = '\0';
+        host_end = host_port;
+        port = atoi(colon + 1);
+        if (port <= 0) port = 0;
+    }
+
+    if (port == 0) {
+        // 未显式指定端口：按协议取默认端口
+        if (proto == NL_PROXY_HTTPS) port = 443;
+        else port = 80;
+    }
+
+    snprintf(host, host_size, "%s", host_end);
+    *port_out = port;
+    *proto_out = proto;
+    return 0;
+}
+
+// 数据驱动反向代理：将 path 路径的请求转发至上游（http/https/tcp）
+// 共享的路由创建实现（第195轮抽出，供精确/目录两个 API 复用）
+static int nl_web_add_proxy_common(nl_web_server_t* server, const char* path,
+                                   const char* upstream, int is_prefix) {
+    if (!server || !path || !upstream) return NL_EINVAL;
+
+    char host[512];
+    int port = 0;
+    nl_proxy_protocol_t proto = NL_PROXY_HTTP;
+    char up_uri[256];
+    if (nl_parse_upstream(upstream, host, sizeof(host), &port, &proto,
+                          up_uri, sizeof(up_uri)) != 0) {
+        return NL_EINVAL;
+    }
+
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (route) {
+        strncpy(route->path, path, sizeof(route->path) - 1);
+        route->path[sizeof(route->path) - 1] = '\0';
+        // 上游地址统一存 host:port（不带 scheme），protocol 单独存放
+        /* 有界拼接（防 -Wformat-truncation）：host 过长放不下时截断 host 段 */
+        {
+            char hbuf[64];
+            int hn = snprintf(hbuf, sizeof(hbuf), "%s", host);
+            if (hn < 0) hn = 0;
+            if ((size_t)hn >= sizeof(hbuf)) hn = (int)sizeof(hbuf) - 1;
+            snprintf(route->upstream, sizeof(route->upstream), "%.*s:%d", hn, hbuf, port);
+        }
+        route->protocol = proto;
+        route->type = NL_ROUTE_TYPE_PROXY;
+        route->is_prefix = (unsigned char)(is_prefix ? 1 : 0);
+        snprintf(route->up_uri, sizeof(route->up_uri), "%s", up_uri);
+        route->content = NULL;
+        route->content_size = 0;
+        route->file_path[0] = '\0';
+        route->redirect_url[0] = '\0';
+        route->next = server->routes;
+        server->routes = route;
+        nl_route_hash_insert_simple(server, route);
+        pthread_mutex_unlock(&server->mutex);
+        printf("Added proxy route: %s -> %s%s%s (%d)\n", path, route->upstream,
+               up_uri[0] ? " " : "", up_uri[0] ? up_uri : "", port);
+        return NL_OK;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return NL_ENOMEM;
+}
+
+int nl_web_add_proxy(nl_web_server_t* server, const char* path, const char* upstream) {
+    return nl_web_add_proxy_common(server, path, upstream, 0);
+}
+
+/* 第205轮 CONNECT：注册允许的隧道目标白名单（host 精确匹配不区分大小写，
+ * port=0 任意端口；空名单拒绝所有 CONNECT）。最多 16 条，超出返回 -1。 */
+int nl_web_connect_allow(nl_web_server_t* server, const char* host, int port) {
+    if (!server || !host || !host[0]) return -1;
+    /* 第206轮去重：登记主体统一走 nl_px_connect_allow_add（三平台同一份），锁留平台层 */
+    int rc;
+    pthread_mutex_lock(&server->mutex);
+    rc = nl_px_connect_allow_add(server->connect_allow_host, server->connect_allow_port,
+                                 &server->connect_allow_cnt, NL_CONNECT_ALLOW_MAX,
+                                 host, port);
+    pthread_mutex_unlock(&server->mutex);
+    return rc;
+}
+
+// 第195轮：目录（前缀）转发 —— nginx `location <prefix> { proxy_pass ... }` 语义。
+// 命中规则：精确匹配优先，其余按最长前缀选择；upstream 可带 URI
+// （http://backend/v1/）命中后剥离前缀拼接，不带则完整路径原样透传。
+int nl_web_add_proxy_dir(nl_web_server_t* server, const char* prefix, const char* upstream) {
+    if (!prefix || prefix[0] != '/') return NL_EINVAL;   // 目录前缀必须是绝对路径
+    return nl_web_add_proxy_common(server, prefix, upstream, 1);
+}
+
+// 第203轮：目录/文件端点 —— 端点即根。
+//   target 为目录：端点下任意路径映射到目录内（端点内 "../" 被 clamp 保持
+//     在该目录中，既不逃逸出端点目录，也不允许跳出端点前缀到达全局路径）；
+//   target 为文件：端点下任意请求都服务该文件（文件即根）。
+// 与 nl_web_add_html_file（精确 FILE 路由）的区别：后者按整条 URL 精确匹配，
+// 本 API 按前缀接管端点下所有子路径。
+int nl_web_add_dir(nl_web_server_t* server, const char* prefix, const char* target) {
+    if (!server || !prefix || !target || !target[0]) return NL_EINVAL;
+    if (prefix[0] != '/') return NL_EINVAL;               // 端点前缀必须是绝对路径
+
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (!route) {
+        pthread_mutex_unlock(&server->mutex);
+        return NL_ENOMEM;
+    }
+    // 前缀规范化：去尾部 '/'（"/web/" → "/web"），保证字面前缀匹配与
+    // pl_dir_resolve 的字面剥前缀一致；规范化后拒绝根 "/"（会吞掉所有路由）
+    snprintf(route->path, sizeof(route->path), "%s", prefix);
+    size_t pl = strlen(route->path);
+    while (pl > 1 && route->path[pl - 1] == '/') route->path[--pl] = '\0';
+    if (route->path[1] == '\0') {
+        free(route);
+        pthread_mutex_unlock(&server->mutex);
+        return NL_EINVAL;
+    }
+    snprintf(route->file_path, sizeof(route->file_path), "%s", target);  // 端点根（目录或文件）
+    route->type = NL_ROUTE_TYPE_DIR;
+    route->is_prefix = 1;                                // 前缀接管端点下子路径
+    route->next = server->routes;
+    server->routes = route;
+    nl_route_hash_insert_simple(server, route);
+    pthread_mutex_unlock(&server->mutex);
+    nl_log(NL_LOG_INFO, "Added dir endpoint: %s -> %s", route->path, route->file_path);
+    return NL_OK;
+}
+
+// Runtime route management APIs (v2.2.2)
+
+int nl_web_add_route(nl_web_server_t* server, const char* path, const char* content, const char* content_type) {
+    if (!server || !path || !content) return NL_EINVAL;
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
+    if (route) {
+        strncpy(route->path, path, sizeof(route->path) - 1);
+        route->path[sizeof(route->path) - 1] = '\0';
+        route->content_size = strlen(content);
+        route->content = (char*)malloc(route->content_size + 1);
+        if (!route->content) {
+            free(route);
+            pthread_mutex_unlock(&server->mutex);
+            return NL_ENOMEM;
+        }
+        strcpy(route->content, content);
+        strncpy(route->content_type, content_type, sizeof(route->content_type) - 1);
+        route->content_type[sizeof(route->content_type) - 1] = '\0';
+        route->type = NL_ROUTE_TYPE_CONTENT;
+        route->file_path[0] = '\0';
+        route->redirect_url[0] = '\0';
+        route->next = server->routes;
+        server->routes = route;
+        nl_route_hash_insert_simple(server, route);
+        pthread_mutex_unlock(&server->mutex);
+        printf("Added route: %s\n", path);
+        return NL_OK;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return NL_ENOMEM;
+}
+
+int nl_web_remove_route(nl_web_server_t* server, const char* path) {
+    if (!server || !path) return NL_EINVAL;
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t** pp = &server->routes;
+    while (*pp) {
+        if (strcmp((*pp)->path, path) == 0) {
+            nl_web_route_t* target = *pp;
+            *pp = target->next;
+            if (target->content) free(target->content);
+            free(target);
+            // 路由已删除，重建 hash 表以剔除指向已释放 route 的指针
+            nl_route_hash_rebuild(server);
+            pthread_mutex_unlock(&server->mutex);
+            printf("Removed route: %s\n", path);
+            return NL_OK;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return NL_ENOENT;
+}
+
+int nl_web_get_route_count(nl_web_server_t* server) {
+    if (!server) return 0;
+    
+    pthread_mutex_lock(&server->mutex);
+    int count = 0;
+    nl_web_route_t* route = server->routes;
+    while (route) {
+        count++;
+        route = route->next;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return count;
+}
+
+int nl_web_list_routes(nl_web_server_t* server, char** paths, int max_paths) {
+    if (!server || !paths) return NL_EINVAL;
+    
+    pthread_mutex_lock(&server->mutex);
+    int count = 0;
+    nl_web_route_t* route = server->routes;
+    while (route) {
+        if (count < max_paths && paths[count]) {
+            strncpy(paths[count], route->path, 256);
+            paths[count][255] = '\0';
+        }
+        count++;
+        route = route->next;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return count;
+}
+
+int nl_web_update_route(nl_web_server_t* server, const char* path, const char* content, const char* content_type) {
+    if (!server || !path || !content) return NL_EINVAL;
+    
+    pthread_mutex_lock(&server->mutex);
+    nl_web_route_t* route = server->routes;
+    while (route) {
+        if (strcmp(route->path, path) == 0) {
+            if (route->type != NL_ROUTE_TYPE_REDIRECT && route->type != NL_ROUTE_TYPE_FILE) {
+                if (route->content) free(route->content);
+                route->content_size = strlen(content);
+                route->content = (char*)malloc(route->content_size + 1);
+                if (!route->content) {
+                    pthread_mutex_unlock(&server->mutex);
+                    return NL_ERROR;
+                }
+                strcpy(route->content, content);
+                if (content_type) {
+                    strncpy(route->content_type, content_type, sizeof(route->content_type) - 1);
+                    route->content_type[sizeof(route->content_type) - 1] = '\0';
+                }
+            }
+            pthread_mutex_unlock(&server->mutex);
+            printf("Updated route: %s\n", path);
+            return NL_OK;
+        }
+        route = route->next;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return NL_ENOENT;
+}
+
+void nl_web_stop_by_port(int port) {
+    pthread_mutex_lock(&g_web_servers_mutex);
+    struct nl_web_server* server = g_web_servers;
+    while (server) {
+        if (server->port == port) {
+            pthread_mutex_unlock(&g_web_servers_mutex);
+            nl_web_destroy(server);
+            return;
+        }
+        server = server->next;
+    }
+    pthread_mutex_unlock(&g_web_servers_mutex);
+}
+
+static void cleanup_all_web_servers(void) {
+    pthread_mutex_lock(&g_web_servers_mutex);
+    while (g_web_servers) {
+        struct nl_web_server* server = g_web_servers;
+        g_web_servers = server->next;
+        
+        pthread_mutex_unlock(&g_web_servers_mutex);
+        
+        if (server->running) {
+            nl_web_stop(server);
+        }
+        
+        pthread_mutex_lock(&server->mutex);
+        nl_web_route_t* route = server->routes;
+        while (route) {
+            nl_web_route_t* next = route->next;
+            if (route->content) free(route->content);
+            free(route);
+            route = next;
+        }
+        pthread_mutex_unlock(&server->mutex);
+        
+        pthread_mutex_destroy(&server->mutex);
+        free(server->route_hash);
+        free(server->workers);
+        if (server->engines) { free(server->engines); server->engines = NULL; }
+        free(server->engine_slots);
+        free(server);
+        
+        pthread_mutex_lock(&g_web_servers_mutex);
+    }
+    pthread_mutex_unlock(&g_web_servers_mutex);
+}
+
+void nl_web_set_auto_cleanup(int enable) {
+    if (enable && !g_auto_cleanup_enabled) {
+        g_auto_cleanup_enabled = 1;
+        atexit(cleanup_all_web_servers);
+    }
+    g_auto_cleanup_enabled = enable;
+}
+
+// =========================================
+// JSON Parser Implementation
+// =========================================
+
+typedef struct nl_json_node {
+    nl_json_type_t type;
+    union {
+        int bool_val;
+        int64_t int_val;
+        double double_val;
+        char* string_val;
+        struct nl_json_node** array_val;
+        struct {
+            char** keys;
+            struct nl_json_node** values;
+            size_t count;
+        } object_val;
+    } data;
+    size_t array_size;
+} nl_json_node;
+
+typedef struct nl_json {
+    nl_json_node* root;
+    nl_status_t error_code;
+    int error_line;
+    int error_col;
+} nl_json_t;
+
+static void skip_ws(const char** s, int* line, int* col) {
+    while (**s && (unsigned char)**s <= 32) {
+        if (**s == '\n') { (*line)++; *col = 0; }
+        else (*col)++;
+        (*s)++;
+    }
+}
+
+static nl_json_node* parse_value(const char** s, int* line, int* col, nl_status_t* err) {
+    skip_ws(s, line, col);
+    if (!**s || **s == '\0') { *err = NL_EPARSE; return NULL; }
+    
+    nl_json_node* node = (nl_json_node*)calloc(1, sizeof(nl_json_node));
+    if (!node) { *err = NL_ENOMEM; return NULL; }
+    
+    switch (**s) {
+        case 'n': 
+            if (strncmp(*s, "null", 4) == 0) { node->type = NL_JSON_NULL; (*s) += 4; *col += 4; }
+            else { free(node); *err = NL_ESYNTAX; return NULL; }
+            break;
+        case 't':
+            if (strncmp(*s, "true", 4) == 0) { node->type = NL_JSON_BOOL; node->data.bool_val = 1; (*s) += 4; *col += 4; }
+            else { free(node); *err = NL_ESYNTAX; return NULL; }
+            break;
+        case 'f':
+            if (strncmp(*s, "false", 5) == 0) { node->type = NL_JSON_BOOL; node->data.bool_val = 0; (*s) += 5; *col += 5; }
+            else { free(node); *err = NL_ESYNTAX; return NULL; }
+            break;
+        case '"': {
+            node->type = NL_JSON_STRING;
+            (*s)++; (*col)++;
+            size_t cap = 32, len = 0;
+            node->data.string_val = (char*)malloc(cap);
+            if (!node->data.string_val) { free(node); *err = NL_ENOMEM; return NULL; }
+            while (**s && **s != '"') {
+                if (**s == '\\') {
+                    (*s)++; (*col)++;
+                    if (!**s) { free(node->data.string_val); free(node); *err = NL_ESYNTAX; return NULL; }
+                    char esc = 0;
+                    switch (**s) {
+                        case '"': case '\\': case '/': esc = **s; break;
+                        case 'b': esc = '\b'; break;
+                        case 'f': esc = '\f'; break;
+                        case 'n': esc = '\n'; break;
+                        case 'r': esc = '\r'; break;
+                        case 't': esc = '\t'; break;
+                        default: free(node->data.string_val); free(node); *err = NL_ESYNTAX; return NULL;
+                    }
+                    if (len + 1 >= cap) { cap *= 2; node->data.string_val = (char*)realloc(node->data.string_val, cap); }
+                    node->data.string_val[len++] = esc;
+                } else {
+                    if (len + 1 >= cap) { cap *= 2; node->data.string_val = (char*)realloc(node->data.string_val, cap); }
+                    node->data.string_val[len++] = **s;
+                }
+                (*s)++; (*col)++;
+            }
+            if (**s != '"') { free(node->data.string_val); free(node); *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            node->data.string_val[len] = '\0';
+            break;
+        }
+        case '[': {
+            node->type = NL_JSON_ARRAY;
+            (*s)++; (*col)++;
+            size_t cap = 4; node->data.array_val = (nl_json_node**)malloc(sizeof(nl_json_node*) * cap);
+            node->array_size = 0;
+            if (!node->data.array_val) { free(node); *err = NL_ENOMEM; return NULL; }
+            skip_ws(s, line, col);
+            if (**s == ']') { (*s)++; break; }
+            while (1) {
+                if (node->array_size >= cap) { cap *= 2; node->data.array_val = (nl_json_node**)realloc(node->data.array_val, sizeof(nl_json_node*) * cap); }
+                nl_json_node* item = parse_value(s, line, col, err);
+                if (!item) { for (size_t i = 0; i < node->array_size; i++) free(node->data.array_val[i]); free(node->data.array_val); free(node); return NULL; }
+                node->data.array_val[node->array_size++] = item;
+                skip_ws(s, line, col);
+                if (**s == ']') { (*s)++; break; }
+                if (**s != ',') { for (size_t i = 0; i < node->array_size; i++) free(node->data.array_val[i]); free(node->data.array_val); free(node); *err = NL_ESYNTAX; return NULL; }
+                (*s)++; (*col)++;
+            }
+            break;
+        }
+        case '{': {
+            node->type = NL_JSON_OBJECT;
+            node->data.object_val.keys = (char**)malloc(sizeof(char*) * 4);
+            node->data.object_val.values = (nl_json_node**)malloc(sizeof(nl_json_node*) * 4);
+            node->data.object_val.count = 0;
+            size_t cap = 4;
+            if (!node->data.object_val.keys || !node->data.object_val.values) { free(node); *err = NL_ENOMEM; return NULL; }
+            (*s)++; (*col)++;
+            skip_ws(s, line, col);
+            if (**s == '}') { (*s)++; break; }
+            while (1) {
+                skip_ws(s, line, col);
+                if (**s != '"') { *err = NL_ESYNTAX; return NULL; }
+                (*s)++; (*col)++;
+                size_t kcap = 32, klen = 0;
+                char* key = (char*)malloc(kcap);
+                if (!key) { free(node); *err = NL_ENOMEM; return NULL; }
+                while (**s && **s != '"') {
+                    if (klen + 1 >= kcap) { kcap *= 2; key = (char*)realloc(key, kcap); }
+                    if (**s == '\\') { (*s)++; (*col)++; if (**s == '"') key[klen++] = '"'; else if (**s == '\\') key[klen++] = '\\'; else if (**s == 'n') key[klen++] = '\n'; else { free(key); *err = NL_ESYNTAX; return NULL; } }
+                    else key[klen++] = **s;
+                    (*s)++; (*col)++;
+                }
+                key[klen] = '\0';
+                if (**s != '"') { free(key); *err = NL_ESYNTAX; return NULL; }
+                (*s)++; (*col)++;
+                skip_ws(s, line, col);
+                if (**s != ':') { free(key); *err = NL_ESYNTAX; return NULL; }
+                (*s)++; (*col)++;
+                nl_json_node* val = parse_value(s, line, col, err);
+                if (!val) { free(key); *err = NL_ESYNTAX; return NULL; }
+                if (node->data.object_val.count >= cap) { cap *= 2; node->data.object_val.keys = (char**)realloc(node->data.object_val.keys, sizeof(char*) * cap); node->data.object_val.values = (nl_json_node**)realloc(node->data.object_val.values, sizeof(nl_json_node*) * cap); }
+                node->data.object_val.keys[node->data.object_val.count] = key;
+                node->data.object_val.values[node->data.object_val.count++] = val;
+                skip_ws(s, line, col);
+                if (**s == '}') { (*s)++; break; }
+                if (**s != ',') { *err = NL_ESYNTAX; return NULL; }
+                (*s)++; (*col)++;
+            }
+            break;
+        }
+        default: {
+            if (**s == '-' || (**s >= '0' && **s <= '9')) {
+                char* end; double d = strtod(*s, &end);
+                if (end == *s) { free(node); *err = NL_ESYNTAX; return NULL; }
+                if (d == (int64_t)d) { node->type = NL_JSON_INT; node->data.int_val = (int64_t)d; }
+                else { node->type = NL_JSON_DOUBLE; node->data.double_val = d; }
+                *s = end; *col += (int)(end - *s);
+            } else { free(node); *err = NL_ESYNTAX; return NULL; }
+        }
+    }
+    return node;
+}
+
+static void free_node(nl_json_node* node) {
+    if (!node) return;
+    switch (node->type) {
+        case NL_JSON_STRING: if (node->data.string_val) free(node->data.string_val); break;
+        case NL_JSON_ARRAY: for (size_t i = 0; i < node->array_size; i++) free_node(node->data.array_val[i]); free(node->data.array_val); break;
+        case NL_JSON_OBJECT: for (size_t i = 0; i < node->data.object_val.count; i++) { free(node->data.object_val.keys[i]); free_node(node->data.object_val.values[i]); } free(node->data.object_val.keys); free(node->data.object_val.values); break;
+        default: break;
+    }
+    free(node);
+}
+
+static void stringify_node(nl_json_node* node, char** out, size_t* cap, size_t* len, int pretty, int indent) {
+    char buf[128];
+    switch (node->type) {
+        case NL_JSON_NULL:
+            while (*cap - *len < 4) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, "null", 4); *len += 4;
+            break;
+        case NL_JSON_BOOL:
+            if (node->data.bool_val) {
+                while (*cap - *len < 4) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+                memcpy(*out + *len, "true", 4); *len += 4;
+            } else {
+                while (*cap - *len < 5) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+                memcpy(*out + *len, "false", 5); *len += 5;
+            }
+            break;
+        case NL_JSON_INT:
+            snprintf(buf, sizeof(buf), "%lld", (long long)node->data.int_val);
+            size_t ilen = strlen(buf);
+            while (*cap - *len < ilen) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, buf, ilen); *len += ilen;
+            break;
+        case NL_JSON_DOUBLE:
+            snprintf(buf, sizeof(buf), "%.17g", node->data.double_val);
+            ilen = strlen(buf);
+            while (*cap - *len < ilen) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, buf, ilen); *len += ilen;
+            break;
+        case NL_JSON_STRING: {
+            while (*cap - *len < 2) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            (*out)[(*len)++] = '"';
+            size_t slen = strlen(node->data.string_val);
+            while (*cap - *len < slen + 2) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            for (size_t i = 0; i < slen; i++) {
+                char c = node->data.string_val[i];
+                if (c == '"' || c == '\\' || c == '/') {
+                    (*out)[(*len)++] = '\\';
+                    (*out)[(*len)++] = c;
+                } else if (c == '\b') { (*out)[(*len)++] = '\\'; (*out)[(*len)++] = 'b'; }
+                else if (c == '\f') { (*out)[(*len)++] = '\\'; (*out)[(*len)++] = 'f'; }
+                else if (c == '\n') { (*out)[(*len)++] = '\\'; (*out)[(*len)++] = 'n'; }
+                else if (c == '\r') { (*out)[(*len)++] = '\\'; (*out)[(*len)++] = 'r'; }
+                else if (c == '\t') { (*out)[(*len)++] = '\\'; (*out)[(*len)++] = 't'; }
+                else (*out)[(*len)++] = c;
+            }
+            (*out)[(*len)++] = '"';
+            break;
+        }
+        case NL_JSON_ARRAY:
+            (*out)[(*len)++] = '[';
+            for (size_t i = 0; i < node->array_size; i++) {
+                if (i > 0) { (*out)[(*len)++] = ','; }
+                stringify_node(node->data.array_val[i], out, cap, len, pretty, indent);
+            }
+            (*out)[(*len)++] = ']';
+            break;
+        case NL_JSON_OBJECT:
+            (*out)[(*len)++] = '{';
+            for (size_t i = 0; i < node->data.object_val.count; i++) {
+                if (i > 0) { (*out)[(*len)++] = ','; }
+                size_t klen = strlen(node->data.object_val.keys[i]);
+                while (*cap - *len < klen + 4) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+                (*out)[(*len)++] = '"';
+                memcpy(*out + *len, node->data.object_val.keys[i], klen);
+                *len += klen;
+                (*out)[(*len)++] = '"';
+                (*out)[(*len)++] = ':';
+                stringify_node(node->data.object_val.values[i], out, cap, len, pretty, indent);
+            }
+            (*out)[(*len)++] = '}';
+            break;
+        default: break;
+    }
+}
+
+void* nl_json_parse(const char* json_str, nl_status_t* error_code, int* error_line, int* error_col) {
+    if (!json_str) { if (error_code) *error_code = NL_EINVAL; return NULL; }
+    nl_json_t* json = (nl_json_t*)calloc(1, sizeof(nl_json_t));
+    if (!json) { if (error_code) *error_code = NL_ENOMEM; return NULL; }
+    int line = 1, col = 0;
+    nl_status_t err = NL_OK;
+    json->root = parse_value(&json_str, &line, &col, &err);
+    if (!json->root) { 
+        json->error_code = err; 
+        json->error_line = line; 
+        json->error_col = col; 
+        if (error_code) *error_code = err; 
+        if (error_line) *error_line = line; 
+        if (error_col) *error_col = col; 
+        free(json); 
+        return NULL; 
+    }
+    if (error_code) *error_code = NL_OK;
+    if (error_line) *error_line = line; 
+    if (error_col) *error_col = col;
+    return json;
+}
+
+void* nl_json_parse_file(const char* file_path, nl_status_t* error_code) {
+    if (!file_path) { if (error_code) *error_code = NL_EINVAL; return NULL; }
+    FILE* fp = fopen(file_path, "r");
+    if (!fp) { if (error_code) *error_code = NL_EFILE; return NULL; }
+    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { fclose(fp); if (error_code) *error_code = NL_ENOMEM; return NULL; }
+    { size_t _nl_rd = fread(buf, 1, sz, fp); buf[_nl_rd] = '\0'; } fclose(fp);
+    int el = 0, ec = 0;
+    void* json = nl_json_parse(buf, error_code, &el, &ec);
+    free(buf);
+    return json;
+}
+
+void nl_json_destroy(void* json) { if (!json) return; nl_json_t* j = (nl_json_t*)json; if (j->root) free_node(j->root); free(j); }
+int nl_json_get_type(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root ? j->root->type : 0; }
+int nl_json_get_bool(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root && j->root->type == 1 ? j->root->data.bool_val : 0; }
+int64_t nl_json_get_int(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root && j->root->type == 2 ? j->root->data.int_val : 0; }
+double nl_json_get_double(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root && j->root->type == 3 ? j->root->data.double_val : 0.0; }
+const char* nl_json_get_string(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root && j->root->type == 4 ? j->root->data.string_val : ""; }
+size_t nl_json_array_size(void* json) { nl_json_t* j = (nl_json_t*)json; return j && j->root && j->root->type == 5 ? j->root->array_size : 0; }
+void* nl_json_array_get(void* json, size_t index) { nl_json_t* j = (nl_json_t*)json; if (!j || !j->root || j->root->type != 5 || index >= j->root->array_size) return NULL; nl_json_t* r = (nl_json_t*)calloc(1, sizeof(nl_json_t)); if (r) r->root = j->root->data.array_val[index]; return r; }
+void* nl_json_object_get(void* json, const char* key) { nl_json_t* j = (nl_json_t*)json; if (!j || !j->root || j->root->type != 6 || !key) return NULL; for (size_t i = 0; i < j->root->data.object_val.count; i++) if (strcmp(j->root->data.object_val.keys[i], key) == 0) { nl_json_t* r = (nl_json_t*)calloc(1, sizeof(nl_json_t)); if (r) r->root = j->root->data.object_val.values[i]; return r; } return NULL; }
+int nl_json_has_key(void* json, const char* key) { nl_json_t* j = (nl_json_t*)json; if (!j || !j->root || j->root->type != 6 || !key) return 0; for (size_t i = 0; i < j->root->data.object_val.count; i++) if (strcmp(j->root->data.object_val.keys[i], key) == 0) return 1; return 0; }
+char* nl_json_stringify(void* json, int pretty) { nl_json_t* j = (nl_json_t*)json; if (!j || !j->root) return (char*)""; size_t cap = 256, len = 0; char* out = (char*)malloc(cap); if (!out) return NULL; stringify_node(j->root, &out, &cap, &len, pretty, 0); out = (char*)realloc(out, len + 1); out[len] = '\0'; return out; }
+int nl_json_save_file(void* json, const char* file_path, int pretty) { if (!json || !file_path) return NL_EINVAL; char* s = nl_json_stringify(json, pretty); if (!s) return NL_ENOMEM; FILE* fp = fopen(file_path, "w"); if (!fp) { free(s); return NL_EFILE; } (void)fwrite(s, 1, strlen(s), fp); fclose(fp); free(s); return NL_OK; }
+
+// JSON 字符串转义：把任意字符串（含 token/key 等敏感字段）转义为安全 JSON 字符串字面量。
+// 调用方可将返回值拼接进 JSON 再输出，避免原值被直接打印造成信息泄露或注入。
+// 返回值需调用方 free。NULL 输入返回指向空串的静态常量。
+char* nl_json_escape(const char* input) {
+    if (!input) return (char*)"";
+    size_t len = strlen(input);
+    /* 最大展开：每个字符变 \uXXXX（6 字节），再加首尾两个引号与结尾 NUL。
+     * 原为 len*6+2，全控制字符时需 1+6*len+1+1 = 6*len+3，越界写 1 字节。 */
+    size_t cap = len * 6 + 4;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    char* p = out;
+    *p++ = '"';
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        switch (c) {
+            case '"':  *p++ = '\\'; *p++ = '"';  break;
+            case '\\': *p++ = '\\'; *p++ = '\\'; break;
+            case '\b': *p++ = '\\'; *p++ = 'b';  break;
+            case '\f': *p++ = '\\'; *p++ = 'f';  break;
+            case '\n': *p++ = '\\'; *p++ = 'n';  break;
+            case '\r': *p++ = '\\'; *p++ = 'r';  break;
+            case '\t': *p++ = '\\'; *p++ = 't';  break;
+            default:
+                if (c < 0x20) {
+                    p += sprintf(p, "\\u%04x", c);
+                } else {
+                    *p++ = (char)c;
+                }
+                break;
+        }
+    }
+    *p++ = '"';
+    *p = '\0';
+    return out;
+}
+
+const char* nl_json_error_message(nl_status_t error_code) {
+    switch (error_code) {
+        case NL_OK: return "No error";
+        case NL_EINVAL: return "Invalid parameter";
+        case NL_ENOMEM: return "Out of memory";
+        case NL_EPARSE: return "Parse error";
+        case NL_ESYNTAX: return "Syntax error";
+        case NL_EFILE: return "File error";
+        default: return "Unknown error";
+    }
+}
+
+// =========================================
+// TOML Parser Implementation
+// =========================================
+
+typedef struct nl_toml_node {
+    nl_toml_type_t type;
+    union {
+        int bool_val;
+        int64_t int_val;
+        double float_val;
+        char* string_val;
+        struct nl_toml_node** array_val;
+        struct {
+            char** keys;
+            struct nl_toml_node** values;
+            size_t count;
+        } table_val;
+    } data;
+    size_t array_size;
+} nl_toml_node;
+
+typedef struct nl_toml {
+    nl_toml_node* root;
+    nl_status_t error_code;
+    int error_line;
+    int error_col;
+} nl_toml_t;
+
+static void toml_skip_ws(const char** s, int* line, int* col) {
+    while (**s && (unsigned char)**s <= 32) {
+        if (**s == '\n') { (*line)++; *col = 0; }
+        else if (**s == '\r') { (*col) = 0; }
+        else (*col)++;
+        (*s)++;
+    }
+    while (**s == '#') {
+        while (**s && **s != '\n' && **s != '\r') { (*s)++; (*col)++; }
+        toml_skip_ws(s, line, col);
+    }
+}
+
+static int toml_parse_string(const char** s, int* line, int* col, char** out, nl_status_t* err) {
+    (void)line;
+    if (**s != '"') { *err = NL_ESYNTAX; return -1; }
+    (*s)++; (*col)++;
+    size_t cap = 32, len = 0;
+    char* val = (char*)malloc(cap);
+    if (!val) { *err = NL_ENOMEM; return -1; }
+    while (**s && **s != '"') {
+        if (**s == '\\') {
+            (*s)++; (*col)++;
+            if (!**s) { free(val); *err = NL_ESYNTAX; return -1; }
+            char esc = 0;
+            switch (**s) {
+                case '"': esc = '"'; break;
+                case '\\': esc = '\\'; break;
+                case 'n': esc = '\n'; break;
+                case 'r': esc = '\r'; break;
+                case 't': esc = '\t'; break;
+                default: free(val); *err = NL_ESYNTAX; return -1;
+            }
+            if (len + 1 >= cap) { cap *= 2; val = (char*)realloc(val, cap); }
+            val[len++] = esc;
+        } else {
+            if (len + 1 >= cap) { cap *= 2; val = (char*)realloc(val, cap); }
+            val[len++] = **s;
+        }
+        (*s)++; (*col)++;
+    }
+    if (**s != '"') { free(val); *err = NL_ESYNTAX; return -1; }
+    (*s)++; (*col)++;
+    if (len + 1 >= cap) val = (char*)realloc(val, len + 1);
+    val[len] = '\0';
+    *out = val;
+    return 0;
+}
+
+static double toml_parse_float(const char** s, int* col, nl_status_t* err) {
+    (void)err;
+    int sign = 1;
+    if (**s == '-') { sign = -1; (*s)++; (*col)++; }
+    else if (**s == '+') { (*s)++; (*col)++; }
+    double val = 0.0;
+    while (**s >= '0' && **s <= '9') {
+        val = val * 10 + (**s - '0');
+        (*s)++; (*col)++;
+    }
+    if (**s == '.') {
+        (*s)++; (*col)++;
+        double frac = 0.1;
+        while (**s >= '0' && **s <= '9') {
+            val += (**s - '0') * frac;
+            frac *= 0.1;
+            (*s)++; (*col)++;
+        }
+    }
+    if (**s == 'e' || **s == 'E') {
+        (*s)++; (*col)++;
+        int exp_sign = 1;
+        if (**s == '-') { exp_sign = -1; (*s)++; (*col)++; }
+        else if (**s == '+') { (*s)++; (*col)++; }
+        int exp = 0;
+        while (**s >= '0' && **s <= '9') {
+            exp = exp * 10 + (**s - '0');
+            (*s)++; (*col)++;
+        }
+        while (exp > 0) { val *= 10.0; exp--; }
+        if (exp_sign < 0) val = 1.0 / val;
+    }
+    return val * sign;
+}
+
+static nl_toml_node* toml_parse_value(const char** s, int* line, int* col, nl_status_t* err) {
+    toml_skip_ws(s, line, col);
+    if (!**s || **s == '\0') { *err = NL_EPARSE; return NULL; }
+    nl_toml_node* node = (nl_toml_node*)calloc(1, sizeof(nl_toml_node));
+    if (!node) { *err = NL_ENOMEM; return NULL; }
+
+    if (**s == '"') {
+        node->type = NL_TOML_STRING;
+        if (toml_parse_string(s, line, col, &node->data.string_val, err) != 0) { free(node); return NULL; }
+    } else if (**s == '[') {
+        node->type = NL_TOML_ARRAY;
+        (*s)++; (*col)++;
+        size_t cap = 4; node->data.array_val = (nl_toml_node**)malloc(sizeof(nl_toml_node*) * cap);
+        node->array_size = 0;
+        if (!node->data.array_val) { free(node); *err = NL_ENOMEM; return NULL; }
+        toml_skip_ws(s, line, col);
+        if (**s == ']') { (*s)++; (*col)++; return node; }
+        while (1) {
+            if (node->array_size >= cap) { cap *= 2; node->data.array_val = (nl_toml_node**)realloc(node->data.array_val, sizeof(nl_toml_node*) * cap); }
+            nl_toml_node* item = toml_parse_value(s, line, col, err);
+            if (!item) { for (size_t i = 0; i < node->array_size; i++) free(node->data.array_val[i]); free(node->data.array_val); free(node); return NULL; }
+            node->data.array_val[node->array_size++] = item;
+            toml_skip_ws(s, line, col);
+            if (**s == ']') { (*s)++; (*col)++; break; }
+            if (**s != ',') { for (size_t i = 0; i < node->array_size; i++) free(node->data.array_val[i]); free(node->data.array_val); free(node); *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            toml_skip_ws(s, line, col);
+        }
+    } else if (**s == '{') {
+        node->type = NL_TOML_TABLE;
+        node->data.table_val.keys = (char**)malloc(sizeof(char*) * 4);
+        node->data.table_val.values = (nl_toml_node**)malloc(sizeof(nl_toml_node*) * 4);
+        node->data.table_val.count = 0;
+        size_t cap = 4;
+        if (!node->data.table_val.keys || !node->data.table_val.values) { free(node); *err = NL_ENOMEM; return NULL; }
+        (*s)++; (*col)++;
+        toml_skip_ws(s, line, col);
+        if (**s == '}') { (*s)++; (*col)++; return node; }
+        while (1) {
+            toml_skip_ws(s, line, col);
+            if (**s != '"') { *err = NL_ESYNTAX; return NULL; }
+            char* key;
+            if (toml_parse_string(s, line, col, &key, err) != 0) { *err = NL_ESYNTAX; return NULL; }
+            toml_skip_ws(s, line, col);
+            if (**s != '=') { free(key); *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            nl_toml_node* val = toml_parse_value(s, line, col, err);
+            if (!val) { free(key); *err = NL_ESYNTAX; return NULL; }
+            if (node->data.table_val.count >= cap) { cap *= 2; node->data.table_val.keys = (char**)realloc(node->data.table_val.keys, sizeof(char*) * cap); node->data.table_val.values = (nl_toml_node**)realloc(node->data.table_val.values, sizeof(nl_toml_node*) * cap); }
+            node->data.table_val.keys[node->data.table_val.count] = key;
+            node->data.table_val.values[node->data.table_val.count++] = val;
+            toml_skip_ws(s, line, col);
+            if (**s == '}') { (*s)++; (*col)++; break; }
+            if (**s != ',') { *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            toml_skip_ws(s, line, col);
+        }
+    } else if (**s == 't' && strncmp(*s, "true", 4) == 0) {
+        node->type = NL_TOML_BOOL; node->data.bool_val = 1; (*s) += 4; (*col) += 4;
+    } else if (**s == 'f' && strncmp(*s, "false", 5) == 0) {
+        node->type = NL_TOML_BOOL; node->data.bool_val = 0; (*s) += 5; (*col) += 5;
+    } else if (**s == '-' || **s == '+' || (**s >= '0' && **s <= '9')) {
+        const char* start = *s;
+        double d = toml_parse_float(s, col, err);
+        if (start == *s) { free(node); *err = NL_ESYNTAX; return NULL; }
+        if (d == (int64_t)d) { node->type = NL_TOML_INT; node->data.int_val = (int64_t)d; }
+        else { node->type = NL_TOML_FLOAT; node->data.float_val = d; }
+    } else {
+        free(node); *err = NL_ESYNTAX; return NULL;
+    }
+    return node;
+}
+
+static void toml_free_node(nl_toml_node* node) {
+    if (!node) return;
+    switch (node->type) {
+        case NL_TOML_NULL: break;
+        case NL_TOML_STRING: free(node->data.string_val); break;
+        case NL_TOML_INT: /* scalar, no allocation */ break;
+        case NL_TOML_FLOAT: /* scalar, no allocation */ break;
+        case NL_TOML_BOOL: /* scalar, no allocation */ break;
+        case NL_TOML_ARRAY:
+            for (size_t i = 0; i < node->array_size; i++) toml_free_node(node->data.array_val[i]);
+            free(node->data.array_val);
+            break;
+        case NL_TOML_TABLE:
+            for (size_t i = 0; i < node->data.table_val.count; i++) {
+                free(node->data.table_val.keys[i]);
+                toml_free_node(node->data.table_val.values[i]);
+            }
+            free(node->data.table_val.keys);
+            free(node->data.table_val.values);
+            break;
+    }
+    free(node);
+}
+
+static void toml_stringify_node(nl_toml_node* node, char** out, size_t* cap, size_t* len, int indent) {
+    char buf[128];
+    switch (node->type) {
+        case NL_TOML_STRING: {
+            size_t slen = strlen(node->data.string_val);
+            size_t need = slen + 3;
+            while (*cap - *len < need) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            (*out)[(*len)++] = '"';
+            memcpy(*out + *len, node->data.string_val, slen);
+            *len += slen;
+            (*out)[(*len)++] = '"';
+            break;
+        }
+        case NL_TOML_INT:
+            snprintf(buf, sizeof(buf), "%lld", (long long)node->data.int_val);
+            size_t ilen = strlen(buf);
+            while (*cap - *len < ilen) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, buf, ilen);
+            *len += ilen;
+            break;
+        case NL_TOML_FLOAT:
+            snprintf(buf, sizeof(buf), "%.17g", node->data.float_val);
+            ilen = strlen(buf);
+            while (*cap - *len < ilen) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, buf, ilen);
+            *len += ilen;
+            break;
+        case NL_TOML_BOOL:
+            ilen = node->data.bool_val ? 4 : 5;
+            while (*cap - *len < ilen) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+            memcpy(*out + *len, node->data.bool_val ? "true" : "false", ilen);
+            *len += ilen;
+            break;
+        case NL_TOML_ARRAY:
+            (*out)[(*len)++] = '[';
+            for (size_t i = 0; i < node->array_size; i++) {
+                if (i > 0) { (*out)[(*len)++] = ','; }
+                toml_stringify_node(node->data.array_val[i], out, cap, len, indent);
+            }
+            (*out)[(*len)++] = ']';
+            break;
+        case NL_TOML_TABLE:
+            (*out)[(*len)++] = '{';
+            for (size_t i = 0; i < node->data.table_val.count; i++) {
+                if (i > 0) { (*out)[(*len)++] = ','; }
+                ilen = strlen(node->data.table_val.keys[i]);
+                while (*cap - *len < ilen + 4) { *cap *= 2; *out = (char*)realloc(*out, *cap); }
+                (*out)[(*len)++] = '"';
+                memcpy(*out + *len, node->data.table_val.keys[i], ilen);
+                *len += ilen;
+                (*out)[(*len)++] = '"';
+                (*out)[(*len)++] = ':';
+                toml_stringify_node(node->data.table_val.values[i], out, cap, len, indent);
+            }
+            (*out)[(*len)++] = '}';
+            break;
+        case NL_TOML_NULL: break;
+        default: break;
+    }
+}
+
+static nl_toml_node* toml_parse_main(const char** s, int* line, int* col, nl_status_t* err) {
+    nl_toml_node* root = (nl_toml_node*)calloc(1, sizeof(nl_toml_node));
+    if (!root) { *err = NL_ENOMEM; return NULL; }
+    root->type = NL_TOML_TABLE;
+    root->data.table_val.keys = (char**)malloc(sizeof(char*) * 4);
+    root->data.table_val.values = (nl_toml_node**)malloc(sizeof(nl_toml_node*) * 4);
+    root->data.table_val.count = 0;
+    size_t cap = 4;
+    if (!root->data.table_val.keys || !root->data.table_val.values) { free(root); *err = NL_ENOMEM; return NULL; }
+
+    while (**s) {
+        toml_skip_ws(s, line, col);
+        if (!**s || **s == '\0') break;
+        if (**s == '[') {
+            (*s)++; (*col)++;
+            toml_skip_ws(s, line, col);
+            size_t kcap = 32, klen = 0;
+            char* key = (char*)malloc(kcap);
+            if (!key) { toml_free_node(root); *err = NL_ENOMEM; return NULL; }
+            while (**s && **s != ']') {
+                if (klen + 1 >= kcap) { kcap *= 2; key = (char*)realloc(key, kcap); }
+                key[klen++] = **s;
+                (*s)++; (*col)++;
+            }
+            if (**s != ']') { free(key); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+            key[klen] = '\0';
+            (*s)++; (*col)++;
+            toml_skip_ws(s, line, col);
+            if (**s != '\n' && **s != '\r') { free(key); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+            nl_toml_node* tbl = (nl_toml_node*)calloc(1, sizeof(nl_toml_node));
+            if (!tbl) { free(key); toml_free_node(root); *err = NL_ENOMEM; return NULL; }
+            tbl->type = NL_TOML_TABLE;
+            tbl->data.table_val.keys = (char**)malloc(sizeof(char*) * 4);
+            tbl->data.table_val.values = (nl_toml_node**)malloc(sizeof(nl_toml_node*) * 4);
+            tbl->data.table_val.count = 0;
+            if (!tbl->data.table_val.keys || !tbl->data.table_val.values) { free(key); free(tbl); toml_free_node(root); *err = NL_ENOMEM; return NULL; }
+            size_t tcap = 4;
+            while (**s) {
+                toml_skip_ws(s, line, col);
+                if (!**s || **s == '[' || (**s >= 'a' && **s <= 'z') || (**s >= 'A' && **s <= 'Z') || **s == '_') break;
+                if (**s == '"') {
+                    (*s)++; (*col)++;
+                    size_t kvcap = 32, kvlen = 0;
+                    char* kval = (char*)malloc(kvcap);
+                    if (!kval) { free(key); toml_free_node(tbl); toml_free_node(root); *err = NL_ENOMEM; return NULL; }
+                    while (**s && **s != '"') {
+                        if (kvlen + 1 >= kvcap) { kvcap *= 2; kval = (char*)realloc(kval, kvcap); }
+                        if (**s == '\\') { (*s)++; (*col)++; if (**s == '"') kval[kvlen++] = '"'; else if (**s == '\\') kval[kvlen++] = '\\'; else if (**s == 'n') kval[kvlen++] = '\n'; else { free(kval); free(key); toml_free_node(tbl); toml_free_node(root); *err = NL_ESYNTAX; return NULL; } }
+                        else kval[kvlen++] = **s;
+                        (*s)++; (*col)++;
+                    }
+                    if (**s != '"') { free(kval); free(key); toml_free_node(tbl); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+                    (*s)++; (*col)++;
+                    kval[kvlen] = '\0';
+                    toml_skip_ws(s, line, col);
+                    if (**s != '=') { free(kval); free(key); toml_free_node(tbl); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+                    (*s)++; (*col)++;
+                    nl_toml_node* val = toml_parse_value(s, line, col, err);
+                    if (!val) { free(kval); free(key); toml_free_node(tbl); toml_free_node(root); return NULL; }
+                    if (tbl->data.table_val.count >= tcap) { tcap *= 2; tbl->data.table_val.keys = (char**)realloc(tbl->data.table_val.keys, sizeof(char*) * tcap); tbl->data.table_val.values = (nl_toml_node**)realloc(tbl->data.table_val.values, sizeof(nl_toml_node*) * tcap); }
+                    tbl->data.table_val.keys[tbl->data.table_val.count] = kval;
+                    tbl->data.table_val.values[tbl->data.table_val.count++] = val;
+                    toml_skip_ws(s, line, col);
+                    if (**s == '\n' || **s == '\r') { (*s)++; if (**s == '\n') { (*line)++; (*col) = 0; } }
+                    else if (**s != ',') break;
+                    if (**s == ',') { (*s)++; (*col)++; toml_skip_ws(s, line, col); }
+                } else {
+                    (*s)++; (*col)++;
+                }
+            }
+            if (root->data.table_val.count >= cap) { cap *= 2; root->data.table_val.keys = (char**)realloc(root->data.table_val.keys, sizeof(char*) * cap); root->data.table_val.values = (nl_toml_node**)realloc(root->data.table_val.values, sizeof(nl_toml_node*) * cap); }
+            root->data.table_val.keys[root->data.table_val.count] = key;
+            root->data.table_val.values[root->data.table_val.count++] = tbl;
+        } else if (**s == '"') {
+            (*s)++; (*col)++;
+            size_t kvcap = 32, kvlen = 0;
+            char* kval = (char*)malloc(kvcap);
+            if (!kval) { toml_free_node(root); *err = NL_ENOMEM; return NULL; }
+            while (**s && **s != '"') {
+                if (kvlen + 1 >= kvcap) { kvcap *= 2; kval = (char*)realloc(kval, kvcap); }
+                if (**s == '\\') { (*s)++; (*col)++; if (**s == '"') kval[kvlen++] = '"'; else if (**s == '\\') kval[kvlen++] = '\\'; else if (**s == 'n') kval[kvlen++] = '\n'; else { free(kval); toml_free_node(root); *err = NL_ESYNTAX; return NULL; } }
+                else kval[kvlen++] = **s;
+                (*s)++; (*col)++;
+            }
+            if (**s != '"') { free(kval); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            kval[kvlen] = '\0';
+            toml_skip_ws(s, line, col);
+            if (**s != '=') { free(kval); toml_free_node(root); *err = NL_ESYNTAX; return NULL; }
+            (*s)++; (*col)++;
+            nl_toml_node* val = toml_parse_value(s, line, col, err);
+            if (!val) { free(kval); toml_free_node(root); return NULL; }
+            if (root->data.table_val.count >= cap) { cap *= 2; root->data.table_val.keys = (char**)realloc(root->data.table_val.keys, sizeof(char*) * cap); root->data.table_val.values = (nl_toml_node**)realloc(root->data.table_val.values, sizeof(nl_toml_node*) * cap); }
+            root->data.table_val.keys[root->data.table_val.count] = kval;
+            root->data.table_val.values[root->data.table_val.count++] = val;
+            toml_skip_ws(s, line, col);
+            if (**s == '\n' || **s == '\r') { (*s)++; if (**s == '\n') { (*line)++; (*col) = 0; } }
+            else if (**s == ',') { (*s)++; (*col)++; }
+        } else {
+            (*s)++; (*col)++;
+        }
+    }
+    return root;
+}
+
+void* nl_toml_parse(const char* toml_str, nl_status_t* error_code, int* error_line, int* error_col) {
+    if (!toml_str) { if (error_code) *error_code = NL_EINVAL; return NULL; }
+    nl_toml_t* toml = (nl_toml_t*)calloc(1, sizeof(nl_toml_t));
+    if (!toml) { if (error_code) *error_code = NL_ENOMEM; return NULL; }
+    int line = 1, col = 0;
+    nl_status_t err = NL_OK;
+    toml->root = toml_parse_main(&toml_str, &line, &col, &err);
+    if (!toml->root) { 
+        toml->error_code = err; 
+        toml->error_line = line; 
+        toml->error_col = col; 
+        if (error_code) *error_code = err; 
+        if (error_line) *error_line = line; 
+        if (error_col) *error_col = col; 
+        free(toml); 
+        return NULL; 
+    }
+    if (error_code) *error_code = NL_OK;
+    if (error_line) *error_line = line; 
+    if (error_col) *error_col = col;
+    return toml;
+}
+
+void* nl_toml_parse_file(const char* file_path, nl_status_t* error_code) {
+    if (!file_path) { if (error_code) *error_code = NL_EINVAL; return NULL; }
+    FILE* fp = fopen(file_path, "r");
+    if (!fp) { if (error_code) *error_code = NL_EFILE; return NULL; }
+    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { fclose(fp); if (error_code) *error_code = NL_ENOMEM; return NULL; }
+    { size_t _nl_rd = fread(buf, 1, sz, fp); buf[_nl_rd] = '\0'; } fclose(fp);
+    int el = 0, ec = 0;
+    void* toml = nl_toml_parse(buf, error_code, &el, &ec);
+    free(buf);
+    return toml;
+}
+
+void nl_toml_destroy(void* toml) {
+    if (!toml) return;
+    nl_toml_t* t = (nl_toml_t*)toml;
+    if (t->root) toml_free_node(t->root);
+    free(t);
+}
+
+int nl_toml_get_type(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return t && t->root ? t->root->type : 0; }
+const char* nl_toml_get_string(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return (t && t->root && t->root->type == NL_TOML_STRING) ? t->root->data.string_val : ""; }
+int64_t nl_toml_get_int(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return (t && t->root && t->root->type == NL_TOML_INT) ? t->root->data.int_val : 0; }
+double nl_toml_get_float(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return (t && t->root && t->root->type == NL_TOML_FLOAT) ? t->root->data.float_val : 0.0; }
+int nl_toml_get_bool(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return (t && t->root && t->root->type == NL_TOML_BOOL) ? t->root->data.bool_val : 0; }
+size_t nl_toml_array_size(void* toml) { nl_toml_t* t = (nl_toml_t*)toml; return (t && t->root && t->root->type == NL_TOML_ARRAY) ? t->root->array_size : 0; }
+void* nl_toml_array_get(void* toml, size_t index) {
+    nl_toml_t* t = (nl_toml_t*)toml;
+    if (!t || !t->root || t->root->type != NL_TOML_ARRAY || index >= t->root->array_size) return NULL;
+    nl_toml_t* r = (nl_toml_t*)calloc(1, sizeof(nl_toml_t));
+    if (r) r->root = t->root->data.array_val[index];
+    return r;
+}
+void* nl_toml_table_get(void* toml, const char* key) {
+    nl_toml_t* t = (nl_toml_t*)toml;
+    if (!t || !t->root || t->root->type != NL_TOML_TABLE || !key) return NULL;
+    for (size_t i = 0; i < t->root->data.table_val.count; i++)
+        if (strcmp(t->root->data.table_val.keys[i], key) == 0) {
+            nl_toml_t* r = (nl_toml_t*)calloc(1, sizeof(nl_toml_t));
+            if (r) r->root = t->root->data.table_val.values[i];
+            return r;
+        }
+    return NULL;
+}
+int nl_toml_has_key(void* toml, const char* key) {
+    nl_toml_t* t = (nl_toml_t*)toml;
+    if (!t || !t->root || t->root->type != NL_TOML_TABLE || !key) return 0;
+    for (size_t i = 0; i < t->root->data.table_val.count; i++)
+        if (strcmp(t->root->data.table_val.keys[i], key) == 0) return 1;
+    return 0;
+}
+char* nl_toml_stringify(void* toml) {
+    nl_toml_t* t = (nl_toml_t*)toml;
+    if (!t || !t->root) return (char*)"";
+    size_t cap = 256, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    toml_stringify_node(t->root, &out, &cap, &len, 0);
+    out = (char*)realloc(out, len + 1);
+    out[len] = '\0';
+    return out;
+}
+int nl_toml_save_file(void* toml, const char* file_path) {
+    if (!toml || !file_path) return NL_EINVAL;
+    char* s = nl_toml_stringify(toml);
+    if (!s) return NL_ENOMEM;
+    FILE* fp = fopen(file_path, "w");
+    if (!fp) { free(s); return NL_EFILE; }
+    (void)fwrite(s, 1, strlen(s), fp);
+    fclose(fp);
+    free(s);
+    return NL_OK;
+}
+const char* nl_toml_error_message(nl_status_t error_code) { return nl_json_error_message(error_code); }
+
+NL_API void nl_web_enable_auto_encoding(nl_web_server_t* server, int enable) {
+    if (!server) return;
+    server->auto_encoding_enabled = enable;
+}
+
+NL_API int nl_web_is_auto_encoding_enabled(nl_web_server_t* server) {
+    if (!server) return 0;
+    return server->auto_encoding_enabled;
+}
+
+NL_API void nl_web_set_fallback_encoding(nl_web_server_t* server, const char* encoding) {
+    if (!server || !encoding) return;
+    strncpy(server->fallback_encoding, encoding, sizeof(server->fallback_encoding) - 1);
+}
+
+NL_API const char* nl_web_get_negotiated_encoding(nl_web_server_t* server) {
+    if (!server) return NULL;
+    if (server->auto_encoding_enabled && strlen(server->fallback_encoding) > 0) {
+        return server->fallback_encoding;
+    }
+    return server->encoding;
+}
+
+// =========================================
+// Error Page API (v2.2.0)
+// =========================================
+
+NL_API int nl_web_server_set_error_page(nl_web_server_t* server, int status_code, const char* template_path) {
+    if (!server || !template_path) return NL_ERROR_PAGE_NOT_FOUND;
+    if (status_code < 100 || status_code > 999) return NL_ERROR_PAGE_NOT_FOUND;
+    
+    int idx = 0;
+    if (status_code == 400) idx = 0;
+    else if (status_code == 401) idx = 1;
+    else if (status_code == 403) idx = 2;
+    else if (status_code == 404) idx = 3;
+    else if (status_code == 500) idx = 4;
+    else if (status_code == 502) idx = 5;
+    else if (status_code == 503) idx = 6;
+    else idx = 7;
+    
+    strncpy(server->error_page_templates[idx], template_path, sizeof(server->error_page_templates[idx]) - 1);
+    server->error_page_templates[idx][sizeof(server->error_page_templates[idx]) - 1] = '\0';
+    
+    return NL_ERROR_PAGE_OK;
+}
+
+NL_API int nl_web_server_enable_error_suggestions(nl_web_server_t* server, int enable) {
+    if (!server) return 0;
+    server->error_suggestions_enabled = enable ? 1 : 0;
+    return 1;
+}
+
+NL_API int nl_web_server_is_error_suggestions_enabled(nl_web_server_t* server) {
+    if (!server) return 0;
+    return server->error_suggestions_enabled;
+}
+
+static const char* get_error_code_string(int status_code) {
+    switch (status_code) {
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: return "Unknown Error";
+    }
+}
+
+NL_API char* nl_render_error_page(const char* template_content, nl_error_page_vars_t* vars) {
+    if (!vars) return NULL;
+    
+    /* Reserved interface for future template-based error pages */
+    (void)template_content;
+    
+    char* result = malloc(4096);
+    if (!result) return NULL;
+    
+    snprintf(result, 4096, 
+        "<html><head><title>%d - %s</title></head>"
+        "<body><h1>%d %s</h1>"
+        "<p>Requested path: %s</p>"
+        "%s"
+        "<p>Server version: %s</p></body></html>",
+        vars->status_code, vars->error_message ? vars->error_message : get_error_code_string(vars->status_code),
+        vars->status_code, vars->error_message ? vars->error_message : get_error_code_string(vars->status_code),
+        vars->requested_path ? vars->requested_path : "/",
+        vars->suggestion ? vars->suggestion : "",
+        vars->server_version ? vars->server_version : "NetLeaf v2.4.0");
+    
+    return result;
+}
+
+NL_API char* nl_make_error_response(int status_code, const char* error_message, const char* requested_path, const char* suggestion) {
+    nl_error_page_vars_t vars;
+    memset(&vars, 0, sizeof(vars));
+    vars.status_code = status_code;
+    vars.error_message = error_message ? error_message : get_error_code_string(status_code);
+    vars.requested_path = requested_path;
+    vars.suggestion = suggestion;
+    vars.server_version = "NetLeaf v2.4.0";
+    
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    char time_str[64];
+    localtime_r(&now, &tm_buf);
+    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    vars.timestamp = time_str;
+    
+    char* body = nl_render_error_page(NULL, &vars);
+    if (!body) return NULL;
+    
+    size_t body_len = strlen(body);
+    char* response = malloc(body_len + 256);
+    if (!response) { free(body); return NULL; }
+    
+    snprintf(response, body_len + 256,
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n"
+        "\r\n%s",
+        status_code, get_error_code_string(status_code),
+        body_len, body);
+    
+    free(body);
+    return response;
+}
