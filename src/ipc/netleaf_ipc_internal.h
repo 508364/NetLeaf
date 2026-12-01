@@ -15,10 +15,14 @@
 struct nl_ipc {
 #ifdef _WIN32
     HANDLE pipe_handle;
-    char endpoint[512];
+    char endpoint[512];        // 命名管道路径，无已验证硬上限，保持 512
+#elif defined(__linux__)
+    int server_fd;
+    char endpoint[108];        // AF_UNIX sun_path 硬上限（含 NUL）；nl_ipc_create
+                               // 按 sizeof 校验超长即拒，杜绝静默截断（第212轮）
 #else
     int server_fd;
-    char endpoint[512];
+    char endpoint[512];        // macOS: TCP "host:port"，无已验证硬上限
 #endif
     volatile int listening;
 };

@@ -7,14 +7,17 @@
 
 NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
     if (!endpoint) return NULL;
-    
+
+    // 超长报错而非静默截断（截断会得到错误的管道名），与 Linux/macOS 一致
+    if (strlen(endpoint) >= sizeof(((nl_ipc_t*)0)->endpoint)) return NULL;
+
     nl_ipc_t* ipc = (nl_ipc_t*)calloc(1, sizeof(nl_ipc_t));
     if (!ipc) return NULL;
-    
-    strncpy(ipc->endpoint, endpoint, sizeof(ipc->endpoint) - 1);
+
+    memcpy(ipc->endpoint, endpoint, strlen(endpoint) + 1);
     ipc->pipe_handle = INVALID_HANDLE_VALUE;
     ipc->listening = 0;
-    
+
     return ipc;
 }
 

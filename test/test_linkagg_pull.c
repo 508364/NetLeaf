@@ -8,6 +8,7 @@
  *  3. 宿主再次拉取并响应后端点恢复健康。
  */
 #include "netleaf_linkagg.h"
+#include "netleaf_ipc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,6 +105,46 @@ int main(void) {
     if (net_init() != 0) {
         printf("FAIL: network init\n");
         return 1;
+    }
+
+    /* ---- 0. IPC endpoint 超长拒绝（第212轮：sun_path 截断修复） ---- */
+    {
+        int ipc_failures = 0;
+        char longep[601];
+        memset(longep, 'a', sizeof(longep) - 1);
+        longep[sizeof(longep) - 1] = '\0';
+
+        /* 600 字符超过所有平台上限（Linux 108 / macOS·Windows 512），必须拒绝 */
+        nl_ipc_t* rej = nl_ipc_create(longep);
+        if (rej != NULL) {
+            printf("FAIL: over-long endpoint (600) should be rejected\n");
+            nl_ipc_destroy(rej);
+            ipc_failures++;
+        }
+#ifdef __linux__
+        /* 边界：sun_path 含 NUL 共 108，107 字符应接受、108 应拒绝 */
+        char edge[109];
+        memset(edge, 'b', 107);
+        edge[107] = '\0';
+        nl_ipc_t* ok = nl_ipc_create(edge);
+        if (ok == NULL) {
+            printf("FAIL: 107-char endpoint should be accepted on Linux\n");
+            ipc_failures++;
+        } else {
+            nl_ipc_destroy(ok);
+        }
+        edge[107] = 'b'; /* 108 字符 */
+        edge[108] = '\0';
+        nl_ipc_t* no = nl_ipc_create(edge);
+        if (no != NULL) {
+            printf("FAIL: 108-char endpoint should be rejected on Linux\n");
+            nl_ipc_destroy(no);
+            ipc_failures++;
+        }
+#endif
+        if (ipc_failures == 0) printf("PASS: ipc endpoint length checks\n");
+        else printf("FAIL: %d ipc endpoint check(s) failed\n", ipc_failures);
+        if (ipc_failures) return 1;
     }
 
     /* 端口与 test_https_ws(18991)、test_web_engine(18881..)、bench(18925-18927)

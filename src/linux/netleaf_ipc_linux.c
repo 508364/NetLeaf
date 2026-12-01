@@ -9,14 +9,18 @@
 
 NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
     if (!endpoint) return NULL;
-    
+
+    // sun_path 硬上限（含 NUL）：超长必须报错而非静默截断——截断后
+    // unlink(完整路径) 与 bind(截断路径) 不一致，且可能连到同前缀的错误 socket
+    if (strlen(endpoint) >= sizeof(((nl_ipc_t*)0)->endpoint)) return NULL;
+
     nl_ipc_t* ipc = (nl_ipc_t*)calloc(1, sizeof(nl_ipc_t));
     if (!ipc) return NULL;
-    
-    strncpy(ipc->endpoint, endpoint, sizeof(ipc->endpoint) - 1);
+
+    memcpy(ipc->endpoint, endpoint, strlen(endpoint) + 1);
     ipc->server_fd = -1;
     ipc->listening = 0;
-    
+
     return ipc;
 }
 

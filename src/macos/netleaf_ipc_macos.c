@@ -13,13 +13,17 @@
 // macOS IPC uses TCP loopback (127.0.0.1) instead of Unix domain sockets
 // endpoint format: "127.0.0.1:PORT" or just "PORT"
 
+// host 缓冲由调用方提供，统一为 char host[256]（DNS 主机名上限 253，
+// 256 足够）；曾按 512 上限拷贝导致 host 部分 256~511 字符时栈溢出（第212轮）
+#define NL_HOST_MAX 256
+
 static int parse_endpoint(const char* endpoint, char* host, int* port) {
     // Try to parse as "host:port" or just "port"
     const char* colon = strchr(endpoint, ':');
     if (colon) {
         size_t host_len = (size_t)(colon - endpoint);
-        if (host_len >= 512) host_len = 511;
-        strncpy(host, endpoint, host_len);
+        if (host_len >= NL_HOST_MAX) return -1;  // 超长报错而非截断
+        memcpy(host, endpoint, host_len);
         host[host_len] = '\0';
         *port = atoi(colon + 1);
     } else {
@@ -33,11 +37,13 @@ static int parse_endpoint(const char* endpoint, char* host, int* port) {
 NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
     if (!endpoint) return NULL;
 
+    // 超长报错而非静默截断（截断会得到错误的 host:port）
+    if (strlen(endpoint) >= sizeof(((nl_ipc_t*)0)->endpoint)) return NULL;
+
     nl_ipc_t* ipc = (nl_ipc_t*)calloc(1, sizeof(nl_ipc_t));
     if (!ipc) return NULL;
 
-    strncpy(ipc->endpoint, endpoint, sizeof(ipc->endpoint) - 1);
-    ipc->endpoint[sizeof(ipc->endpoint) - 1] = '\0';
+    memcpy(ipc->endpoint, endpoint, strlen(endpoint) + 1);
     ipc->server_fd = -1;
     ipc->listening = 0;
 

@@ -2,6 +2,15 @@
 
 ## v3.1.0-RC1（2026-12-01）
 
+### IPC endpoint 超长拒绝与内存优化（第212轮）
+
+**关闭遗留项「unix socket sun_path 108 截断」**（本文件 v3.1.0-11/30-3b 自曝）。构建 0 警告 0 错误，ctest **12/12 通过**（含新增回归测试）。
+
+- **`nl_ipc_create` 超长即报错（三平台一致）**：endpoint ≥ 缓冲上限直接返回 NULL，不再静默截断。原缺陷：`memcpy(sun_path, endpoint, strnlen(..., 107))` 截断后 **`unlink(完整路径)` 与 `bind(截断路径)` 指向不同文件**，且客户端 connect 同样截断到同一错误路径——若系统恰有同前缀旧 socket 会**连错服务且零报错**。endpoint 创建后无 setter，create 单点校验覆盖 listen/connect/accept 全部路径；调用方（linkagg 两处）均已判 NULL，安全降级
+- **顺带修复 macOS 栈缓冲溢出（真 bug）**：`parse_endpoint` 内部按 `host_len >= 512` 上限拷贝，但 3 个调用点的缓冲均为 `char host[256]`——host 部分 256~511 字符时**越界写栈**。改 `NL_HOST_MAX 256` 超长返 -1（DNS 主机名上限 253，256 足够），`strncpy` 改 `memcpy`（已知长度 + 显式结尾）
+- **内存优化**：Linux `struct nl_ipc.endpoint` 由 512 收缩至 **108**（`AF_UNIX sun_path` 硬上限含 NUL），单实例 **520 → 116 字节（-77.7%）**；缓冲即上限，与 create 校验天然自洽。macOS/Windows 无已验证硬上限，保持 512
+- **回归测试**（`test_linkagg_pull`，ctest 注册）：600 字符全平台拒绝 + Linux 边界 107 接受 / 108 拒绝
+
 ### TCP 引擎优化（第211轮）
 
 **目标：让 TCP 收发路径也快起来。** 构建 0 警告 0 错误，CTest 12/12 通过；bench（场景 A，8 客户端线程 5 秒）：legacy **18420 QPS**（基线 17927，+2.8%），engine1 15243（基线 15336，噪声内——engine1 瓶颈主要在客户端侧连接建立延迟）。

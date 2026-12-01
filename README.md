@@ -305,6 +305,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.0-RC1（2026-12-01）
 
+- **IPC endpoint 超长拒绝（第212轮）**：`nl_ipc_create` 超长 endpoint 三平台一致报错返回 NULL，关闭「unix socket `sun_path` 108 字节静默截断导致连错路径」遗留项；顺带修复 macOS `parse_endpoint` 按 512 拷入 `host[256]` 的栈溢出；Linux `endpoint` 缓冲 512 → 108（单实例 -77.7%）。新增边界回归测试，ctest 12/12
 - **TCP 引擎优化（第211轮）**：engine 三平台 accept 补关 Nagle（`set_tcp_nodelay`，消除小响应约 40ms 粘连延迟——第205轮 legacy 已修而 engine 漏设）；Linux 引擎 `accept4` 合并 accept+2×fcntl；请求头单遍评估 `nl_px_req_eval()`（原每请求 3 次全头行扫描 → 1 次）；`nl_px_find_hdr_end()` 用 memchr/SIMD 定位头终止符；`pr_conn_close` 去掉冗余 `epoll_ctl(DEL)`（close 自动摘除）；`PR_ST_EPOUT` 标志位让 keep-alive 只在真挂过 EPOLLOUT 时才 MOD。bench 场景 A：legacy 18420 QPS（+2.8%）
 - **审查修复**：HTTP/2 无正文 GET 不再挂起（`h2_request_expects_body()`，3 项流状态机断言修复）；语言码严格 `xx_xx`（2+2）校验；测试断言纠正。**ctest 12/12 通过**
 
