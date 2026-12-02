@@ -3111,6 +3111,10 @@ static void pr_conn_release_up(nl_web_engine_t* eng, int idx) {
                     eng->pr_up_key && eng->pr_up_key[idx] &&
                     eng->pr_up_key[idx][0] && eng->up_pool);
     if (poolable) {
+        /* 归池前必须摘 epoll：池化期间对端关闭产生的 EPOLLRDHUP 是水平触发
+         * 永久就绪，state=0 的事件被事件循环跳过后会形成忙等死循环（事件循环
+         * 每微秒返回同一事件、CPU 空转、accept 饿死）。取出复用时再 ADD。 */
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
         nl_px_pool_put(eng->up_pool, eng->pr_up_key[idx], ufd);
     } else {
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
@@ -4317,9 +4321,11 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                             int poolable = (eng->pr_up[si].up_parse == PR_UP_DONE &&
                                             eng->pr_up_key && eng->pr_up_key[si] &&
                                             eng->pr_up_key[si][0] && eng->up_pool);
-                            if (poolable)
+                            if (poolable) {
+                                /* 同 pr_conn_release_up：归池前摘 epoll 防忙等 */
+                                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
                                 nl_px_pool_put(eng->up_pool, eng->pr_up_key[si], ufd);
-                            else {
+                            } else {
                                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
                                 close(ufd);
                             }
@@ -4377,7 +4383,22 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             }
             int idx = (int)(ud & 0x3FFFFFFFu);
             int is_up = (ud >> 30) & 1;
-            if (idx < 0 || idx >= eng->cap || !eng->pr_state[idx]) continue;
+            if (idx < 0 || idx >= eng->cap) continue;
+            if (!eng->pr_state[idx]) {
+                /* 兜底：state=0 说明槽位已释放，但若其 fd 仍留在 epoll（任何漏摘
+                 * 路径），EPOLLRDHUP 水平触发会永久就绪 → 忙等死循环、accept 饿死。
+                 * 槽位释放时 fd 字段已随 pr_free_slot 清零，这里只在字段仍持有
+                 * fd（state 先于 fd 清零的中间态）时摘除关闭；字段已清零则说明
+                 * fd 本回合早些时候已 close（自动离场），直接跳过即可。 */
+                if (is_up) {
+                    int zfd = eng->pr_fd_upstream[idx];
+                    if (zfd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, zfd, NULL); close(zfd); eng->pr_fd_upstream[idx] = 0; }
+                } else {
+                    int zfd = eng->pr_fd_client[idx];
+                    if (zfd >= 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, zfd, NULL); close(zfd); eng->pr_fd_client[idx] = -1; }
+                }
+                continue;
+            }
             if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
 
             if (events[i].events & (EPOLLHUP | EPOLLERR)) {
