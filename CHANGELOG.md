@@ -2,7 +2,18 @@
 
 ## v3.1.0-RC1（2026-12-01）
 
-### IPC endpoint 超长拒绝与内存优化（第212轮）
+### 反代引擎归池僵尸事件修复（P0：上游断开后引擎忙等瘫痪）
+
+**症状**：反代上游连接归池后上游主动断开，引擎线程 CPU 63%+ 忙等，新连接 accept 饿死（curl 000），后续请求全部失败；复现路径「上游 keep-alive 响应 → 归池 → 上游断开」。
+
+**根因**：`pr_conn_release_up`（响应完成归池）与空闲扫描归池两处**只 close 不摘 epoll**——`close()` 会让内核自动摘除（`eventpoll_release`），但池化 fd 被 `nl_px_pool_put` 保留复用、**并未 close**，于是 fd 仍留在 epoll 集内；上游断开产生 EPOLLRDHUP 水平触发永久就绪，事件循环对 `state=0` 的僵尸事件静默 `continue` → `epoll_wait` 立即返回 → 死循环。与 strace 吻合（`epoll_wait=1` 且 events 恒为池化上游槽，1~1.5s 后复现）。
+
+**修复**（`src/linux/netleaf_linux.c`，Linux 独有——macOS 归池前已有 `EV_DELETE`，Windows 走 IOCP 无此问题）：
+- 两处归池前补 `epoll_ctl(EPOLL_CTL_DEL)`，与「`pr_conn_close` 靠 close 自动摘除」的既有约定区分开——池化路径**不 close**，必须显式摘
+- 事件 data 编码升级为 `fd<<32 | idx | 方向位`（`pr_ev_pack()`，u64 值语义与端序无关；16 处注册点统一），`state=0` 兜底可从高 32 位找回原始 fd
+- 事件循环兜底：`state=0` 僵尸事件不再静默跳过，先扫描活跃槽防 fd 号码复用误杀（双字段检查），`epoll_ctl(DEL)` 成功才 `close`（已关闭 fd 的 DEL 必然 ENOENT，内核保证不会误伤）
+
+### IPC endpoint 超长拒绝与内存优化
 
 **关闭遗留项「unix socket sun_path 108 截断」**（本文件 v3.1.0-11/30-3b 自曝）。构建 0 警告 0 错误，ctest **12/12 通过**（含新增回归测试）。
 
@@ -11,11 +22,11 @@
 - **内存优化**：Linux `struct nl_ipc.endpoint` 由 512 收缩至 **108**（`AF_UNIX sun_path` 硬上限含 NUL），单实例 **520 → 116 字节（-77.7%）**；缓冲即上限，与 create 校验天然自洽。macOS/Windows 无已验证硬上限，保持 512
 - **回归测试**（`test_linkagg_pull`，ctest 注册）：600 字符全平台拒绝 + Linux 边界 107 接受 / 108 拒绝
 
-### TCP 引擎优化（第211轮）
+### TCP 引擎优化
 
 **目标：让 TCP 收发路径也快起来。** 构建 0 警告 0 错误，CTest 12/12 通过；bench（场景 A，8 客户端线程 5 秒）：legacy **18420 QPS**（基线 17927，+2.8%），engine1 15243（基线 15336，噪声内——engine1 瓶颈主要在客户端侧连接建立延迟）。
 
-- **engine accept 补关 Nagle（三平台，延迟正确性修复）**：legacy 路径第205轮已实测「accept 后新连接默认启用 Nagle，小响应包与未发完的请求 ACK 粘连引入约 40ms 延迟」并统一 `set_tcp_nodelay`，但 **engine（web 引擎）三平台 accept 路径全部漏设**——这正是 engine 尾延迟（P99 2000ms）显著差于 legacy 的主因之一。Linux/macOS/Windows 引擎 accept 处均已补上
+- **engine accept 补关 Nagle（三平台，延迟正确性修复）**：legacy 路径此前已实测「accept 后新连接默认启用 Nagle，小响应包与未发完的请求 ACK 粘连引入约 40ms 延迟」并统一 `set_tcp_nodelay`，但 **engine（web 引擎）三平台 accept 路径全部漏设**——这正是 engine 尾延迟（P99 2000ms）显著差于 legacy 的主因之一。Linux/macOS/Windows 引擎 accept 处均已补上
 - **Linux 引擎 accept4**：`accept + 2×fcntl(F_GETFL/F_SETFL)` 3 次系统调用合并为 `accept4(SOCK_NONBLOCK)` 1 次，每连接省 2 次系统调用。macOS 无 `accept4` 保持原样，Windows 走 IOCP 无需改
 - **请求头单遍评估 `nl_px_req_eval()`**（公共层）：原热路径 `pr_parse_dispatch` 每请求先调 `nl_px_req_keepalive`（内部完整行扫描：先查 Content-Length、再查 Connection）后又调 `nl_px_req_content_length`（**第三次完整行扫描**），同一请求头被逐行扫 3 遍。新函数一次行遍历同时得出 keep-alive 与 Content-Length，语义与两函数组合完全一致（含 A7 重复 CL 不一致拒绝、chunked 优先判定）。三平台调用点全部切换
 - **头终止符定位 `nl_px_find_hdr_end()`**（公共层）：`memchr` 跳到候选 `'\r'`（libc SIMD 加速）替代三平台 4 处逐字节 4 次比较的扫描循环
@@ -23,9 +34,9 @@
 - **`pr_conn_close` 去掉冗余 `epoll_ctl(DEL)`**：`close()` 内核自动把 fd 从 epoll 集摘除（`eventpoll_release`），单线程引擎内无 fd 复用竞态，每连接省 1 次系统调用
 - **EPOLLOUT 按需摘除（`PR_ST_EPOUT` 标志位）**：原 `pr_conn_keep` 每个 keep-alive 请求**无条件** `epoll_ctl(MOD)` 摘 EPOLLOUT，但小响应从不挂 EPOLLOUT（只有 send EAGAIN 的慢客户端才挂）——纯浪费 1 次系统调用。新增 `PR_ST_EPOUT(0x08)` 位：5 处挂载点置位、3 处摘除点清位，`pr_conn_keep` 仅在真挂过时才 MOD（慢客户端场景防可写忙等的语义完整保留）
 
-### 审查修复（全项目检查轮遗留问题）
+### 审查修复（全项目检查遗留问题）
 
-- **HTTP/2 无正文请求不再挂起**：`h2_dispatch_request` 的 `handler_pending` 原先只看 HEADERS 的 END_STREAM 标志，导致无正文的 GET 被挂起到 DATA 帧才派发，流停在 `OPEN` 而非 `HALF_CLOSED_LOCAL`，3 项状态机断言失败。新增 `h2_request_expects_body()`：声明 content-length 则以它为准，未声明时仅 POST/PUT/PATCH 视为有正文；无正文立即派发，挂起路径保留（保住第4b轮修的 POST body 完整性）
+- **HTTP/2 无正文请求不再挂起**：`h2_dispatch_request` 的 `handler_pending` 原先只看 HEADERS 的 END_STREAM 标志，导致无正文的 GET 被挂起到 DATA 帧才派发，流停在 `OPEN` 而非 `HALF_CLOSED_LOCAL`，3 项状态机断言失败。新增 `h2_request_expects_body()`：声明 content-length 则以它为准，未声明时仅 POST/PUT/PATCH 视为有正文；无正文立即派发，挂起路径保留（保住此前修的 POST body 完整性）
 - **语言码严格 `xx_xx` 校验**：`nl_lang_validate_code` 的 lang/country 部分原允许 2-3 位，导致 `zz_bad`（country=3）漏过，与文档 `docs/extension_tutorial.md` 明确的 `xx_xx` 严格 2+2 规范不符。现收紧为均 `== 2`；已注册码仅 `en_us`、`zh_cn`，无兼容影响
 - **测试断言纠正**：`nl_lagg_validate_id_format` 对合法 id 返回 `NL_LINKAGG_OK=0`，`test_modules.c` / `test_full.c` 的反向断言（`!= 0`）改为 `== 0`；`test_modules.c` 中 MQTT 可用性断言前补调 `nl_mqtt_init()` / `nl_mqtt_server_init()`（`g_mqtt_available` 仅在 init 内置 1）。ctest **12/12 通过**
 
@@ -39,13 +50,13 @@
 
 | 平台 | 事件循环错误处理 | 事件注册返回值 | 结论 |
 | --- | --- | --- | --- |
-| Linux | `epoll_wait` 出错即 `break` | `epoll_ctl` 未检查 | **本轮修复** |
-| macOS | `kevent` 出错即 `break`（`netleaf_macos.c:305`） | `kevent(EV_ADD)` 未检查（`:423`） | **本轮修复** |
+| Linux | `epoll_wait` 出错即 `break` | `epoll_ctl` 未检查 | **本版修复** |
+| macOS | `kevent` 出错即 `break`（`netleaf_macos.c:305`） | `kevent(EV_ADD)` 未检查（`:423`） | **本版修复** |
 | Windows | `WSAPoll` 返回 ≤0 → `Sleep(10); continue` | `accept` 失败 → `Sleep(10); continue` | 本就正确，无需改 |
 
 macOS 采用与 Linux **完全相同的分级策略**：瞬时错误（`ENOMEM`/`EAGAIN`/`EWOULDBLOCK`/`EBUSY`/`ENOBUFS`）退避 10ms 重试不终止，每连续 100 次告警；致命错误连续重试至 50 次才放弃，且放弃前先置 `server->running = 0`；注册失败即 `close` 并告警。
 
-Windows 之所以无需改，是它本就走了 `prc <= 0 → Sleep(10) → continue` 的重试路径——**这恰好是本轮给 Linux/macOS 补上的正确语义**。
+Windows 之所以无需改，是它本就走了 `prc <= 0 → Sleep(10) → continue` 的重试路径——**这恰好是此次给 Linux/macOS 补上的正确语义**。
 
 **4. 新增 `NL_SERVER_MAX_CONNECTIONS`（默认 4096）**
 
@@ -155,7 +166,7 @@ legacy 路径 accept 后直接 `epoll_ctl(...)` 不看结果。高负载下 fd/�
 
 - 边沿触发收包循环里 `inet_ntop` **每个数据报都执行**（每次约上百纳秒），但只有 `udp_handler_v2` 需要对端字符串；改到 v2 分支内，v1 handler 下不再白算
 
-**TCP**：HTTP/1 路径的头扫描与重复扫描已在上两版优化（见 `v3.1.0-11/30-3b`、`v3.1.0-RC1` 解析小节）；本轮未再发现 TCP socket 层可安全优化的热点。
+**TCP**：HTTP/1 路径的头扫描与重复扫描已在上两版优化（见 `v3.1.0-11/30-3b`、`v3.1.0-RC1` 解析小节）；此次未再发现 TCP socket 层可安全优化的热点。
 
 ### 三平台覆盖核对
 
@@ -168,7 +179,7 @@ legacy 路径 accept 后直接 `epoll_ctl(...)` 不看结果。高负载下 fd/�
 | 移除调用方重复 `memset` | 各平台调用点 | ✓ | ✓ | ✓ |
 | UDP `inet_ntop` 仅 v2 需要时执行 | 各平台独立实现 | ✓ | 本就正确 | ✓ |
 
-> UDP 一项：macOS 原本就把 `inet_ntop` 放在 `udp_handler_v2` 分支内，无需改动；Windows 原为无条件执行，本轮加守卫——**守卫必须留在 `WSARecvFrom` 重投该槽之前**，重投后 `addrbuf` 已归还内核，挪到后面会读到下一个包的地址。
+> UDP 一项：macOS 原本就把 `inet_ntop` 放在 `udp_handler_v2` 分支内，无需改动；Windows 原为无条件执行，此次加守卫——**守卫必须留在 `WSARecvFrom` 重投该槽之前**，重投后 `addrbuf` 已归还内核，挪到后面会读到下一个包的地址。
 >
 > macOS / Windows 两平台**无工具链，未编译验证**；`nl_ws_frame.c` 与 `nl_px_h2.c` 已用独立测试覆盖（12 种帧长度全通过）。
 
@@ -236,7 +247,7 @@ ctest                    → 100% tests passed, 0 failed out of 12
 ```
 cmake --build build/verify-linux  → exit 0，warning 0，error 0
 ctest                             → 100% tests passed, 0 failed out of 12
-.text                             → 287442 字节（本轮起点 287588，净减 146 字节）
+.text                             → 287442 字节（本版起点 287588，净减 146 字节）
 ```
 
 ## v3.1.0-11/28-2b（2026-11-28）
@@ -269,7 +280,7 @@ ctest                             → 100% tests passed, 0 failed out of 12
 - **h1 会话升级分支**（三平台 `netleaf_http_tls_*.c` 同构）：parse 成功且注册了 WS 回调 → `nlh_is_ws_upgrade`（`Upgrade` 精确匹配 + `Connection` 多值不区分大小写子串 + Key 非空）→ 发 101 → `nlh_tls_ws_session` 帧循环（阻塞 TLS 收发、每连接一线程，与 h1 会话同模型）；101 构造失败落回普通 handler
 - 帧循环与引擎同语义：累积缓冲 1MB 上限、PING 回 PONG 后派发、CLOSE 回帧后结束、结束统一 `on_close` 一次；mbedTLS 单次 16KB 写上限循环发完
 - CMake：`netleaf_https` 目标自编一份 `nl_ws_frame.c`（internal 符号不跨 DLL 导出，`netleaf_core` 内那份供 websocket 三平台用）
-- **WSS 帧逻辑抽公共**：三平台 tls 文件中完全相同的 WSS 段（升级判定 + 帧循环 + 发送，各 5602 字节）抽为 `src/http/nl_http_tls_ws.c/.h`（`nlh_is_ws_upgrade` / `nlh_tls_ws_run` / `nlh_tls_ws_send`），三平台升级分支改为一行调用——未来帧语义只改一处；宏区（TLS 后端切换）与平台文件 L28-55 一字不差复制，避免头依赖问题。整文件其余部分（客户端 socket API 平台差异大）仍留平台层，仅记录不本轮全抽
+- **WSS 帧逻辑抽公共**：三平台 tls 文件中完全相同的 WSS 段（升级判定 + 帧循环 + 发送，各 5602 字节）抽为 `src/http/nl_http_tls_ws.c/.h`（`nlh_is_ws_upgrade` / `nlh_tls_ws_run` / `nlh_tls_ws_send`），三平台升级分支改为一行调用——未来帧语义只改一处；宏区（TLS 后端切换）与平台文件 L28-55 一字不差复制，避免头依赖问题。整文件其余部分（客户端 socket API 平台差异大）仍留平台层，仅记录不全抽
 - **流式 TLS 客户端 API**：新增 `nlh_client_write(client, data, len)`（循环发完，0 成功/-1 失败）与 `nlh_client_read(client, buf, len)`（阻塞读，>0 字节数 / <=0 关闭），复用既有 static 收发函数，三平台同构；供 WS/自定义协议在 TLS 连接上裸收发（`nlh_client_request` 一发一收模型不适用场景）
 - **运行时用例**：新增 `test/test_https_ws.c`（HttpsWsTest，端口 18991，16 断言）——TLS 起服（mbedtls server1 自签，`NL_TEST_CERT_DIR` 宏注入路径不硬编码）、conn1 WS 升级 101 + `Sec-WebSocket-Accept` 标准值、conn2 同端口 HTTPS 200 并存、掩码 TEXT echo、CLOSE 后 `on_close` 恰好 1 次、HTTPS body 校验；Windows 侧测试自行 WSAStartup（不经过引擎）
 
@@ -352,7 +363,7 @@ ctest                             → 100% tests passed, 0 failed out of 12
 - **A8 chunked 挂起**：chunked / 非法请求体统一 **400 拒绝并关闭**（原仅关 keep-alive 后按 cl=0 继续，残体滞留缓冲被当成下一请求解析导致挂起）
 - **A9 无效 CL 200**：非法 Content-Length（非数字 / 超大 / dup 冲突）→ 400（原照常按 200 处理）
 - **legacy 响应固定 Connection: close**：legacy 单线程路径改为按请求/响应判定复用——请求为 HTTP/1.1 且无 Connection: close、响应也未声明 close 才保持连接；原实现响应后固定关闭。**适用范围澄清**：本条仅指 `nl_server` 单线程 epoll 路径（`listener_thread`，双请求实测复用）；`nl_server` worker 池（`worker_handle_connection`）本就循环读至对端关闭/30s 空闲，顺序双请求同样复用；web 引擎 legacy worker 池（`nl_web_force_legacy_pool(1)` → `nl_handle_client`）按既定设计维持**每请求一连接**——响应固定 `Connection: close`、响应完即关（头与行为一致），keep-alive 客户端第二请求收到 EOF 属预期行为、非缺陷
-- **auto ka 比 fixed1 慢 30%**（多实例调度开销 > 收益）：观察项，本轮不改动
+- **auto ka 比 fixed1 慢 30%**（多实例调度开销 > 收益）：观察项，暂不改动
 - 顺带清理本批重编暴露的历史警告：mqtt 重复 typedef（C99）、FD_SET sign-compare（Windows）、`NL_SRV_LOCK` const 丢弃、proxy_core void*→函数指针强转（union 转换）
 - 验证：Linux 零错误零警告 + ctest **12/12**；Windows 零错误零警告 + ctest **12/12**
 - 同构同步（已完成）：`netleaf_windows.c` / `netleaf_macos.c` 同步——`parse_http_request` 返回码 + 三处调用方分支（半截等齐再处理、非法 400 后关闭）、引擎 `cl<0 → 400`、macOS 双线程 SIGPIPE ignore；Windows 侧 idle 扫描与 keep-alive 原生已有、无需补
