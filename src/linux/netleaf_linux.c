@@ -4354,7 +4354,9 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             if (pr_pool_now_ms() - retire_since >= NL_ENGINE_DRAIN_MS) break;  // 排空超时兜底
         }
         for (int i = 0; i < n; i++) {
-            uint32_t ud = events[i].data.u32;
+            uint64_t ufull = events[i].data.u64;
+            uint32_t ud = (uint32_t)ufull;
+            int ev_zfd = (int)(ufull >> 32);   /* 注册时编码进高 32 位的原始 fd */
             if (ud == 0xFFFFFFFFu) {
                 // accept 客户端连接：排空 backlog（每轮只 accept 一个时，
                 // 突发建连下 accept 消费速度跟不上，QPS 被建连开销锁死）
@@ -4385,17 +4387,21 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             int is_up = (ud >> 30) & 1;
             if (idx < 0 || idx >= eng->cap) continue;
             if (!eng->pr_state[idx]) {
-                /* 兜底：state=0 说明槽位已释放，但若其 fd 仍留在 epoll（任何漏摘
-                 * 路径），EPOLLRDHUP 水平触发会永久就绪 → 忙等死循环、accept 饿死。
-                 * 槽位释放时 fd 字段已随 pr_free_slot 清零，这里只在字段仍持有
-                 * fd（state 先于 fd 清零的中间态）时摘除关闭；字段已清零则说明
-                 * fd 本回合早些时候已 close（自动离场），直接跳过即可。 */
-                if (is_up) {
-                    int zfd = eng->pr_fd_upstream[idx];
-                    if (zfd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, zfd, NULL); close(zfd); eng->pr_fd_upstream[idx] = 0; }
-                } else {
-                    int zfd = eng->pr_fd_client[idx];
-                    if (zfd >= 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, zfd, NULL); close(zfd); eng->pr_fd_client[idx] = -1; }
+                /* 兜底（P0）：state=0 但事件仍到 —— 该 fd 的 epoll 注册未随槽位
+                 * 释放摘除（任何漏摘路径）。事件 data.u64 高 32 位携带注册时的
+                 * 原始 fd，据此回收，防水平触发 RDHUP 忙等死循环、accept 饿死：
+                 *   1) fd 号码已被本引擎活跃槽位复用 → 属新连接注册，跳过；
+                 *   2) epoll_ctl(DEL) 成功才 close —— fd 已关闭时内核自动摘除、
+                 *      DEL 返回 ENOENT，不会误关号码复用后的他人 fd。 */
+                if (ev_zfd >= 0) {
+                    int reused = 0;
+                    for (int si = 0; si < eng->cap; si++) {
+                        if (!eng->pr_state[si]) continue;
+                        int sfd = is_up ? eng->pr_fd_upstream[si] : eng->pr_fd_client[si];
+                        if (sfd == ev_zfd) { reused = 1; break; }
+                    }
+                    if (!reused && epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ev_zfd, NULL) == 0)
+                        close(ev_zfd);
                 }
                 continue;
             }
