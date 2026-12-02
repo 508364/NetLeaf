@@ -1470,7 +1470,11 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
     /* 编码端不使用动态索引：等价于表容量 0，且无需跟随对端 SETTINGS 变化 */
     s->enc.max_dynamic_table_size = 0;
 
-    if (initial && initial_len) {
+    /* 升级路径的 initial 是 HTTP/1.1 升级请求原文（由 seed_upgrade 消费），
+     * 不是 h2 预流；灌进 s->in 会让下方 preface 读取先拿请求开头去比对
+     * magic 而必然失败、连接被关（客户端收到 101 后随即断连）。
+     * prior-knowledge 路径 initial 本身即预流字节，照常灌入。 */
+    if (initial && initial_len && !is_upgrade) {
         s->in = (char*)malloc(initial_len);
         if (!s->in) { nl_h2sess_unref(s); return -1; }
         memcpy(s->in, initial, initial_len);

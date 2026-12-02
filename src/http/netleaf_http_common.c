@@ -1104,6 +1104,20 @@ static size_t hpack_literal_string(const uint8_t* src, size_t slen, uint8_t* dst
 int hpack_encode_header(struct hpack_context* ctx, uint8_t* data, size_t len, const char* name, const char* value) {
     size_t offset = 0;
 
+    /* RFC 7540 §8.2：HPACK 头字段名必须全小写。H1 侧头名保留原始大小写
+     * （如 Content-Type），编码前统一小写——同时保证静态表匹配命中与
+     * 动态表编解码两端一致（编码端插入的必须是解码端看到的字面量），
+     * 否则客户端按小写名入表、后续索引型帧全部错位。 */
+    char name_lc[MAX_HEADER_NAME];
+    size_t nl = strlen(name);
+    if (nl == 0 || nl >= sizeof(name_lc)) return 0;  /* 超长名拒绝（H1 层已限 127） */
+    for (size_t i = 0; i < nl; i++) {
+        unsigned char c = (unsigned char)name[i];
+        name_lc[i] = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
+    }
+    name_lc[nl] = '\0';
+    name = name_lc;
+
     /* 1) 完全匹配（name+value）：先静态表，再动态表 → 索引型（0x80） */
     int idx = hpack_find_static(name, value);
     if (idx > 0) {

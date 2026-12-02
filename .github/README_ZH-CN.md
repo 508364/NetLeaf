@@ -269,6 +269,7 @@ int main() {
 ## 更新日志
 
 **v3.1.0-RC1（2026-12-01）:**
+- 跨协议反代可用性修复：h2c 响应 body 丢失（HPACK 编码头名未小写化）、h2c upgrade 回 101 后断连（升级请求原文误入预流缓冲）、HTTPS 上游 502（TLS 契约探测时 https 扩展未加载）、TCP 透传裸字节被按 HTTP/0.9 拒收（三平台包装 `HTTP/1.1 200` 头 + EOF 定界）
 - 反代引擎归池僵尸事件修复（P0）：上游断开后归池 fd 仍留在 epoll 集，EPOLLRDHUP 水平触发导致引擎忙等瘫痪（accept 饿死、新连接 000）。归池前补 `epoll_ctl(DEL)`；事件 data 编码升级 `fd<<32|idx`，`state=0` 兜底可回收漏摘 fd。Linux 独有路径（macOS 有 `EV_DELETE`、Windows 走 IOCP）
 - IPC endpoint 超长拒绝：`nl_ipc_create` 超长 endpoint 三平台一致报错，关闭 unix socket `sun_path` 108 字节静默截断遗留项；修复 macOS `parse_endpoint` 栈溢出；Linux endpoint 缓冲 512 → 108（单实例 -77.7%）。ctest 12/12
 - TCP 引擎优化：engine 三平台 accept 补关 Nagle（消除小响应约 40ms 粘连延迟）；Linux 引擎 `accept4`；请求头单遍评估 `nl_px_req_eval()`（每请求 3 次全头扫描 → 1 次）；memchr/SIMD 定位头终止符；去掉 close 前冗余 `epoll_ctl(DEL)`；`PR_ST_EPOUT` 按需摘除。bench legacy 18420 QPS（+2.8%）

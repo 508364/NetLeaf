@@ -2594,6 +2594,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_ST_KA        0x04  // 第204轮：客户端请求意图 keep-alive（响应头与复用判定依据）
 #define PR_ST_EPOUT     0x08  // 第211轮：已挂 EPOLLOUT（慢客户端补发）；pr_conn_keep
                              // 据此只在真挂过时才 MOD 摘除，小响应每请求省 1 次 epoll_ctl
+#define PR_ST_TCP_HDR   0x20  // TCP 裸透传路由：HTTP 响应包装头已发（首块前补一次）
 #define PR_ST_TLS       0x40  // HTTPS 上游：已移交隧道线程，引擎不再投递/关闭其 fd
 #define PR_ST_ACTIVE    0x80  // 槽活跃
 #define PR_PROXY_BUF_SZ 65536
@@ -3939,6 +3940,17 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 return;
             }
 
+            /* HTTP/1.1 Upgrade: h2c —— 头收齐后任何路由（含本地静态/反代）
+             * 都可升级为 h2c（RFC 7540 §3.1：升级判定先于业务路由）。此前
+             * 只在反代分支检查，本地路由的升级请求被当普通 H1 响应回 200、
+             * 从不回 101，客户端只能回落 HTTP/1.1。 */
+            if (nl_px_h2_upgrade_check(hbuf + (line_end - hbuf) + 1,
+                    (size_t)(hdr_end - (hbuf + (line_end - hbuf) + 1))) == 1) {
+                (void)pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
+                                               hbuf, *hlen, 1);
+                return;
+            }
+
             /* 第206轮：WS 路由 + 合法升级头 → 101 切换进帧阶段（HTTP/WS 同端口）；
              * 升级头不合法 → 返回 0 继续按普通路由处理（plan 查 WS 类型未命中
              * 回 404，与现状一致）。TRACE/CONNECT 等既有行为不变。 */
@@ -4059,15 +4071,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         }
 
         // ---------- 反代分发（非 TCP：头已在上方收齐并判定 keep-alive） ----------
-        /* HTTP/1.1 Upgrade: h2c —— 请求头已收齐时移交公共层 H2 桥接，
-         * 该请求本身作为 stream 1；此后平台不再处理这条连接。 */
-        if (!is_tcp_proxy && hdr_end &&
-            nl_px_h2_upgrade_check(line_end + 1,
-                (size_t)(hdr_end - (line_end + 1))) == 1) {
-            (void)pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
-                                           hbuf, *hlen, 1);
-            return;
-        }
+        // h2c upgrade 检查已在头收齐处统一执行（本地/反代路由共用），此处不再重复。
 
         // 原始客户端头（首行之后、空行之前）与首包中已到的 body
         const char* raw;
@@ -4651,7 +4655,23 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 pr_free_slot(eng, idx);
                 continue;
             }
-            int rc = pr_pump_once(eng, idx, eng->pr_fd_upstream[idx], eng->pr_fd_client[idx], eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, 1);
+            /* TCP 裸透传路由（分发时 up_key 置空是其标记；HTTPS 也置空，但已
+             * 移交隧道线程、引擎收不到其上游事件）：上游回的是原始字节而非
+             * HTTP 响应，喂给 framing 解析器会被当非法响应回 502、裸字节直
+             *达客户端则触发 HTTP/0.9 拒收。首个数据块前补一个最小 HTTP 响应
+             * 头（Connection: close，上游 EOF 即响应结束——TCP 流无长度信息），
+             * 其后字节原样转发。 */
+            int is_tcp_up = eng->pr_up_key[idx] && eng->pr_up_key[idx][0] == '\0';
+            if (is_tcp_up && !(eng->pr_state[idx] & PR_ST_TCP_HDR)) {
+                static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                int cfd = eng->pr_fd_client[idx];
+                int fl = fcntl(cfd, F_GETFL, 0);   /* 临时阻塞发头，同上游首包手法 */
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+                (void)send(cfd, th, sizeof(th) - 1, MSG_NOSIGNAL);
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                eng->pr_state[idx] |= PR_ST_TCP_HDR;
+            }
+            int rc = pr_pump_once(eng, idx, eng->pr_fd_upstream[idx], eng->pr_fd_client[idx], eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, is_tcp_up ? 0 : 1);
             if (rc == 0 || rc < 0) {
                 // 上游 EOF / 错误：连接已不可复用，关闭两端
                 if (rc == 0) eng->pr_state[idx] |= PR_ST_UP_EOF;

@@ -2337,6 +2337,7 @@ static int  pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
 #define PR_ST_DRAIN   0x08   // 第204轮：请求 body 消费阶段（收完按 KA 复用/关闭）
 #define PR_ST_WS      0x10   // 第206轮：WS 帧阶段（101 已切换；IOCP 无 pr_phase，
                              // 用空闲状态位标记，脱离 HTTP 状态机，EOF/错误直接关）
+#define PR_ST_TCP_HDR 0x20   // TCP 裸透传路由：HTTP 响应包装头已发（首块前补一次）
 #define PR_ST_TLS     0x40   // HTTPS 上游：已交给隧道线程，引擎不再碰该槽的 fd
 #define PR_ST_ACTIVE  0x80   // 该槽活跃
 #define PR_PROXY_BUF_SZ 65536
@@ -4177,9 +4178,21 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
 
             if (nread_up > 0 && s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();  // P7: 上游数据到达，刷新活跃时间
 
+            /* TCP 裸透传路由（分发时 up_key 置空是其标记；HTTPS 也置空，但已
+             * 交给隧道线程）：上游回的是原始字节而非 HTTP 响应，喂给 framing
+             * 解析器会被当非法响应回 502、裸字节直达客户端则触发 HTTP/0.9 拒收。
+             * 首个数据块前补一个最小 HTTP 响应头（Connection: close，上游 EOF
+             * 即响应结束——TCP 流无长度信息），其后字节原样转发（与 Linux/macOS 一致）。 */
+            int is_tcp_up = s->pr_up_key[idx] && s->pr_up_key[idx][0] == '\0';
+            if (is_tcp_up && !(s->pr_state[idx] & PR_ST_TCP_HDR)) {
+                static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                (void)send(cfd, th, (int)(sizeof(th) - 1), 0);
+                s->pr_state[idx] |= PR_ST_TCP_HDR;
+            }
+
             // 旁路解析本批上游字节（判定响应 framing，不修改转发字节）
             // 数据已在 per-slot pr_up_pend[idx] 中（WSARecv 直接 recv 到此缓冲）
-            pr_parse_upstream_bytes(s, idx, s->pr_up_pend[idx], (size_t)nread_up);
+            if (!is_tcp_up) pr_parse_upstream_bytes(s, idx, s->pr_up_pend[idx], (size_t)nread_up);
 
             // 非阻塞发送回客户端（不回退阻塞，避免客户端写慢卡住引擎线程）
             int sent = 0, werr = 0;
@@ -5066,7 +5079,11 @@ static void nl_handle_client(nl_web_server_t* server, SOCKET client) {
                 setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&up_tv_ms, sizeof(up_tv_ms));
 
                 if (route->protocol == NL_PROXY_TCP) {
-                    /* 完成反代：纯字节透传（TCP 语义），不构造 HTTP 请求行。 */
+                    /* 完成反代：纯字节透传（TCP 语义），不构造 HTTP 请求行。
+                     * 响应方向：上游回的是原始字节而非 HTTP 响应，裸字节直达
+                     * HTTP 客户端会触发 HTTP/0.9 拒收——首个数据块前补一个最小
+                     * HTTP 响应头（Connection: close，上游 EOF 即响应结束，
+                     * TCP 流无长度信息），其后字节原样转发（与 Linux/macOS 一致）。 */
                     int sent = send(up_sock, buffer, (int)received, 0);
                     if (sent <= 0) {
                         free(proxy_buf);
@@ -5075,8 +5092,14 @@ static void nl_handle_client(nl_web_server_t* server, SOCKET client) {
                         closesocket(client);
                         return;
                     }
+                    static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                    int hdr_sent = 0;
                     int n;
                     while ((n = recv(up_sock, proxy_buf, 65536, 0)) > 0) {
+                        if (!hdr_sent) {
+                            if (send(client, th, (int)(sizeof(th) - 1), 0) <= 0) break;
+                            hdr_sent = 1;
+                        }
                         if (send(client, proxy_buf, n, 0) <= 0) break;
                     }
                     free(proxy_buf);

@@ -15,6 +15,8 @@
 
 /* netleaf_module.h 中的扩展查函数（避免公共头互相包含） */
 extern void* nl_extension_get_func_by_id(const char* ext_id, const char* func_name);
+extern int nl_extension_is_loaded(const char* library_id);
+extern int nl_extension_auto_load(void);
 
 /* ---------------- 小工具 ---------------- */
 
@@ -898,6 +900,11 @@ static void* px_ext_fn(const char* name) {
 
 int nl_px_tls_contract_get(nl_px_tls_api* api) {
     if (g_tls_state == 0) {
+        /* 宿主可能只调了 web API（nl_web_create/start）而未调 nl_modules_init，
+         * 扩展从未加载 → 契约必然失败、HTTPS 上游恒 502。首次探测前先做一次
+         * 幂等自动加载（重复注册有去重，dlopen 同库返回同句柄），加载失败
+         * 则维持原语义：按未加载报缺能力。 */
+        if (!nl_extension_is_loaded("https")) (void)nl_extension_auto_load();
         memset(&g_tls_api, 0, sizeof(g_tls_api));
         /* ISO C 禁止 void*→函数指针直接强转（-Wpedantic）：经 union 转换
          * （GCC/Clang 实现定义行为，无告警） */

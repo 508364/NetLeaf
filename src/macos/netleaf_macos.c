@@ -1976,6 +1976,7 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PR_ST_DRAIN   0x08   // 第204轮：请求 body 消费阶段（收完按 KA 复用/关闭）
 #define PR_ST_WS      0x10   // 第206轮：WS 帧阶段（101 已切换；kqueue 无 pr_phase，
                              // 用空闲状态位标记，脱离 HTTP 状态机，EOF/错误直接关）
+#define PR_ST_TCP_HDR 0x20   // TCP 裸透传路由：HTTP 响应包装头已发（首块前补一次）
 #define PR_ST_TLS     0x40   // HTTPS 上游：已移交隧道线程，引擎不再投递/关闭其 fd
 #define PR_ST_ACTIVE  0x80   // 该槽活跃
 #define PR_PROXY_BUF_SZ 65536
@@ -3590,7 +3591,22 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     continue;
                 }
             }
-            int rc = pr_pump_once(eng, idx, ufd, cfd, eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, 1);
+            /* TCP 裸透传路由（分发时 up_key 置空是其标记；HTTPS 也置空，但已
+             * 移交隧道线程、引擎收不到其上游事件）：上游回的是原始字节而非
+             * HTTP 响应，喂给 framing 解析器会被当非法响应回 502、裸字节直
+             * 达客户端则触发 HTTP/0.9 拒收。首个数据块前补一个最小 HTTP 响应
+             * 头（Connection: close，上游 EOF 即响应结束——TCP 流无长度信息），
+             * 其后字节原样转发。 */
+            int is_tcp_up = eng->pr_up_key[idx] && eng->pr_up_key[idx][0] == '\0';
+            if (is_tcp_up && !(eng->pr_state[idx] & PR_ST_TCP_HDR)) {
+                static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                int fl = fcntl(cfd, F_GETFL, 0);   /* 临时阻塞发头，同上游首包手法 */
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+                (void)send(cfd, th, sizeof(th) - 1, 0);
+                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                eng->pr_state[idx] |= PR_ST_TCP_HDR;
+            }
+            int rc = pr_pump_once(eng, idx, ufd, cfd, eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, is_tcp_up ? 0 : 1);
             if (rc == 0 || rc < 0) {
                 // 第204轮缺陷3：上游 EOF / 错误 → 统一收口，两端 fd 一并释放
                 eng->pr_state[idx] |= PR_ST_UP_EOF;

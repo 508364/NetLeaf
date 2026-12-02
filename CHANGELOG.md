@@ -2,6 +2,19 @@
 
 ## v3.1.0-RC1（2026-12-01）
 
+### 跨协议反代可用性修复（h2c body 丢失 / HTTPS 上游 502 / TCP 裸透传）
+
+**症状与根因**：
+
+- **h2c 响应 body 丢失**：h2c 会话响应 200 但 0 字节，客户端报 `Invalid HTTP header field: name: [Content-Type]`。根因是 HPACK 编码器 `hpack_encode_header()` 不将头名小写化，编码出的 `Content-Type` 违反 RFC 7540 §8.2「头名必须小写」，客户端拒收 HEADERS 帧。修复在编码入口统一小写化（同时保证静态表匹配与动态表编解码两端一致）
+- **h2c upgrade 升级后断连**：`Upgrade: h2c` 握手已回 101，客户端随即收到断连（curl 56）。根因是升级路径把 HTTP/1.1 升级请求原文灌入会话输入缓冲，而预流（preface）读取优先消费该缓冲，拿请求开头比对 magic 必然失败。修复为升级路径不灌入 `initial`（由 `seed_upgrade` 单独消费），prior-knowledge 路径保持原样
+- **HTTPS 上游 502**：`/ssl` 反代回 502，日志报「缺少 nlh_tls_conn_wrap」。根因是 TLS 契约 `nl_px_tls_contract_get()` 首次探测时 https 扩展尚未加载（宿主只调了 web API、未调 `nl_modules_init()`）。修复为契约探测前自动加载扩展（`nl_extension_is_loaded` 判定 + `nl_extension_auto_load()`，扩展注册本身有去重、dlopen 幂等）
+- **TCP 裸透传被客户端拒收**：H1 客户端经 `/tcp` 收到 TCP 上游裸字节，curl 报 `HTTP/0.9` 拒收。修复为三平台在 TCP 路由首个上游数据块前包装 `HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n`（TCP 流无长度字段，以 EOF 定界），用 `PR_ST_TCP_HDR(0x20)` 位记录已发、后续裸转发并跳过 framing 解析器
+
+**改动范围**：共享层 `src/http/netleaf_http_common.c`（HPACK 小写化）、`src/common/nl_proxy_core.c`（契约探测自动加载）、`src/common/nl_px_h2.c`（升级路径缓冲），平台层 `src/linux/netleaf_linux.c`、`src/macos/netleaf_macos.c`、`src/windows/netleaf_windows.c`（TCP 包装；Linux 另将 h2c upgrade 检查提升至头收齐处覆盖全部路由，与 macOS/Windows 对齐）。
+
+**验证**：构建 0 警告 0 错误，ctest **12/12 通过**；实测 H1/h2c prior-knowledge/h2c upgrade × 静态/TCP/HTTPS 共 8 场景全部 200 且 body 完整。
+
 ### 反代引擎归池僵尸事件修复（P0：上游断开后引擎忙等瘫痪）
 
 **症状**：反代上游连接归池后上游主动断开，引擎线程 CPU 63%+ 忙等，新连接 accept 饿死（curl 000），后续请求全部失败；复现路径「上游 keep-alive 响应 → 归池 → 上游断开」。

@@ -305,6 +305,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.0-RC1（2026-12-01）
 
+- **跨协议反代可用性修复**：h2c 响应 body 丢失（HPACK 编码头名未小写化，违反 RFC 7540 §8.2 被客户端拒收）、h2c upgrade 升级握手回 101 后断连（升级请求原文误入预流读取缓冲）、HTTPS 上游 502（TLS 契约探测时 https 扩展未加载）、TCP 透传裸字节被 curl 按 HTTP/0.9 拒收（三平台改为首个上游数据块前包装 `HTTP/1.1 200` 头、EOF 定界）
 - **反代引擎归池僵尸事件修复（P0）**：上游断开后归池 fd 仍留在 epoll 集，EPOLLRDHUP 水平触发导致引擎忙等瘫痪（accept 饿死、新连接 000）。归池前补 `epoll_ctl(DEL)`；事件 data 编码升级 `fd<<32|idx`，`state=0` 兜底可回收漏摘 fd。Linux 独有路径（macOS 有 `EV_DELETE`、Windows 走 IOCP）
 - **IPC endpoint 超长拒绝**：`nl_ipc_create` 超长 endpoint 三平台一致报错返回 NULL，关闭「unix socket `sun_path` 108 字节静默截断导致连错路径」遗留项；顺带修复 macOS `parse_endpoint` 按 512 拷入 `host[256]` 的栈溢出；Linux `endpoint` 缓冲 512 → 108（单实例 -77.7%）。新增边界回归测试，ctest 12/12
 - **TCP 引擎优化**：engine 三平台 accept 补关 Nagle（`set_tcp_nodelay`，消除小响应约 40ms 粘连延迟——legacy 已修而 engine 漏设）；Linux 引擎 `accept4` 合并 accept+2×fcntl；请求头单遍评估 `nl_px_req_eval()`（原每请求 3 次全头行扫描 → 1 次）；`nl_px_find_hdr_end()` 用 memchr/SIMD 定位头终止符；`pr_conn_close` 去掉冗余 `epoll_ctl(DEL)`（close 自动摘除）；`PR_ST_EPOUT` 标志位让 keep-alive 只在真挂过 EPOLLOUT 时才 MOD。bench 场景 A：legacy 18420 QPS（+2.8%）
