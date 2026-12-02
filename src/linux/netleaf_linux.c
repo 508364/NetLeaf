@@ -2586,7 +2586,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 //   bit0 = 方向：0 等待上游可读（C->U 已读完请求），1 等待上游可写（U->C 在写响应）
 //   bit1 = 上游 EOF 已发生
 //   bit7 = 该 ring 槽活跃
-// 事件流：epoll data.u32 = idx；查 state[idx] 驱动读/写；EAGAIN 不切方向；
+// 事件流：epoll data.u64 = fd<<32 | idx | 方向位（见 pr_ev_pack）；查 state[idx] 驱动读/写；EAGAIN 不切方向；
 //         EOF 或写满后 close 双 fd + epoll_ctl DEL + 归还 free 栈。
 
 #define PR_ST_DIR_W     0x01  // 切方向（bit0）
@@ -2691,7 +2691,7 @@ static void pr_free_slot(nl_web_engine_t* eng, int idx) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN;
-        ev.data.u32 = 0xFFFFFFFFu;   // 哨兵：listen fd（与注册处一致）
+        ev.data.u64 = 0xFFFFFFFFu;   // 哨兵：listen fd（与注册处一致；高32位=0）
         if (epoll_ctl(eng->epfd, EPOLL_CTL_ADD, eng->sock, &ev) == 0)
             eng->ring_full = 0;
     }
@@ -2976,15 +2976,22 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
     return -1;
 }
 
+// 事件 data 编码（u64，值语义与端序无关）：低32位 = idx | 方向标志，
+// 高32位 = 注册时的 fd。state=0 兜底路径据高32位回收漏摘的僵尸 fd。
+static uint64_t pr_ev_pack(int idx, int is_up, int fd) {
+    return ((uint64_t)(uint32_t)fd << 32) |
+           (((uint32_t)idx & 0x3FFFFFFFu) | (is_up ? 0x40000000u : 0u));
+}
+
 // 把 proxy 连接注册进 epoll：客户端 + 上游双 fd，EAGAIN 自动 re-attach
 static void pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN | EPOLLRDHUP;
-    ev.data.u32 = (uint32_t)idx;
+    ev.data.u64 = pr_ev_pack(idx, 0, cfd);
     epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &ev);
     if (ufd > 0) {
-        ev.data.u32 = (uint32_t)idx | 0x40000000u;  // 高位 0x40000000 标记"上游侧"
+        ev.data.u64 = pr_ev_pack(idx, 1, ufd);  // 低32位 0x40000000 标记"上游侧"
         epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &ev);
     }
 }
@@ -3084,7 +3091,7 @@ static int pr_flush_local_out(nl_web_engine_t* eng, int idx) {
                 struct epoll_event ouv;
                 memset(&ouv, 0, sizeof(ouv));
                 ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-                ouv.data.u32 = (uint32_t)idx;
+                ouv.data.u64 = pr_ev_pack(idx, 0, cfd);
                 epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
                 eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
                 return 0;
@@ -3173,7 +3180,7 @@ static void pr_conn_keep(nl_web_engine_t* eng, int idx) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN | EPOLLRDHUP;
-        ev.data.u32 = (uint32_t)idx;
+        ev.data.u64 = pr_ev_pack(idx, 0, cfd);
         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev);
     }
 }
@@ -3188,7 +3195,7 @@ static int pr_conn_finish(nl_web_engine_t* eng, int idx) {
             struct epoll_event ev;
             memset(&ev, 0, sizeof(ev));
             ev.events = EPOLLIN | EPOLLRDHUP;   /* 摘 EPOLLOUT 防可写事件风暴 */
-            ev.data.u32 = (uint32_t)idx;
+            ev.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
             epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ev);
             eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
         }
@@ -3288,7 +3295,7 @@ static int pr_body_next_chunk(nl_web_engine_t* eng, int idx) {
                     struct epoll_event ouv;
                     memset(&ouv, 0, sizeof(ouv));
                     ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-                    ouv.data.u32 = (uint32_t)idx;
+                    ouv.data.u64 = pr_ev_pack(idx, 0, cfd);
                     epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
                     eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
                     return 0;   // 有剩余，等 EPOLLOUT
@@ -3577,7 +3584,7 @@ static int pr_ws_send_impl(nl_web_engine_t* eng, int idx,
         struct epoll_event ouv;
         memset(&ouv, 0, sizeof(ouv));
         ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-        ouv.data.u32 = (uint32_t)idx;
+        ouv.data.u64 = pr_ev_pack(idx, 0, cfd);
         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ouv);
         eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
     }
@@ -3866,7 +3873,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             struct epoll_event uev;
             memset(&uev, 0, sizeof(uev));
             uev.events = EPOLLIN | EPOLLRDHUP;
-            uev.data.u32 = (uint32_t)idx | 0x40000000u;   /* 高位=上游侧 */
+            uev.data.u64 = pr_ev_pack(idx, 1, ufd);   /* 低32位 0x40000000=上游侧 */
             epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
             return;
         }
@@ -4028,7 +4035,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                         struct epoll_event ouv;
                         memset(&ouv, 0, sizeof(ouv));
                         ouv.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-                        ouv.data.u32 = (uint32_t)idx;
+                        ouv.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
                         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ouv);
                         eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
                         return;
@@ -4169,7 +4176,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         struct epoll_event uev;
         memset(&uev, 0, sizeof(uev));
         uev.events = EPOLLIN | EPOLLRDHUP;
-        uev.data.u32 = (uint32_t)idx | 0x40000000u;
+        uev.data.u64 = pr_ev_pack(idx, 1, ufd);
         epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
         /* |= 保留 PR_ST_KA：proxy 响应完成点要据此判定客户端连接能否复用 */
         eng->pr_state[idx] |= PR_ST_DIR_W;
@@ -4249,10 +4256,10 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
-    ev.data.u32 = 0xFFFFFFFFu;  // 哨兵：listen fd
+    ev.data.u64 = 0xFFFFFFFFu;  // 哨兵：listen fd（高32位=0）
     epoll_ctl(eng->epfd, EPOLL_CTL_ADD, listen_fd, &ev);
     if (eng->wake_pipe[0] >= 0) {
-        ev.data.u32 = 0xFFFFFFFEu;   // 哨兵：隧道完成唤醒管道
+        ev.data.u64 = 0xFFFFFFFEu;   // 哨兵：隧道完成唤醒管道（高32位=0）
         epoll_ctl(eng->epfd, EPOLL_CTL_ADD, eng->wake_pipe[0], &ev);
     }
 
@@ -4397,8 +4404,9 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     int reused = 0;
                     for (int si = 0; si < eng->cap; si++) {
                         if (!eng->pr_state[si]) continue;
-                        int sfd = is_up ? eng->pr_fd_upstream[si] : eng->pr_fd_client[si];
-                        if (sfd == ev_zfd) { reused = 1; break; }
+                        /* 双字段都查：旧 fd 号码可能被新连接用作客户端或上游任一侧 */
+                        if (eng->pr_fd_client[si] == ev_zfd ||
+                            eng->pr_fd_upstream[si] == ev_zfd) { reused = 1; break; }
                     }
                     if (!reused && epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ev_zfd, NULL) == 0)
                         close(ev_zfd);
@@ -4447,7 +4455,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                             struct epoll_event ouv;
                             memset(&ouv, 0, sizeof(ouv));
                             ouv.events = EPOLLIN | EPOLLRDHUP;
-                            ouv.data.u32 = (uint32_t)idx;
+                            ouv.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
                             epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ouv);
                             eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
                         }
@@ -4536,7 +4544,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                         struct epoll_event rvev;
                         memset(&rvev, 0, sizeof(rvev));
                         rvev.events = EPOLLIN | EPOLLRDHUP;
-                        rvev.data.u32 = (uint32_t)idx;
+                        rvev.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
                         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &rvev);
                         eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;   /* 第211轮 */
                         // 排空后立即做完成判定：按状态机决定客户端连接复用/关闭
@@ -4661,7 +4669,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 struct epoll_event wev;
                 memset(&wev, 0, sizeof(wev));
                 wev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-                wev.data.u32 = (uint32_t)idx;   // 客户端侧（高位 0x40000000 为 0）
+                wev.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);   // 客户端侧（低32位 0x40000000 为 0）
                 epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &wev);
                 eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
             }
