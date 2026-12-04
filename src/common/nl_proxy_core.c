@@ -843,6 +843,22 @@ int nl_px_parse_method(const char* method_str) {
     return NL_METHOD_GET;
 }
 
+/* nl_http_method_t → 方法名（日志用；未知值返回 "UNKNOWN"）。 */
+const char* nl_px_method_name(int method) {
+    switch (method) {
+        case NL_METHOD_GET:     return "GET";
+        case NL_METHOD_POST:    return "POST";
+        case NL_METHOD_PUT:     return "PUT";
+        case NL_METHOD_DELETE:  return "DELETE";
+        case NL_METHOD_PATCH:   return "PATCH";
+        case NL_METHOD_HEAD:    return "HEAD";
+        case NL_METHOD_OPTIONS: return "OPTIONS";
+        case NL_METHOD_TRACE:   return "TRACE";
+        case NL_METHOD_CONNECT: return "CONNECT";
+        default:                return "UNKNOWN";
+    }
+}
+
 /* TRACE 回显响应头（200 + message/http，RFC 9110 §9.3.1）。 */
 int nl_px_trace_header(char* out, size_t cap, int ka, int raw_len) {
     if (!out || cap < 64 || raw_len < 0) return -1;

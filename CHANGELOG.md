@@ -1,5 +1,23 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/04-4a（2026-12-04）
+
+### 日志覆盖面扩展与停止竞态根治
+
+**症状**：nl_server 与 web 引擎对正常请求、垃圾请求、半开连接三类流量全部零日志——出问题时无从追溯；正常 `Server stopped` 前总伴随一条 `accept() failed: Bad file descriptor` ERROR，让正常关机看似出错。
+
+**根因**：请求处理路径没有访问日志/警报埋点；停止流程先 `close(listen fd)` 再 `pthread_join(listener)`，监听线程阻塞在 accept() 时拿已关闭 fd 返回 EBADF 被当 ERROR 弹出——停止流程的良性竞态。
+
+**改动**：
+
+- **停止竞态根治（Linux/macOS）**：`nl_server_stop` 改为先 join 监听线程再关 listen fd。`running=0` 后监听线程最多一个 epoll_wait 超时（100ms）/ kevent 超时（1s）即退出，join 有界；Windows 本就先 join 后 closesocket，无需改
+- **共享层**（`src/common/nl_filesrv.c`、`nl_proxy_core.c`）：新增对端地址格式化 `nl_filesrv_peer_str()`（getpeername+inet_ntop）与方法名 `nl_px_method_name()`；`nl_filesrv_send_error()` 入口统一打 WARN（状态码+原因+对端），一处覆盖三平台 × nl_server/引擎全部错误响应（400/403/404/500/502）
+- **nl_server 双路径（legacy + worker 池）**：正常请求 INFO（方法/路径/状态码/响应字节/对端）；垃圾请求 WARN（400 + 首行预览 + 对端）；半开连接 WARN（请求未收齐字节数 + 对端）；空连接 WARN（连上即断）；正常 keep-alive 结束静默。legacy 路径 hangup 分支先读干数据再按解析结果分类；空闲表增 `seen` 字段、worker 增 `served` 标志区分"已处置"与"从未收到请求"
+- **web 引擎**：路由分发点 INFO（方法/路径/对端/路由类型）+ 已见标记（Linux 用 `PR_ST_SEEN(0x10)` 位并在 keep-alive 复位时保留，macOS/Windows 状态位 8 个全占改用独立 `pr_seen` 数组）；关闭点按"缓冲有残留→半开 / 未见完整请求→空连接 / 正常结束→静默"三分
+- **三平台同步**：Linux 实测验证，macOS/Windows 按同构代码修改并自查（共享层改动天然生效）
+
+**验证**：构建 0 警告 0 错误，ctest **12/12 通过**。实测 nl_server legacy/worker 双路径与 web 引擎的正常 INFO、垃圾 WARN、半开 WARN、空连接 WARN 全部按预期输出，正常 keep-alive 关闭无日志，正常停止无 `accept() failed` ERROR。
+
 ## v3.1.0-RC1（2026-12-01）
 
 ### 跨协议反代可用性修复（h2c body 丢失 / HTTPS 上游 502 / TCP 裸透传）

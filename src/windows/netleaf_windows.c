@@ -72,6 +72,7 @@ typedef struct nl_server_conn {
     size_t len;             // 当前累积长度（每次请求处理后清零）
     size_t cap;             // 缓冲容量（不足时倍增）
     ULONGLONG last_active;  // GetTickCount64，空闲扫描基准
+    int served;             // 已服务过至少一个完整请求（关闭时空连接警报判定）
 } nl_server_conn_t;
 
 struct nl_server {
@@ -345,6 +346,7 @@ static void nl_server_conn_release_locked(nl_server_t* server, int idx) {
     nl_server_conn_close_locked(c);
     c->state = NL_CONN_FREE;
     c->len = 0;
+    c->served = 0;
     // 惰性接收缓冲：连接关闭即回收，槽位回到 cap=0；下次 post_recv 会按需重新分配。
     // 释放安全：每槽位同一时刻至多一个 pending WSARecv，进入本函数时该 recv 已完成，
     // 内核不再引用 c->buf（fail 路径无 pending I/O；完成路径即该 recv 的完成事件）。
@@ -418,6 +420,17 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
     int close_conn = 0;
     if (!ok || bytes_xfer == 0) {
         close_conn = 1;   // 传输错误或对端优雅关闭
+        /* 关闭原因日志：缓冲有残留 = 请求没收齐（对端 FIN/传输错误）
+         * → 半开警报；从未服务过请求 → 空连接警报；正常结束静默。 */
+        if (c->len > 0) {
+            char peer[64];
+            nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
+                   c->len, nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+        } else if (!c->served) {
+            char peer[64];
+            nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
+                   nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+        }
     } else {
         c->len += (size_t)bytes_xfer;   // 数据已由 WSARecv 直写入 c->buf
         if (server->handler) {
@@ -431,7 +444,19 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
                 /* 未收齐：保留 c->len 等下一次 WSARecv 追加（半截不再立即响应，
                  * 空闲由 nl_server_idle_scan 兜底回收）。 */
             } else if (prc == NL_PARSE_BAD) {
-                /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200 */
+                /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200。
+                 * 垃圾请求警报：状态码 + 对端 + 首行预览（截 64B，控制字符转 '.'）。 */
+                char peer[64];
+                char preview[65];
+                size_t pv = c->len < 64 ? c->len : 64;
+                for (size_t pi = 0; pi < pv; pi++) {
+                    unsigned char uc = (unsigned char)c->buf[pi];
+                    preview[pi] = (uc >= 0x20 && uc < 0x7f) ? (char)uc : '.';
+                }
+                preview[pv] = '\0';
+                nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
+                       c->len, preview,
+                       nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
                 const char* bad =
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
                     "Connection: close\r\n\r\n";
@@ -442,6 +467,19 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
             char* response = NULL;
             size_t response_len = 0;
             server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+
+            /* 正常请求访问日志：方法 路径 状态码 响应字节 对端
+             * （状态码取自响应首行 "HTTP/1.1 NNN"，非 HTTP 响应记 0） */
+            {
+                int status = 0;
+                if (response && response_len >= 12 && memcmp(response, "HTTP/", 5) == 0)
+                    status = atoi(response + 9);
+                char peer[64];
+                nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
+                       nl_px_method_name((int)method), path, status, response_len,
+                       nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+            }
+            c->served = 1;
 
             // BUG-002: 契约要求 *response 必须堆分配（malloc/calloc/realloc）。
             // 服务端在此处 free(response)：若 handler 传字符串字面量/静态数组
@@ -495,6 +533,7 @@ static void nl_server_on_accept(nl_server_t* server) {
                     nl_server_conn_t* c = &server->conns[i];
                     c->fd = new_client;
                     c->len = 0;
+                    c->served = 0;
                     c->last_active = GetTickCount64();
                     c->state = NL_CONN_ACTIVE;
                     server->conn_count++;
@@ -2205,6 +2244,8 @@ struct nl_web_server {
     // ---- P6/P7 能力对齐（Windows IOCP 引擎）----
     int64_t *pr_last_active_ms; // [idx] -> 最近活跃毫秒（GetTickCount64 时钟，P7 空闲扫描）
     int64_t *pr_req_drain;     // [idx] -> 第204轮：请求 body 待消费余量（DRAIN 阶段递减）
+    uint8_t *pr_seen;          // [idx] -> 已收到过完整请求（状态位 8 个全占，另置数组；
+                               //           关闭时区分"空连接" vs 正常 keep-alive 结束）
     DWORD   *pr_conn_id;        // [idx] -> slot 连接代号（slot 复用竞态防护）
     DWORD    pr_conn_id_next;   // 连接代号单调递增计数（从 1 起）
     CRITICAL_SECTION pr_loop_cs; // IOCP 完成处理临界区（P6 多消费线程串行化）
@@ -2415,6 +2456,7 @@ static void pr_free_slot(nl_web_server_t* s, int idx) {
     s->pr_route_idx[idx]   = -1;
     if (s->pr_hdr_len) s->pr_hdr_len[idx] = 0;
     if (s->pr_remain)  s->pr_remain[idx]  = 0;
+    if (s->pr_seen)    s->pr_seen[idx]    = 0;   /* 槽位归还即清，下次连接从"未见"开始 */
     if (s->pr_up) nl_px_upstate_reset(&s->pr_up[idx]);
     if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = 0;
     if (s->pr_req_drain) s->pr_req_drain[idx] = 0;   // 第204轮
@@ -2766,6 +2808,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
     s->pr_conn_id        = (DWORD*)calloc((size_t)cap, sizeof(DWORD));
     s->pr_req_drain      = (int64_t*)calloc((size_t)cap, sizeof(int64_t));   // 第204轮
+    s->pr_seen           = (uint8_t*)calloc((size_t)cap, 1);   // 日志：完整请求已见标记
     for (int i = 0; i < cap; i++) {
         s->pr_fd_client[i]   = INVALID_SOCKET;
         s->pr_fd_upstream[i] = 0;
@@ -2780,7 +2823,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         !s->pr_hdr_len || !s->pr_remain || !s->pr_free ||
         !s->pr_up || !s->pr_up_key ||
         !s->pr_up_pend || !s->pr_up_pend_len || !s->pr_up_req_len ||
-        !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain) {
+        !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain || !s->pr_seen) {
         goto cleanup_fail;
     }
     // 初始化上游 keep-alive 连接池（公共层实现；全局空闲 256，单 key 8，空闲 30s 回收）
@@ -2929,6 +2972,7 @@ cleanup_fail:
     free(s->pr_last_active_ms); s->pr_last_active_ms = NULL;  // P7
     free(s->pr_conn_id);        s->pr_conn_id        = NULL;  // slot 复用竞态防护
     free(s->pr_req_drain);      s->pr_req_drain      = NULL;  // 第204轮
+    free(s->pr_seen);           s->pr_seen           = NULL;
     s->pr_cap = s->pr_count = 0;
     // P6: 释放完成处理临界区（与引擎入口 InitializeCriticalSection 配对；
     // 重复 start/stop 每次引擎启动重新初始化，不泄漏）
@@ -3487,6 +3531,18 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
             int nread = (int)bytes_trans;
             if (nread <= 0) {
                 // 客户端 EOF / 错误
+                /* 关闭原因日志：半截请求（缓冲有残留）→ 半开警报；
+                 * 从未收到完整请求 → 空连接警报；正常 keep-alive 结束不打。 */
+                if (s->pr_hdr_len && s->pr_hdr_len[idx] > 0) {
+                    char peer[64];
+                    nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%d B)已丢弃 <- %s",
+                           s->pr_hdr_len[idx],
+                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)));
+                } else if (!(s->pr_seen && s->pr_seen[idx])) {
+                    char peer[64];
+                    nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
+                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)));
+                }
                 if (s->pr_fd_upstream[idx] > 0) { closesocket(s->pr_fd_upstream[idx]); s->pr_fd_upstream[idx] = 0; }
                 closesocket(cfd); s->pr_fd_client[idx] = INVALID_SOCKET;
                 pr_free_slot(s, idx);
@@ -3875,6 +3931,18 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 }
 
                 // ---------- 完整混合路由分发 ----------
+                /* 正常请求访问日志：请求头已收齐、即将分发（状态码在响应完成处无统一
+                 * 出口，此处记录方法/路径/对端/路由类型即满足可追溯）。seen 标记供
+                 * 关闭时区分"空连接"与"正常 keep-alive 结束"。 */
+                {
+                    char peer[64];
+                    nl_log(NL_LOG_INFO, "%s %s <- %s (route %d)",
+                           method, path,
+                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)),
+                           r->type);
+                }
+                if (s->pr_seen) s->pr_seen[idx] = 1;
+
                 if (r->type != NL_ROUTE_TYPE_PROXY) {
                     // 第205轮：TRACE 回显已构造 —— 同步发送后按状态机收口
                     if (trace_buf) {
@@ -5424,6 +5492,7 @@ void nl_web_destroy(nl_web_server_t* server) {
     free(server->pr_up_req_len);  server->pr_up_req_len  = NULL;
     free(server->pr_last_active_ms); server->pr_last_active_ms = NULL;  // P7 兜底（引擎正常退出时已 free+置 NULL）
     free(server->pr_conn_id);        server->pr_conn_id        = NULL;  // slot 复用竞态防护 兜底
+    free(server->pr_seen);           server->pr_seen           = NULL;
     if (server->up_pool) { nl_px_pool_destroy(server->up_pool); free(server->up_pool); server->up_pool = NULL; }
     free(server);
 }
@@ -5730,6 +5799,7 @@ void nl_web_stop(nl_web_server_t* server) {
         free(server->pr_up_pend_len); server->pr_up_pend_len = NULL;
         free(server->pr_last_active_ms); server->pr_last_active_ms = NULL;  // P7 兜底
         free(server->pr_conn_id);        server->pr_conn_id        = NULL;  // slot 复用竞态防护 兜底
+        free(server->pr_seen);           server->pr_seen           = NULL;
         free(server->pr_iocp_cw_ctx); server->pr_iocp_cw_ctx = NULL;
         server->pr_cap = server->pr_count = 0;
     }

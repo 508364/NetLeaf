@@ -38,6 +38,12 @@ int nl_filesrv_send_response(intptr_t fd, const char* content_type,
 /* 发送错误页（HTML，Content-Length 与三平台旧实现保持一致）。恒返回 0。 */
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);
 
+/*
+ * 对端地址格式化为 "ip:port" 写入 buf（日志上下文用）。
+ * 对端不可用时写 "?"。返回 buf（绝不为 NULL）。
+ */
+const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap);
+
 /* 418 彩蛋页。恒返回 0。 */
 int nl_filesrv_send_teapot(intptr_t fd);
 

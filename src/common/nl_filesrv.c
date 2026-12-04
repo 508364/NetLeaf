@@ -10,6 +10,7 @@
 #endif
 
 #include "nl_filesrv.h"
+#include "netleaf.h"   /* nl_log / nl_log_level_t */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,11 +19,39 @@
 
 #if defined(_WIN32)
     #include <winsock2.h>
+    #include <ws2tcpip.h>
     #define NLFS_SOCK(fd) ((SOCKET)(uintptr_t)(fd))
 #else
     #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
     #define NLFS_SOCK(fd) ((int)(fd))
 #endif
+
+/* 对端地址格式化 "ip:port"（日志上下文用）。
+ * 失败（对端已断开/非法 fd）写 "?"，绝不返回 NULL。 */
+const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap) {
+    if (!buf || cap == 0) return "?";
+    buf[0] = '\0';
+    struct sockaddr_in sa;
+#if defined(_WIN32)
+    int salen = (int)sizeof(sa);
+#else
+    socklen_t salen = (socklen_t)sizeof(sa);
+#endif
+    if (getpeername(NLFS_SOCK(fd), (struct sockaddr*)&sa, &salen) != 0 ||
+        salen < (int)sizeof(sa)) {
+        snprintf(buf, cap, "?");
+        return buf;
+    }
+    char ip[INET_ADDRSTRLEN] = {0};
+    if (!inet_ntop(AF_INET, &sa.sin_addr, ip, (socklen_t)sizeof(ip))) {
+        snprintf(buf, cap, "?");
+        return buf;
+    }
+    snprintf(buf, cap, "%s:%u", ip, (unsigned)ntohs(sa.sin_port));
+    return buf;
+}
 
 void nl_filesrv_ext(const char* filename, char* ext, size_t cap) {
     if (!filename || !ext || cap == 0) return;
@@ -137,6 +166,12 @@ int nl_filesrv_send_response(intptr_t fd, const char* content_type,
 }
 
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
+    /* 异常请求统一警报（一处覆盖三平台 × nl_server/引擎全部错误响应路径）：
+     * 状态码 + 原因 + 对端地址，正常响应不打（访问日志另行 INFO）。 */
+    char peer[64];
+    nl_log(NL_LOG_WARN, "HTTP %d %s <- %s",
+           status_code, message ? message : "?", nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+
     char body[1024];
     int body_len = snprintf(body, sizeof(body),
                             "<html><body><h1>%d %s</h1></body></html>",

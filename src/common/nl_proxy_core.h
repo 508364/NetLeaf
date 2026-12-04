@@ -178,6 +178,9 @@ int nl_px_build_body_head(char* out, size_t cap, const char* content_type,
  * 与原三平台 if 链逐字一致：方法区分大小写，未知/NULL 返回 NL_METHOD_GET。 */
 int nl_px_parse_method(const char* method_str);
 
+/* nl_http_method_t → 方法名字符串（日志用；未知值返回 "UNKNOWN"） */
+const char* nl_px_method_name(int method);
+
 /* 构造 TRACE 回显响应头（200 + Content-Type: message/http + CL + Connection，
  * RFC 9110 §9.3.1）。写入 out（调用方给 >=256 字节），返回写入字节数；
  * 参数非法或容量不足返回 -1（调用方回 500）。 */
