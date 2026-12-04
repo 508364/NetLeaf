@@ -458,18 +458,8 @@ static void* listener_thread(void* arg) {
                              * 对端随后 FIN 时由 n==0 分支按"半开连接"警报 */
                         } else if (prc == NL_PARSE_BAD) {
                             /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200。
-                             * 垃圾请求警报：状态码 + 对端 + 首行预览（截 64B，控制字符转 '.'）。 */
-                            char peer[64];
-                            char preview[65];
-                            size_t pv = nl_buffer_size(req) < 64 ? nl_buffer_size(req) : 64;
-                            for (size_t pi = 0; pi < pv; pi++) {
-                                unsigned char c = (unsigned char)req->data[pi];
-                                preview[pi] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
-                            }
-                            preview[pv] = '\0';
-                            nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
-                                   nl_buffer_size(req), preview,
-                                   nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+                             * 垃圾请求警报由共享层统一出口打（状态码 + 预览 + 对端）。 */
+                            nl_filesrv_log_bad_request(fd, req->data, nl_buffer_size(req));
                             const char* bad =
                                 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
                                 "Connection: close\r\n\r\n";
@@ -483,17 +473,8 @@ static void* listener_thread(void* arg) {
 
                         server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
 
-                        /* 正常请求访问日志：方法 路径 状态码 响应字节 对端
-                         * （状态码取自响应首行 "HTTP/1.1 NNN"，非 HTTP 响应记 0） */
-                        {
-                            int status = 0;
-                            if (response && response_len >= 12 && memcmp(response, "HTTP/", 5) == 0)
-                                status = atoi(response + 9);
-                            char peer[64];
-                            nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
-                                   nl_px_method_name((int)method), path, status, response_len,
-                                   nl_filesrv_peer_str(fd, peer, sizeof(peer)));
-                        }
+                        /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
+                        nl_filesrv_log_request(fd, (int)method, path, response, response_len);
 
                         // BUG-002: 契约要求 *response 必须堆分配（malloc/calloc/realloc）。
                         // 服务端在此处 free(response)：若 handler 传字符串字面量/静态数组
@@ -513,15 +494,9 @@ static void* listener_thread(void* arg) {
                         // legacy 每响应即关 fd，走到此必为未完成请求的连接：
                         // 缓冲有残留 → 半开；无残留 → 空连接（连上即断，零日志盲区）。 */
                         {
-                            char peer[64];
                             size_t have = req ? nl_buffer_size(req) : 0;
-                            if (have > 0) {
-                                nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
-                                       have, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
-                            } else {
-                                nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-                                       nl_filesrv_peer_str(fd, peer, sizeof(peer)));
-                            }
+                            if (have > 0) nl_filesrv_log_half_open(fd, have);
+                            else nl_filesrv_log_empty(fd);
                         }
                         if (req) nl_buffer_clear(req);
                         close(fd);
@@ -598,18 +573,8 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
                 /* 未收齐：保留缓冲继续等（下轮 poll；30s 超时兜底，A4/A7/A8 同构） */
             } else if (prc == NL_PARSE_BAD) {
                 /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200。
-                 * 垃圾请求警报：状态码 + 对端 + 首行预览。 */
-                char peer[64];
-                char preview[65];
-                size_t pv = nl_buffer_size(req) < 64 ? nl_buffer_size(req) : 64;
-                for (size_t pi = 0; pi < pv; pi++) {
-                    unsigned char c = (unsigned char)req->data[pi];
-                    preview[pi] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
-                }
-                preview[pv] = '\0';
-                nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
-                       nl_buffer_size(req), preview,
-                       nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+                 * 垃圾请求警报由共享层统一出口打（状态码 + 预览 + 对端）。 */
+                nl_filesrv_log_bad_request(fd, req->data, nl_buffer_size(req));
                 const char* bad =
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
                     "Connection: close\r\n\r\n";
@@ -628,16 +593,8 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             size_t response_len = 0;
             server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
 
-            /* 正常请求访问日志：方法 路径 状态码 响应字节 对端 */
-            {
-                int status = 0;
-                if (response && response_len >= 12 && memcmp(response, "HTTP/", 5) == 0)
-                    status = atoi(response + 9);
-                char peer[64];
-                nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
-                       nl_px_method_name((int)method), path, status, response_len,
-                       nl_filesrv_peer_str(fd, peer, sizeof(peer)));
-            }
+            /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
+            nl_filesrv_log_request(fd, (int)method, path, response, response_len);
 
             // BUG-002: *response 必须堆分配；服务端 free(response) 前不做字面量/静态缓冲校验。
             if (response && response_len > 0) {
@@ -660,13 +617,9 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
     /* 关闭原因日志：退出时缓冲仍有数据 = 请求没收齐（对端 FIN/30s 超时）
      * → 半开警报；缓冲空且从未服务过请求 → 空连接警报；正常结束静默。 */
     if (nl_buffer_size(req) > 0) {
-        char peer[64];
-        nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
-               nl_buffer_size(req), nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+        nl_filesrv_log_half_open(fd, nl_buffer_size(req));
     } else if (!served) {
-        char peer[64];
-        nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-               nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+        nl_filesrv_log_empty(fd);
     }
 
     close(fd);
@@ -3264,13 +3217,9 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     /* 关闭原因日志：半截请求（缓冲有残留）→ 半开警报；
                      * 从未收到完整请求 → 空连接警报；正常 keep-alive 结束不打。 */
                     if (*hlen > 0) {
-                        char peer[64];
-                        nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%d B)已丢弃 <- %s",
-                               *hlen, nl_filesrv_peer_str(cfd, peer, sizeof(peer)));
+                        nl_filesrv_log_half_open(cfd, (size_t)*hlen);
                     } else if (!(eng->pr_seen && eng->pr_seen[idx])) {
-                        char peer[64];
-                        nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-                               nl_filesrv_peer_str(cfd, peer, sizeof(peer)));
+                        nl_filesrv_log_empty(cfd);
                     }
                     // 第204轮缺陷3：客户端 EOF/错误 → 统一收口，两端 fd 一并释放
                     pr_mac_conn_close(eng, idx);
@@ -3533,13 +3482,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     /* 正常请求访问日志：请求头已收齐、即将分发（状态码在响应完成处无统一
                      * 出口，此处记录方法/路径/对端/路由类型即满足可追溯）。seen 标记供
                      * 关闭时区分"空连接"与"正常 keep-alive 结束"。 */
-                    {
-                        char peer[64];
-                        nl_log(NL_LOG_INFO, "%s %s <- %s (route %d)",
-                               method, path,
-                               nl_filesrv_peer_str(cfd, peer, sizeof(peer)),
-                               r->type);
-                    }
+                    nl_filesrv_log_dispatch(cfd, method, path, r->type);
                     if (eng->pr_seen) eng->pr_seen[idx] = 1;
 
                     if (r->type != NL_ROUTE_TYPE_PROXY) {

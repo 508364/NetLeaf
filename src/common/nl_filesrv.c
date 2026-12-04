@@ -10,7 +10,8 @@
 #endif
 
 #include "nl_filesrv.h"
-#include "netleaf.h"   /* nl_log / nl_log_level_t */
+#include "netleaf.h"          /* nl_log / nl_log_level_t */
+#include "nl_proxy_core.h"    /* nl_px_method_name（访问日志方法名） */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,4 +247,50 @@ int nl_filesrv_is_teapot_day(void) {
     if (!localtime_r(&now, &tmv)) return 0;
 #endif
     return tmv.tm_mon == 3 && tmv.tm_mday == 1; /* 4 月 1 日 */
+}
+
+/* ---- 三平台同构访问日志/连接警报的统一出口（文案单点维护） ---- */
+
+void nl_filesrv_log_request(intptr_t fd, int method, const char* path,
+                            const char* resp, size_t resp_len) {
+    int status = 0;
+    if (resp && resp_len >= 12 && memcmp(resp, "HTTP/", 5) == 0)
+        status = atoi(resp + 9);
+    char peer[64];
+    nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
+           nl_px_method_name(method), path ? path : "?", status, resp_len,
+           nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+}
+
+void nl_filesrv_log_bad_request(intptr_t fd, const char* buf, size_t len) {
+    char peer[64];
+    char preview[65];
+    size_t pv = len < 64 ? len : 64;
+    for (size_t i = 0; i < pv; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        preview[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+    }
+    preview[pv] = '\0';
+    nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
+           len, preview, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+}
+
+void nl_filesrv_log_half_open(intptr_t fd, size_t bytes) {
+    char peer[64];
+    nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
+           bytes, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+}
+
+void nl_filesrv_log_empty(intptr_t fd) {
+    char peer[64];
+    nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
+           nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+}
+
+void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
+                             int route_type) {
+    char peer[64];
+    nl_log(NL_LOG_INFO, "%s %s <- %s (route %d)",
+           method ? method : "?", path ? path : "?",
+           nl_filesrv_peer_str(fd, peer, sizeof(peer)), route_type);
 }

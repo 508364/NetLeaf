@@ -18,6 +18,12 @@
 
 **验证**：构建 0 警告 0 错误，ctest **12/12 通过**。实测 nl_server legacy/worker 双路径与 web 引擎的正常 INFO、垃圾 WARN、半开 WARN、空连接 WARN 全部按预期输出，正常 keep-alive 关闭无日志，正常停止无 `accept() failed` ERROR。
 
+### 日志调用点去重（三平台样板收敛共享层）
+
+上一条新增的 5 类日志（正常请求 INFO、垃圾请求 WARN、半开 WARN、空连接 WARN、引擎分发 INFO）在三平台的 nl_server 双路径与引擎里各有同构调用点共约 25 处，每处都内联着相同的 preview 截断/状态码解析/peer 格式化样板。收敛为 `nl_filesrv.c` 中 5 个统一出口（`nl_filesrv_log_request` / `log_bad_request` / `log_half_open` / `log_empty` / `log_dispatch`），平台层调用点缩为一行，日志文案单点维护——后续调整格式只改共享层一处。保留的两处非重复文案：Linux hangup 分支的「对端先关未回400」「对端先关，未响应」是该分支独有语义（macOS/Windows 无 hangup 分类逻辑）。
+
+构建 0 警告 0 错误，ctest **12/12 通过**；三组实测输出与去重前逐行一致。
+
 ## v3.1.0-RC1（2026-12-01）
 
 ### 跨协议反代可用性修复（h2c body 丢失 / HTTPS 上游 502 / TCP 裸透传）

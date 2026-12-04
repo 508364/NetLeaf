@@ -423,13 +423,9 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
         /* 关闭原因日志：缓冲有残留 = 请求没收齐（对端 FIN/传输错误）
          * → 半开警报；从未服务过请求 → 空连接警报；正常结束静默。 */
         if (c->len > 0) {
-            char peer[64];
-            nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
-                   c->len, nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+            nl_filesrv_log_half_open((intptr_t)c->fd, c->len);
         } else if (!c->served) {
-            char peer[64];
-            nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-                   nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+            nl_filesrv_log_empty((intptr_t)c->fd);
         }
     } else {
         c->len += (size_t)bytes_xfer;   // 数据已由 WSARecv 直写入 c->buf
@@ -445,18 +441,8 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
                  * 空闲由 nl_server_idle_scan 兜底回收）。 */
             } else if (prc == NL_PARSE_BAD) {
                 /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200。
-                 * 垃圾请求警报：状态码 + 对端 + 首行预览（截 64B，控制字符转 '.'）。 */
-                char peer[64];
-                char preview[65];
-                size_t pv = c->len < 64 ? c->len : 64;
-                for (size_t pi = 0; pi < pv; pi++) {
-                    unsigned char uc = (unsigned char)c->buf[pi];
-                    preview[pi] = (uc >= 0x20 && uc < 0x7f) ? (char)uc : '.';
-                }
-                preview[pv] = '\0';
-                nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
-                       c->len, preview,
-                       nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
+                 * 垃圾请求警报由共享层统一出口打（状态码 + 预览 + 对端）。 */
+                nl_filesrv_log_bad_request((intptr_t)c->fd, c->buf, c->len);
                 const char* bad =
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
                     "Connection: close\r\n\r\n";
@@ -468,17 +454,8 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
             size_t response_len = 0;
             server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
 
-            /* 正常请求访问日志：方法 路径 状态码 响应字节 对端
-             * （状态码取自响应首行 "HTTP/1.1 NNN"，非 HTTP 响应记 0） */
-            {
-                int status = 0;
-                if (response && response_len >= 12 && memcmp(response, "HTTP/", 5) == 0)
-                    status = atoi(response + 9);
-                char peer[64];
-                nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
-                       nl_px_method_name((int)method), path, status, response_len,
-                       nl_filesrv_peer_str((intptr_t)c->fd, peer, sizeof(peer)));
-            }
+            /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
+            nl_filesrv_log_request((intptr_t)c->fd, (int)method, path, response, response_len);
             c->served = 1;
 
             // BUG-002: 契约要求 *response 必须堆分配（malloc/calloc/realloc）。
@@ -3534,14 +3511,9 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 /* 关闭原因日志：半截请求（缓冲有残留）→ 半开警报；
                  * 从未收到完整请求 → 空连接警报；正常 keep-alive 结束不打。 */
                 if (s->pr_hdr_len && s->pr_hdr_len[idx] > 0) {
-                    char peer[64];
-                    nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%d B)已丢弃 <- %s",
-                           s->pr_hdr_len[idx],
-                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)));
+                    nl_filesrv_log_half_open((intptr_t)cfd, (size_t)s->pr_hdr_len[idx]);
                 } else if (!(s->pr_seen && s->pr_seen[idx])) {
-                    char peer[64];
-                    nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)));
+                    nl_filesrv_log_empty((intptr_t)cfd);
                 }
                 if (s->pr_fd_upstream[idx] > 0) { closesocket(s->pr_fd_upstream[idx]); s->pr_fd_upstream[idx] = 0; }
                 closesocket(cfd); s->pr_fd_client[idx] = INVALID_SOCKET;
@@ -3934,13 +3906,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 /* 正常请求访问日志：请求头已收齐、即将分发（状态码在响应完成处无统一
                  * 出口，此处记录方法/路径/对端/路由类型即满足可追溯）。seen 标记供
                  * 关闭时区分"空连接"与"正常 keep-alive 结束"。 */
-                {
-                    char peer[64];
-                    nl_log(NL_LOG_INFO, "%s %s <- %s (route %d)",
-                           method, path,
-                           nl_filesrv_peer_str((intptr_t)cfd, peer, sizeof(peer)),
-                           r->type);
-                }
+                nl_filesrv_log_dispatch((intptr_t)cfd, method, path, r->type);
                 if (s->pr_seen) s->pr_seen[idx] = 1;
 
                 if (r->type != NL_ROUTE_TYPE_PROXY) {

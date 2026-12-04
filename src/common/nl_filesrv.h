@@ -50,6 +50,26 @@ int nl_filesrv_send_teapot(intptr_t fd);
 /* 4 月 1 日（本地时区）返回 1，否则 0 */
 int nl_filesrv_is_teapot_day(void);
 
+/* ---- 三平台同构访问日志/连接警报的统一出口（调用点一行，文案单点维护） ---- */
+
+/* 正常请求 INFO：方法 路径 -> 状态码, 响应字节 <- 对端
+ * （状态码取响应首行 "HTTP/1.1 NNN"，非 HTTP 响应记 0；method 为 NL_METHOD_* 枚举） */
+void nl_filesrv_log_request(intptr_t fd, int method, const char* path,
+                            const char* resp, size_t resp_len);
+
+/* 垃圾请求 WARN：400 + 首行预览（64B，控制字符转 '.'）+ 对端 */
+void nl_filesrv_log_bad_request(intptr_t fd, const char* buf, size_t len);
+
+/* 半开连接 WARN：请求未收齐字节数 + 对端 */
+void nl_filesrv_log_half_open(intptr_t fd, size_t bytes);
+
+/* 空连接 WARN：连上即断（未收到任何请求） */
+void nl_filesrv_log_empty(intptr_t fd);
+
+/* 引擎路由分发 INFO：方法 路径 <- 对端 (route N)（method 为请求行原文字符串） */
+void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
+                             int route_type);
+
 #ifdef __cplusplus
 }
 #endif
