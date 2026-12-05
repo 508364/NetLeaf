@@ -18,6 +18,7 @@
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
+#include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 
 #ifdef NETLEAF_LEGACY_WORKER_POOL
 #include "netleaf_worker_pool_windows.h"
@@ -619,8 +620,9 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
                                      &slot->ov, NULL);
                 // WSA_IO_PENDING = 正常异步投递；0 = 立即完成（少见）
                 if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
-                    nl_log(NL_LOG_ERROR, "Windows UDP IOCP: slot %d 首次 WSARecvFrom 失败 gle=%d",
-                                i, WSAGetLastError());
+                    nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_UDP_RECV_FAIL,
+                                     "Windows UDP IOCP: WSARecvFrom on slot %d failed gle=%d",
+                                     i, WSAGetLastError());
                 }
             }
         }
@@ -637,7 +639,8 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
             if (!ok) {
                 if (gle == WAIT_TIMEOUT) continue;     // 正常 idle 睡眠
                 if (gle == ERROR_OPERATION_ABORTED) continue; // server 关闭期间取消
-                nl_log(NL_LOG_ERROR, "Windows UDP IOCP: GetQueuedCompletionStatus 失败 gle=%lu", gle);
+                nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_GQCS_FAIL,
+                                 "Windows UDP IOCP: GetQueuedCompletionStatus failed gle=%lu", gle);
                 break;
             }
 
@@ -694,8 +697,9 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
                                          (struct sockaddr*)slot->addrbuf, &addr_len2,
                                          &slot->ov, NULL);
                     if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
-                        nl_log(NL_LOG_ERROR, "Windows UDP IOCP: slot 重 post WSARecvFrom 失败 gle=%d",
-                                    WSAGetLastError());
+                        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_UDP_REPOST_FAIL,
+                                         "Windows UDP IOCP: re-post WSARecvFrom on slot failed gle=%d",
+                                         WSAGetLastError());
                     }
                 }
 
@@ -720,12 +724,16 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
     server->accept_client = WSASocket(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (server->accept_client == INVALID_SOCKET) {
         // 瞬时失败不再退出线程：WAIT_TIMEOUT 自愈分支会周期重试
-        nl_log(NL_LOG_ERROR, "Windows: WSASocket (accept) failed: %d，等待超时自愈", WSAGetLastError());
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_WSA_SOCKET_FAIL,
+                         "Windows: WSASocket (accept) failed: %d, waiting for self-heal timeout",
+                         WSAGetLastError());
     }
     if (nl_server_post_accept(server) != 0) {
         // 初始 post 失败不再直接退出线程：置 INVALID 后由 WAIT_TIMEOUT 分支
         // 周期自愈补投，避免一次瞬时失败（句柄耗尽等）导致服务永久无 accept
-        nl_log(NL_LOG_ERROR, "Windows: AcceptEx initial post failed: %d，等待超时自愈", WSAGetLastError());
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_ACCEPTEX_POST_FAIL,
+                         "Windows: AcceptEx initial post failed: %d, waiting for self-heal timeout",
+                         WSAGetLastError());
         closesocket(server->accept_client);
         server->accept_client = INVALID_SOCKET;
     }
@@ -2811,7 +2819,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     // ---- IOCP 完成端口初始化 ----
     s->iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     if (!s->iocp) {
-        nl_log(NL_LOG_ERROR, "IOCP: CreateIoCompletionPort 失败 gle=%lu", GetLastError());
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_PORT_FAIL,
+                         "IOCP: CreateIoCompletionPort failed gle=%lu", GetLastError());
         goto cleanup_fail;
     }
     // listen socket 关联到 IOCP，completion key 用哨兵
@@ -2822,7 +2831,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_iocp_up_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     s->pr_iocp_cw_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     if (!s->pr_iocp_client_ctx || !s->pr_iocp_up_ctx || !s->pr_iocp_cw_ctx) {
-        nl_log(NL_LOG_ERROR, "IOCP: OVERLAPPED ctx calloc 失败");
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_OVALLOC_FAIL,
+                         "IOCP: OVERLAPPED ctx calloc failed");
         goto cleanup_fail;
     }
 
@@ -2831,7 +2841,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_accept_ctxs  = calloc(PR_ACCEPT_PENDING, sizeof(pr_iocp_ctx_t));
     s->pr_accept_addrs = (char*)calloc(PR_ACCEPT_PENDING, (size_t)PR_ACCEPT_ADDR_LEN * 2);
     if (!s->pr_accept_ctxs || !s->pr_accept_addrs) {
-        nl_log(NL_LOG_ERROR, "IOCP: AcceptEx 多槽上下文 calloc 失败");
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_SLOTS_FAIL,
+                         "IOCP: AcceptEx multi-slot context calloc failed");
         goto cleanup_fail;
     }
     for (int k = 0; k < PR_ACCEPT_PENDING; k++) {
@@ -2859,7 +2870,9 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
                 for (int t = 0; t < extra; t++) {
                     HANDLE th = CreateThread(NULL, 0, nl_web_iocp_consumer_thread, s, 0, NULL);
                     if (!th) {
-                        nl_log(NL_LOG_ERROR, "IOCP: 创建消费线程 %d 失败 gle=%lu", t + 1, GetLastError());
+                        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_THREAD_FAIL,
+                                         "IOCP: creating consumer thread %d failed gle=%lu",
+                                         t + 1, GetLastError());
                         break;
                     }
                     s->pr_engine_threads[s->pr_engine_thread_count++] = th;

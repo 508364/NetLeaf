@@ -32,6 +32,7 @@
 #endif
 
 #include "netleaf.h"
+#include "nl_log_lang.h"   /* NL_LIB_LOG：本地化日志词条空间（core 仅取枚举） */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -365,6 +366,41 @@ NL_API void nl_log_error(const char* format, ...) {
     va_start(ap, format);
     nl__emit(NL_LOG_ERROR, format, ap);
     va_end(ap);
+}
+
+/* ============================================================
+ * 本地化日志（第80轮）
+ * 英文原文恒定输出（安全边界：lang 扩展只能追加译文、不能篡改原文）；
+ * lang 已加载且当前语言注册了 code 译文、且译文与原文不同（en_us 判重）
+ * 时，紧跟输出一条译文行（同 level）。lang 是软依赖——动态解析，
+ * 未加载/未注册则只输出英文，core 不链接 lang（避免循环依赖）。
+ * ============================================================ */
+extern void* nl_extension_get_func_by_id(const char* ext_id, const char* func_name);
+
+typedef const char* (*nl__lang_get_error_fn)(int lib_id, int error_code);
+
+NL_API void nl_log_localized(nl_log_level_t level, int code, const char* format, ...) {
+    char en[512];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(en, sizeof(en), format, ap);
+    va_end(ap);
+    nl_log(level, "%s", en);
+
+    /* 动态解析 lang 的 nl_lang_get_error（ISO C 禁止 void* 直转函数指针：经 union） */
+    union { void* v; nl__lang_get_error_fn f; } fn;
+    fn.v = nl_extension_get_func_by_id("lang", "nl_lang_get_error");
+    if (!fn.f) return;                       /* lang 未加载：只有英文 */
+    const char* tr = fn.f(NL_LIB_LOG, code);
+    if (!tr || !tr[0]) return;               /* 词条未注册 */
+    if (strcmp(tr, en) == 0) return;         /* 无参文案且与原文相同（en_us） */
+
+    /* 译文模板与英文模板占位同构：复用同一组实参格式化后判重 */
+    char zh[512];
+    va_start(ap, format);
+    vsnprintf(zh, sizeof(zh), tr, ap);
+    va_end(ap);
+    if (strcmp(zh, en) != 0) nl_log(level, "%s", zh);   /* 译文紧跟原文 */
 }
 
 NL_API void nl_debug_enable(int enable) {

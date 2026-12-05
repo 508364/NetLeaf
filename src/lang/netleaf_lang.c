@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "netleaf_lang.h"
 #include "netleaf_module.h"
+#include "../common/nl_log_lang.h"   /* core 日志词条表（在 lang 中注册并应用） */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -2309,6 +2310,7 @@ int nl_lang_init(void) {
     add_language_global("en_us");
     add_language_global("zh_cn");
     init_var_mutex();
+    NL_LOG_REGISTER_LANG();   /* core 日志词条：nl_log_localized 追加译文用 */
     return 0;
 }
 

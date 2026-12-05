@@ -807,6 +807,20 @@ NL_API void nl_log_close_file(void);
 NL_API void nl_log(nl_log_level_t level, const char* format, ...);
 
 /**
+ * @brief 输出英文原文日志，并在 lang 扩展可用且当前语言注册了 code 译文时，
+ *        紧跟输出一条本地化译文行（同 level）。
+ *
+ * 设计约定（安全边界）：lang 只能"追加"译文，英文原文恒定输出、不可被扩展
+ * 篡改。时机判定：lang 未加载 / 词条未注册 / 译文与原文相同（如 en_us）时
+ * 只输出原文一行。
+ *
+ * @param level   日志级别
+ * @param code    词条 code（NL_LOGMSG_*，见 src/common/nl_log_lang.h）
+ * @param format  英文 printf 模板；注册的译文模板必须与其占位同构
+ */
+NL_API void nl_log_localized(nl_log_level_t level, int code, const char* format, ...);
+
+/**
  * @brief Log debug message
  */
 NL_API void nl_log_debug(const char* format, ...);

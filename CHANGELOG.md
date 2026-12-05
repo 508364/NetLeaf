@@ -1,5 +1,26 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/05-5a（2026-12-05）
+
+### 日志英文化 + lang 本地化（英文恒定、译文由 lang 追加）
+
+**症状**：`nl_log` 输出的 39 处中文字面量（访问日志警报、平台事件循环提示、IOCP/TLS 错误等）直接混在日志流里，无英文对照、无本地化机制。
+
+**机制**（安全边界：lang 只能追加、不能篡改原文）：
+
+- 新增 `nl_log_localized(level, code, format, ...)`（[nl_logsys.c](file:///workspace/src/common/nl_logsys.c)）：**英文原文恒定输出**；随后动态解析 lang 扩展的 `nl_lang_get_error`（core 不链接 lang，避免循环依赖），当前语言注册了该 code 的译文、且译文与原文不同（en_us 判重）时，**紧跟再输出一条同 level 的译文行**
+- 词条表集中在 [nl_log_lang.h](file:///workspace/src/common/nl_log_lang.h)：`NL_LIB_LOG(0x0009)` 独立词条空间、36 个 `NL_LOGMSG_*` code、en/zh 对照表（en 字段与调用点英文模板逐字一致，zh 占位同构）；表与注册函数在 `NL_LANG_ENABLE` 下生成，core 侧仅取枚举
+- 注册落点在 lang 扩展 init（在 lang 中注册）：`nl_lang_init` 调 `NL_LOG_REGISTER_LANG()`
+- 39 处中文字面量全部改为英文模板 + `nl_log_localized` 调用（common 3、linux 14、macos 9、windows 9、http 4；三平台同构日志共用 code）
+
+**顺带修复（A1 同构遗漏）**：web 引擎路径缺 `signal(SIGPIPE, SIG_IGN)`——半开连接对端先关后引擎写 404 响应触发 SIGPIPE 杀死整个进程（nl_server/mqtt/router 均已修，引擎漏网）。`nl_web_start` 补齐（Linux/macOS；Windows 无 SIGPIPE）。
+
+**验证**：构建 0 警告 0 错误，ctest **12/12 通过**。实测四组：
+1. lang 未加载 → 纯英文
+2. lang 已加载 + en_us → 纯英文（译文与原文相同不追加）
+3. lang 已加载 + zh_cn → 每条英文后紧跟中文行
+4. nl_server legacy/worker 四场景与引擎四场景输出全英文，正常停止无 `accept() failed`，SIGPIPE 修复后半开场景进程存活
+
 ## v3.1.0-12/04-4a（2026-12-04）
 
 ### 日志覆盖面扩展与停止竞态根治

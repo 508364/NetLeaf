@@ -10,8 +10,9 @@
 #endif
 
 #include "nl_filesrv.h"
-#include "netleaf.h"          /* nl_log / nl_log_level_t */
+#include "netleaf.h"          /* nl_log / nl_log_level_t / nl_log_localized */
 #include "nl_proxy_core.h"    /* nl_px_method_name（访问日志方法名） */
+#include "nl_log_lang.h"      /* NL_LOGMSG_*（本地化日志词条 code） */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -271,20 +272,23 @@ void nl_filesrv_log_bad_request(intptr_t fd, const char* buf, size_t len) {
         preview[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
     }
     preview[pv] = '\0';
-    nl_log(NL_LOG_WARN, "非法请求(400) %zuB: %.64s <- %s",
-           len, preview, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_BAD_REQUEST,
+                     "Bad request(400) %zuB: %.64s <- %s",
+                     len, preview, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
 }
 
 void nl_filesrv_log_half_open(intptr_t fd, size_t bytes) {
     char peer[64];
-    nl_log(NL_LOG_WARN, "半开连接：请求未收齐(%zuB)已丢弃 <- %s",
-           bytes, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_HALF_OPEN,
+                     "Half-open connection: incomplete request (%zuB) discarded <- %s",
+                     bytes, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
 }
 
 void nl_filesrv_log_empty(intptr_t fd) {
     char peer[64];
-    nl_log(NL_LOG_WARN, "空连接：未收到请求即关闭 <- %s",
-           nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_EMPTY,
+                     "Empty connection: closed before any request <- %s",
+                     nl_filesrv_peer_str(fd, peer, sizeof(peer)));
 }
 
 void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,

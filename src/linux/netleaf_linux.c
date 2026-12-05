@@ -34,6 +34,7 @@
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
+#include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 
 #define MAX_EVENTS 1024
 #define BUFFER_SIZE 8192
@@ -429,17 +430,21 @@ static void* listener_thread(void* arg) {
                 struct timespec backoff = {0, 10 * 1000 * 1000};
                 nanosleep(&backoff, NULL);
                 if (++epoll_consecutive_err % 100 == 0) {
-                    nl_log(NL_LOG_WARN, "Linux: epoll_wait() 持续瞬时失败(%d次): %s — 服务继续运行",
-                           epoll_consecutive_err, strerror(errno));
+                    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_EPOLL_SRV_TRANSIENT,
+                                     "Linux: epoll_wait() transient failure (%d consecutive): %s — service keeps running",
+                                     epoll_consecutive_err, strerror(errno));
                 }
                 continue;
             }
             /* 真·致命（EBADF/EINVAL 等）：连续失败到阈值才放弃，
              * 期间仍重试，避免单次瞬态异常打死服务 */
-            nl_log(NL_LOG_ERROR, "Linux: epoll_wait() failed: %s (连续第%d次)",
-                   strerror(errno), epoll_consecutive_err + 1);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_EPOLL_SRV_FAILED,
+                             "Linux: epoll_wait() failed: %s (consecutive #%d)",
+                             strerror(errno), epoll_consecutive_err + 1);
             if (++epoll_consecutive_err < 50) continue;
-            nl_log(NL_LOG_ERROR, "Linux: 监听线程连续 %d 次致命错误，停止服务", epoll_consecutive_err);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_LISTENER_FATAL,
+                             "Linux: listener thread %d consecutive fatal errors, stopping service",
+                             epoll_consecutive_err);
             server->running = 0;   /* 置 0 让上层感知，避免半死状态 */
             break;
         }
@@ -510,8 +515,9 @@ static void* listener_thread(void* arg) {
                         if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
                             static unsigned long reject_log_pool = 0;
                             if ((++reject_log_pool % 1000) == 1) {
-                                nl_log(NL_LOG_WARN, "Linux: 连接数达上限 %d，拒绝新连接（累计 %lu）",
-                                       NL_SERVER_MAX_CONNECTIONS, reject_log_pool);
+                                nl_log_localized(NL_LOG_WARN, NL_LOGMSG_CONN_LIMIT,
+                                                 "Linux: connection limit %d reached, rejecting new connections (total %lu)",
+                                                 NL_SERVER_MAX_CONNECTIONS, reject_log_pool);
                             }
                             close(client_fd);
                             continue;
@@ -556,8 +562,9 @@ static void* listener_thread(void* arg) {
                         if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
                             static unsigned long reject_log = 0;
                             if ((++reject_log % 1000) == 1) {
-                                nl_log(NL_LOG_WARN, "Linux: 连接数达上限 %d，拒绝新连接（累计 %lu）",
-                                       NL_SERVER_MAX_CONNECTIONS, reject_log);
+                                nl_log_localized(NL_LOG_WARN, NL_LOGMSG_CONN_LIMIT,
+                                                 "Linux: connection limit %d reached, rejecting new connections (total %lu)",
+                                                 NL_SERVER_MAX_CONNECTIONS, reject_log);
                             }
                             close(client_fd);
                             continue;
@@ -569,7 +576,8 @@ static void* listener_thread(void* arg) {
                          * 原实现忽略返回值：该 fd 既不进 epoll 也不会被读，
                          * 永远挂在那直到对端超时——连接悬挂 + fd 泄漏。 */
                         if (epoll_ctl(server->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev) == -1) {
-                            nl_log(NL_LOG_WARN, "Linux: epoll_ctl(ADD) 失败，拒绝连接: %s", strerror(errno));
+                            nl_log_localized(NL_LOG_WARN, NL_LOGMSG_EPOLL_CTL_ADD,
+                                             "Linux: epoll_ctl(ADD) failed, rejecting connection: %s", strerror(errno));
                             close(client_fd);
                             continue;
                         }
@@ -606,14 +614,16 @@ static void* listener_thread(void* arg) {
                                 preview[pi] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
                             }
                             preview[pv] = '\0';
-                            nl_log(NL_LOG_WARN, "非法请求(%zuB, 对端先关未回400): %.64s <- %s",
-                                   fresh, preview, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+                            nl_log_localized(NL_LOG_WARN, NL_LOGMSG_BAD_PEER_CLOSED,
+                                             "Bad request(%zuB, peer closed before 400): %.64s <- %s",
+                                             fresh, preview, nl_filesrv_peer_str(fd, peer, sizeof(peer)));
                         } else if (hprc == NL_PARSE_INCOMPLETE_HDR || hprc == NL_PARSE_INCOMPLETE_BODY) {
                             nl_filesrv_log_half_open(fd, total);
                         } else {
-                            nl_log(NL_LOG_INFO, "%s %s (对端先关，未响应) <- %s",
-                                   nl_px_method_name((int)hmethod), hpath,
-                                   nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+                            nl_log_localized(NL_LOG_INFO, NL_LOGMSG_PEER_CLOSED_UNANSWERED,
+                                             "%s %s (peer closed before response) <- %s",
+                                             nl_px_method_name((int)hmethod), hpath,
+                                             nl_filesrv_peer_str(fd, peer, sizeof(peer)));
                         }
                     } else if (total > 0 && !seen) {
                         /* 更早 EPOLLIN 已缓存半截、本轮 FIN 无新数据 */
@@ -4392,15 +4402,19 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 struct timespec backoff = {0, 10 * 1000 * 1000};
                 nanosleep(&backoff, NULL);
                 if (++eng_consecutive_err % 100 == 0) {
-                    nl_log(NL_LOG_WARN, "Linux: 引擎 epoll_wait() 持续瞬时失败(%d次): %s — 引擎继续运行",
-                           eng_consecutive_err, strerror(errno));
+                    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_EPOLL_ENG_TRANSIENT,
+                                     "Linux: engine epoll_wait() transient failure (%d consecutive): %s — engine keeps running",
+                                     eng_consecutive_err, strerror(errno));
                 }
                 continue;
             }
-            nl_log(NL_LOG_ERROR, "Linux: 引擎 epoll_wait() failed: %s (连续第%d次)",
-                   strerror(errno), eng_consecutive_err + 1);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_EPOLL_ENG_FAILED,
+                             "Linux: engine epoll_wait() failed: %s (consecutive #%d)",
+                             strerror(errno), eng_consecutive_err + 1);
             if (++eng_consecutive_err < 50) continue;
-            nl_log(NL_LOG_ERROR, "Linux: 引擎事件循环连续 %d 次致命错误，停止引擎", eng_consecutive_err);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_ENGINE_FATAL,
+                             "Linux: engine event loop %d consecutive fatal errors, stopping engine",
+                             eng_consecutive_err);
             __atomic_store_n(&s->running, 0, __ATOMIC_RELAXED);   /* 让上层感知，杜绝半死状态 */
             break;
         }
@@ -5607,8 +5621,9 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
         return -1;
     }
     s->engine_threads_ready++;
-    nl_log(NL_LOG_INFO, "Web: 引擎扩容 -> %d 实例（槽位 %d）",
-              nl_web_engine_slots_used(s), slot);
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_UP,
+                     "Web: engine scale-up -> %d instances (slot %d)",
+                     nl_web_engine_slots_used(s), slot);
     return 0;
 }
 
@@ -5621,8 +5636,9 @@ static int nl_web_engine_scale_down(nl_web_server_t* s) {
     if (slot < 0) return -1;
     s->engines[slot].scale_state = 2;   // 退役排空中（仍占槽位，回收后释放）
     __atomic_store_n(&s->engines[slot].retire, 1, __ATOMIC_RELEASE);
-    nl_log(NL_LOG_INFO, "Web: 引擎缩容请求 -> %d 实例（槽位 %d 排空中）",
-              nl_web_engine_slots_used(s), slot);
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_DOWN,
+                     "Web: engine scale-down requested -> %d instances (slot %d draining)",
+                     nl_web_engine_slots_used(s), slot);
     return 0;
 }
 
@@ -5693,6 +5709,7 @@ static void* nl_web_engine_scaler(void* arg) {
 
 int nl_web_start(nl_web_server_t* server) {
     if (!server || server->running) return -1;
+    signal(SIGPIPE, SIG_IGN);   /* A1 同构：半开对端先关后引擎写响应不再杀死进程 */
     int opt = 1;
     struct sockaddr_storage addr;
     socklen_t addr_len = 0;
@@ -5832,7 +5849,8 @@ int nl_web_start(nl_web_server_t* server) {
                      }
                  }
                  if (i == 0) server->sock = -1;
-                 nl_log(NL_LOG_ERROR, "Web: 引擎线程创建失败(%d)，已启动 %d 个实例", rc, i);
+                 nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_ENG_THREAD_FAIL_RC,
+                                  "Web: engine thread creation failed(%d), %d instances started", rc, i);
                  break;
              }
              server->engines[i].scale_state = 1;

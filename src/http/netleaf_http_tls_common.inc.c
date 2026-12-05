@@ -24,6 +24,12 @@
  * NL_API 展开为 dllexport，而该符号并非本 DLL 定义，故此处以无属性
  * 声明引用，链接器经 netleaf_core 导入库解析（同 NL_HTTP_STATIC 模式）。 */
 void nl_log_error(const char* format, ...);
+void nl_log_localized(int level, int code, const char* format, ...);
+#include "common/nl_log_lang.h"   /* NL_LOGMSG_*：本地化日志词条 code */
+/* 日志级别：值同 netleaf.h 的 nl_log_level_t（DEBUG=0/INFO=1/WARN=2/ERROR=3）。
+ * 本 TU 不 include netleaf.h（NL_EXPORTS 展开问题，见上），故用本名避免
+ * 与公共枚举成员名的宏冲突。 */
+#define NL_HTTP_LOG_ERROR 3
 
 /* HTTPS 客户端：封装 socket + TLS 上下文 + 目标主机名。
  * tls_ctx == NULL 表示明文 HTTP（cfg 传 NULL 时，v3.1.0 起支持）。 */
@@ -77,8 +83,9 @@ int nl_http_server_enable_tls(nl_http_server_t* server,
      * 写入实为越界写，且配置从未被消费。现固定返回不可用，服务端 TLS /
      * HTTPS-2 请使用 nlh_tls_server_*。 */
     (void)server; (void)cfg;
-    nl_log_error("[nlh] nlh_server_enable_tls 已停用（返回 UNAVAILABLE），"
-                 "服务端 TLS 请改用 nlh_tls_server_*");
+    nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_DISABLED,
+                     "[nlh] nlh_server_enable_tls disabled (returns UNAVAILABLE); "
+                     "use nlh_tls_server_* for server-side TLS");
     return NL_HTTP_TLS_UNAVAILABLE;
 }
 
@@ -514,7 +521,7 @@ typedef struct {
 
 static void nlh_tls_conn_process(nlh_tls_server_t* srv, NL_HTTPS_SOCK sock) {
     NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
-    if (!tls) { nl_log_error("[nlh-tls] TLS_create 失败"); NL_HTTPS_CLOSOBJ(sock); return; }
+    if (!tls) { nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_CREATE_FAIL, "[nlh-tls] TLS_create failed"); NL_HTTPS_CLOSOBJ(sock); return; }
 
     NL_HTTPS_TLS_CONFIG cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -530,14 +537,14 @@ static void nlh_tls_conn_process(nlh_tls_server_t* srv, NL_HTTPS_SOCK sock) {
 
     int rc_cfg = NL_HTTPS_TLS_configure(tls, &cfg);
     if (rc_cfg != NL_HTTPS_TLS_OK) {
-        nl_log_error("[nlh-tls] configure 失败 rc=%d", rc_cfg);
+        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_CFG_FAIL, "[nlh-tls] configure failed rc=%d", rc_cfg);
         NL_HTTPS_TLS_destroy(tls);
         NL_HTTPS_CLOSOBJ(sock);
         return;
     }
     int rc_hs = NL_HTTPS_TLS_handshake_ex(tls, NL_HTTPS_TO_INT(sock), 10000);
     if (rc_hs != NL_HTTPS_TLS_OK) {
-        nl_log_error("[nlh-tls] handshake 失败 rc=%d", rc_hs);
+        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_HS_FAIL, "[nlh-tls] handshake failed rc=%d", rc_hs);
         NL_HTTPS_TLS_destroy(tls);
         NL_HTTPS_CLOSOBJ(sock);
         return;

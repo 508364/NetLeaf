@@ -35,6 +35,7 @@
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
+#include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 
 #define MAX_EVENTS 1024
 #define BUFFER_SIZE 8192
@@ -312,15 +313,19 @@ static void* listener_thread(void* arg) {
                 struct timespec backoff = {0, 10 * 1000 * 1000};
                 nanosleep(&backoff, NULL);
                 if (++kq_consecutive_err % 100 == 0) {
-                    nl_log(NL_LOG_WARN, "macOS: kevent() 持续瞬时失败(%d次): %s — 服务继续运行",
-                           kq_consecutive_err, strerror(errno));
+                    nl_log_localized(NL_LOG_WARN, NL_LOGMSG_KEVENT_SRV_TRANSIENT,
+                                     "macOS: kevent() transient failure (%d consecutive): %s — service keeps running",
+                                     kq_consecutive_err, strerror(errno));
                 }
                 continue;
             }
-            nl_log(NL_LOG_ERROR, "macOS: kevent() failed: %s (连续第%d次)",
-                   strerror(errno), kq_consecutive_err + 1);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_KEVENT_SRV_FAILED,
+                             "macOS: kevent() failed: %s (consecutive #%d)",
+                             strerror(errno), kq_consecutive_err + 1);
             if (++kq_consecutive_err < 50) continue;
-            nl_log(NL_LOG_ERROR, "macOS: 监听线程连续 %d 次致命错误，停止服务", kq_consecutive_err);
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_LISTENER_FATAL_MAC,
+                             "macOS: listener thread %d consecutive fatal errors, stopping service",
+                             kq_consecutive_err);
             server->running = 0;   /* 置 0 让上层感知，避免半死状态 */
             break;
         }
@@ -424,7 +429,8 @@ static void* listener_thread(void* arg) {
                          * 原实现忽略返回值：该 fd 既不进 kqueue 也不会被读，
                          * 永远挂在那直到对端超时——连接悬挂 + fd 泄漏（同 Linux 修复）。 */
                         if (kevent(server->kqueue_fd, &ev, 1, NULL, 0, NULL) == -1) {
-                            nl_log(NL_LOG_WARN, "macOS: kevent(EV_ADD) 失败，拒绝连接: %s", strerror(errno));
+                            nl_log_localized(NL_LOG_WARN, NL_LOGMSG_KEVENT_ADD,
+                                             "macOS: kevent(EV_ADD) failed, rejecting connection: %s", strerror(errno));
                             close(client_fd);
                             continue;
                         }
@@ -4599,8 +4605,9 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
         return -1;
     }
     s->engine_threads_ready++;
-    nl_log(NL_LOG_INFO, "Web: 引擎扩容 -> %d 实例（槽位 %d）",
-              nl_web_engine_slots_used(s), slot);
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_UP,
+                     "Web: engine scale-up -> %d instances (slot %d)",
+                     nl_web_engine_slots_used(s), slot);
     return 0;
 }
 
@@ -4613,8 +4620,9 @@ static int nl_web_engine_scale_down(nl_web_server_t* s) {
     if (slot < 0) return -1;
     s->engines[slot].scale_state = 2;   // 退役排空中
     __atomic_store_n(&s->engines[slot].retire, 1, __ATOMIC_RELEASE);
-    nl_log(NL_LOG_INFO, "Web: 引擎缩容请求 -> %d 实例（槽位 %d 排空中）",
-              nl_web_engine_slots_used(s), slot);
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_DOWN,
+                     "Web: engine scale-down requested -> %d instances (slot %d draining)",
+                     nl_web_engine_slots_used(s), slot);
     return 0;
 }
 
@@ -4679,6 +4687,7 @@ static void* nl_web_engine_scaler(void* arg) {
 
 int nl_web_start(nl_web_server_t* server) {
     if (!server || server->running) return -1;
+    signal(SIGPIPE, SIG_IGN);   /* A1 同构：半开对端先关后引擎写响应不再杀死进程 */
 
     int opt = 1;
     struct sockaddr_storage addr;
@@ -4790,7 +4799,8 @@ int nl_web_start(nl_web_server_t* server) {
             if (!a) {
                 for (int j = i; j < sock_cnt; j++) close(listen_fds[j]);
                 if (i == 0) server->sock = -1;
-                nl_log(NL_LOG_ERROR, "Web: 引擎参数分配失败，已启动 %d 个实例", i);
+                nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_ENG_PARAM_ALLOC,
+                                 "Web: engine parameter allocation failed, %d instances started", i);
                 break;
             }
             a->server = server;
@@ -4808,7 +4818,8 @@ int nl_web_start(nl_web_server_t* server) {
                     }
                 }
                 if (i == 0) server->sock = -1;
-                nl_log(NL_LOG_ERROR, "Web: 引擎线程创建失败，已启动 %d 个实例", i);
+                nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_ENG_THREAD_FAIL,
+                                 "Web: engine thread creation failed, %d instances started", i);
                 break;
             }
             // 第188轮：把已开的 listen fd 记到本槽位（后续槽位的 fd 留给扩容时使用）
@@ -4835,8 +4846,9 @@ int nl_web_start(nl_web_server_t* server) {
                                nl_web_engine_scaler, server) == 0) {
                 server->scaler_alive = 1;
             } else {
-                nl_log(NL_LOG_WARN, "Web: 伸缩监督线程创建失败，实例数固定为 %d",
-                          server->engine_threads_ready);
+                nl_log_localized(NL_LOG_WARN, NL_LOGMSG_SUPERVISOR_FAIL,
+                                 "Web: scaling supervisor thread creation failed, instances fixed at %d",
+                                 server->engine_threads_ready);
             }
         }
         return 0;
