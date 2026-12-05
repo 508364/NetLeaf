@@ -31,27 +31,53 @@
 #endif
 
 /* 对端地址格式化 "ip:port"（日志上下文用）。
- * 失败（对端已断开/非法 fd）写 "?"，绝不返回 NULL。 */
+ * 失败（对端已断开/非法 fd）写 "?"，绝不返回 NULL。
+ * 第81轮：按 ss_family 分派——旧实现固定用 sockaddr_in 接收，AF_INET6
+ * socket 的 sockaddr_in6 被误解析（salen=28 通过 16 字节校验，
+ * flowinfo=0 恰好打印成 0.0.0.0，端口字段布局相同所以端口看似正确）。
+ * v4-mapped（::ffff:a.b.c.d，双栈监听常见形态）显示为纯 v4。 */
 const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap) {
     if (!buf || cap == 0) return "?";
     buf[0] = '\0';
-    struct sockaddr_in sa;
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
 #if defined(_WIN32)
-    int salen = (int)sizeof(sa);
+    int salen = (int)sizeof(ss);
 #else
-    socklen_t salen = (socklen_t)sizeof(sa);
+    socklen_t salen = (socklen_t)sizeof(ss);
 #endif
-    if (getpeername(NLFS_SOCK(fd), (struct sockaddr*)&sa, &salen) != 0 ||
-        salen < (int)sizeof(sa)) {
+    if (getpeername(NLFS_SOCK(fd), (struct sockaddr*)&ss, &salen) != 0) {
         snprintf(buf, cap, "?");
         return buf;
     }
-    char ip[INET_ADDRSTRLEN] = {0};
-    if (!inet_ntop(AF_INET, &sa.sin_addr, ip, (socklen_t)sizeof(ip))) {
+    char ip[INET6_ADDRSTRLEN] = {0};
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in* in = (const struct sockaddr_in*)&ss;
+        if (!inet_ntop(AF_INET, &in->sin_addr, ip, (socklen_t)sizeof(ip))) {
+            snprintf(buf, cap, "?");
+            return buf;
+        }
+        snprintf(buf, cap, "%s:%u", ip, (unsigned)ntohs(in->sin_port));
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)&ss;
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+            struct in_addr v4;
+            memcpy(&v4, &in6->sin6_addr.s6_addr[12], sizeof(v4));
+            if (!inet_ntop(AF_INET, &v4, ip, (socklen_t)sizeof(ip))) {
+                snprintf(buf, cap, "?");
+                return buf;
+            }
+            snprintf(buf, cap, "%s:%u", ip, (unsigned)ntohs(in6->sin6_port));
+        } else {
+            if (!inet_ntop(AF_INET6, &in6->sin6_addr, ip, (socklen_t)sizeof(ip))) {
+                snprintf(buf, cap, "?");
+                return buf;
+            }
+            snprintf(buf, cap, "[%s]:%u", ip, (unsigned)ntohs(in6->sin6_port));
+        }
+    } else {
         snprintf(buf, cap, "?");
-        return buf;
     }
-    snprintf(buf, cap, "%s:%u", ip, (unsigned)ntohs(sa.sin_port));
     return buf;
 }
 

@@ -1,5 +1,20 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/05-5b（2026-12-05）
+
+### 日志来源前缀 [source]（扩展按识别 id 接入）+ 修复对端 IP 显示
+
+**来源前缀**：日志行最前新增 `[来源]` 字段——`[core] [INFO ] [T..] [ts] 消息`。
+
+- 线程局部来源，未设置默认 `core`（netleaf core）；新增 `nl_log_set_source / nl_log_get_source`
+- **扩展接入接口** `nl_log_set_source_ext(ext_id)`：与 `nl_extension` 注册表联动——ext_id 必须是已注册扩展的 `library_id`，未注册拒绝（NL_ERROR）；接入后该线程日志行首输出 `[ext_id]`
+- 现有唯一带日志的扩展 https 已接入：三平台 `nlh_tls_server_thread` / `nlh_tls_conn_thread` 线程入口设置 `"https"`，TLS 握手/配置失败日志行首输出 `[https]`
+- 颜色路径与文件 sink 同步带前缀；`LogSystemTest` 行首断言同步更新
+
+**对端 IP 显示修复**：引擎访问日志的 `peer` 显示 `0.0.0.0:port`。根因——`nl_filesrv_peer_str` 固定用 `sockaddr_in` 接收 `getpeername`，AF_INET6 socket（双栈监听）返回的 `sockaddr_in6`（salen=28）通过 16 字节校验被误解析：`flowinfo` 字段恰好为 0 打印成 `0.0.0.0`，端口字段布局相同所以端口看似正确。改为按 `ss_family` 分派（IPv4/IPv6），v4-mapped `::ffff:a.b.c.d` 显示为纯 v4，纯 IPv6 显示 `[addr]:port`。
+
+**验证**：构建 0 警告 0 错误，ctest **12/12 通过**（LogSystemTest 行首断言更新为 `[core] [INFO ] [T`）。实测：默认 `[core]` 前缀、`set_source_ext("lang")` → `[lang]` 行、bogus id 拒绝、reset 回 `[core]`；引擎/legacy/worker 各场景 peer 显示 `127.0.0.1:port` 正确，中文译文追加不受影响。
+
 ## v3.1.0-12/05-5a（2026-12-05）
 
 ### 日志英文化 + lang 本地化（英文恒定、译文由 lang 追加）

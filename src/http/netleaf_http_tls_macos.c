@@ -60,6 +60,7 @@
 
 /* ---- 连接线程入口（pthread 签名；处理体在公共文件） ---- */
 static void* nlh_tls_conn_thread(void* arg) {
+    (void)nl_log_set_source_ext("https");   /* 本线程日志行首输出 [https] */
     nlh_tls_conn_args_t* args = (nlh_tls_conn_args_t*)arg;
     NL_HTTPS_SOCK sock = args->sock;
     nlh_tls_server_t* srv = args->srv;
@@ -70,6 +71,7 @@ static void* nlh_tls_conn_thread(void* arg) {
 }
 
 static void* nlh_tls_server_thread(void* arg) {
+    (void)nl_log_set_source_ext("https");   /* 本线程日志行首输出 [https] */
     nlh_tls_server_t* srv = (nlh_tls_server_t*)arg;
 
     while (srv->running) {

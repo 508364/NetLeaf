@@ -807,6 +807,28 @@ NL_API void nl_log_close_file(void);
 NL_API void nl_log(nl_log_level_t level, const char* format, ...);
 
 /**
+ * @brief 设置当前线程的日志来源（输出行最前的 [source]），NULL/空复位为 core
+ */
+NL_API void nl_log_set_source(const char* source);
+
+/**
+ * @brief 查询当前线程日志来源（永远非 NULL，未设置返回 "core"）
+ */
+NL_API const char* nl_log_get_source(void);
+
+/**
+ * @brief 按扩展识别 id 设置当前线程日志来源（扩展接入接口）。
+ *
+ * 与 nl_extension 注册表联动：ext_id 必须是已注册扩展的 library_id，
+ * 否则拒绝（NL_ERROR）且不改变当前来源。接入后该线程日志行最前
+ * 输出 [ext_id]。
+ *
+ * @param ext_id 扩展识别 id（如 "https"、"lang"）
+ * @return NL_OK 成功；NL_ERROR id 为空或未注册
+ */
+NL_API int nl_log_set_source_ext(const char* ext_id);
+
+/**
  * @brief 输出英文原文日志，并在 lang 扩展可用且当前语言注册了 code 译文时，
  *        紧跟输出一条本地化译文行（同 level）。
  *

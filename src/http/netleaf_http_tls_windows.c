@@ -59,6 +59,7 @@
 
 /* ---- 连接线程入口（DWORD WINAPI 签名；处理体在公共文件） ---- */
 static DWORD WINAPI nlh_tls_conn_thread(LPVOID arg) {
+    (void)nl_log_set_source_ext("https");   /* 本线程日志行首输出 [https] */
     nlh_tls_conn_args_t* args = (nlh_tls_conn_args_t*)arg;
     NL_HTTPS_SOCK sock = args->sock;
     nlh_tls_server_t* srv = args->srv;
@@ -69,6 +70,7 @@ static DWORD WINAPI nlh_tls_conn_thread(LPVOID arg) {
 }
 
 static DWORD WINAPI nlh_tls_server_thread(LPVOID arg) {
+    (void)nl_log_set_source_ext("https");   /* 本线程日志行首输出 [https] */
     nlh_tls_server_t* srv = (nlh_tls_server_t*)arg;
 
     while (srv->running) {

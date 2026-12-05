@@ -122,7 +122,8 @@ int main(void) {
         CHECK(strstr(content, "[ERROR]") != NULL, "error line written to file");
         CHECK(strstr(content, "[T") != NULL, "thread id present in file line");
         /* 第194轮格式：[级别] [T线程ID] [时间戳] 消息 —— 行首必须是级别 */
-        CHECK(strncmp(content, "[INFO ] [T", 10) == 0, "line starts with level then tid");
+        /* 第81轮：行首为 [来源] [级别] [T线程ID]（来源默认 [core]） */
+        CHECK(strncmp(content, "[core] [INFO ] [T", 17) == 0, "line starts with source then level then tid");
         /* 文件 sink 永不着色：不得出现 ANSI 转义序列 */
         CHECK(strchr(content, '\033') == NULL, "file content has no ANSI escape");
         /* 毫秒时间戳：HH:MM:SS.mmm */

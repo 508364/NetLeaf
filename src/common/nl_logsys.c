@@ -32,6 +32,7 @@
 #endif
 
 #include "netleaf.h"
+#include "netleaf_module.h"   /* nl_extension_access：set_source_ext 的 id 联动校验 */
 #include "nl_log_lang.h"   /* NL_LIB_LOG：本地化日志词条空间（core 仅取枚举） */
 
 #include <stdio.h>
@@ -253,19 +254,22 @@ NL_API void nl_log_close_file(void) {
 /* ============================================================
  * 核心输出
  * ============================================================ */
-/* 格式化一行（无换行）：[级别] [T线程ID] [时间戳] 消息
+/* 格式化一行（无换行）：[来源] [级别] [T线程ID] [时间戳] 消息
+ * 来源在最前（第81轮）：core 线程默认 [core]，扩展线程经
+ * nl_log_set_source_ext 接入后显示其 library_id。
  * color 为 1 时级别字段包 ANSI 颜色码（仅用于 stderr）。 */
 static int nl__format_line(char* buf, size_t cap, nl_log_level_t level,
                            const char* msg, int color) {
     char ts[40];
     nl__timestamp(ts, sizeof(ts));
+    const char* src = nl_log_get_source();
     if (color) {
-        return snprintf(buf, cap, "%s[%-5s]" NL__COLOR_RESET " [T%lu] [%s] %s",
-                        nl__level_color(level), nl__level_name(level),
+        return snprintf(buf, cap, "[%s] %s[%-5s]" NL__COLOR_RESET " [T%lu] [%s] %s",
+                        src, nl__level_color(level), nl__level_name(level),
                         nl__tid(), ts, msg);
     }
-    return snprintf(buf, cap, "[%-5s] [T%lu] [%s] %s",
-                    nl__level_name(level), nl__tid(), ts, msg);
+    return snprintf(buf, cap, "[%s] [%-5s] [T%lu] [%s] %s",
+                    src, nl__level_name(level), nl__tid(), ts, msg);
 }
 
 static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
@@ -315,6 +319,34 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
         }
         nl__unlock();
     }
+}
+
+/* ============================================================
+ * 日志来源（第81轮）：每条日志行最前输出 [source]
+ * 线程局部存储；未设置时为 "core"（netleaf core）。
+ * 扩展经 nl_log_set_source_ext(扩展识别 id) 接入——与 nl_extension
+ * 注册表的 library_id 联动，id 未注册则拒绝设置。
+ * ============================================================ */
+#if defined(_WIN32)
+static __declspec(thread) const char* g_src = NULL;
+#else
+static __thread const char* g_src = NULL;
+#endif
+
+NL_API void nl_log_set_source(const char* source) {
+    g_src = (source && source[0]) ? source : NULL;
+}
+
+NL_API const char* nl_log_get_source(void) {
+    return g_src ? g_src : "core";
+}
+
+NL_API int nl_log_set_source_ext(const char* ext_id) {
+    if (!ext_id || !ext_id[0]) return NL_ERROR;
+    /* 与扩展识别 id 联动：必须是 nl_extension 注册表中已存在的 library_id */
+    if (!nl_extension_access(ext_id)) return NL_ERROR;
+    g_src = ext_id;
+    return NL_OK;
 }
 
 /* ============================================================

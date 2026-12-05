@@ -25,6 +25,8 @@
  * 声明引用，链接器经 netleaf_core 导入库解析（同 NL_HTTP_STATIC 模式）。 */
 void nl_log_error(const char* format, ...);
 void nl_log_localized(int level, int code, const char* format, ...);
+/* 扩展日志来源接入：线程入口按扩展识别 id（"https"）设置，行首输出 [https] */
+int nl_log_set_source_ext(const char* ext_id);
 #include "common/nl_log_lang.h"   /* NL_LOGMSG_*：本地化日志词条 code */
 /* 日志级别：值同 netleaf.h 的 nl_log_level_t（DEBUG=0/INFO=1/WARN=2/ERROR=3）。
  * 本 TU 不 include netleaf.h（NL_EXPORTS 展开问题，见上），故用本名避免
