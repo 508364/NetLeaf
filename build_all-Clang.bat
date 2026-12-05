@@ -89,7 +89,7 @@ echo.
 if not exist "%SRC_DIR%\releases" mkdir "%SRC_DIR%\releases"
 
 REM BUILD_TLS(tls2) conflicts with BUILD_TLS3 inside one build tree; pick TLS3.
-set "NL_OPTS=-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_TLS=OFF -DBUILD_TLS3=ON -DBUILD_LANG=ON -DBUILD_MQTT=ON -DBUILD_MQTT_SERVER=ON"
+set "NL_OPTS=-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_TLS=OFF -DBUILD_TLS3=ON -DBUILD_LANG=ON -DBUILD_MQTT=ON -DBUILD_MQTT_SERVER=ON -DCMAKE_C_FLAGS=-DNL_LANG_ENABLE"
 
 if "%BUILD_X64%"=="1"   call :build_arch x64   x86_64 && call :package x64
 if "%BUILD_X86%"=="1"   call :build_arch x86   i686  && call :package x86

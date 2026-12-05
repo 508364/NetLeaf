@@ -148,7 +148,7 @@ for abi in "${TARGETS[@]}"; do
         -DBUILD_MQTT=OFF \
         -DBUILD_MQTT_SERVER=OFF \
         -DBUILD_LANG=ON \
-        -DCMAKE_C_FLAGS="-fPIE -fdata-sections -ffunction-sections" \
+        -DCMAKE_C_FLAGS="-fPIE -fdata-sections -ffunction-sections -DNL_LANG_ENABLE" \
         -DCMAKE_SHARED_LINKER_FLAGS="-fdata-sections -ffunction-sections -Wl,--gc-sections"; then
         echo -e "${RED}[FAIL] configure failed: $abi${NC}"
         FAILED+=("$abi")

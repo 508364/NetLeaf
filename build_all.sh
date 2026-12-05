@@ -135,8 +135,11 @@ build_arch() {
     )
     local flags
     flags="$(extra_flags "$arch" "$cc_path")"
+    # NL_LANG_ENABLE：lang API 门控宏——CMake 在 BUILD_LANG=ON 时已全局定义
+    # （CMakeLists.txt add_compile_definitions），此处显式传入双保险，避免
+    # 任何 target 因未链 netleaf_lang 被裁剪声明（宏退化静默 no-op）。
+    cmake_args+=("-DCMAKE_C_FLAGS=-DNL_LANG_ENABLE${flags:+ ${flags}}")
     if [[ -n "$flags" ]]; then
-        cmake_args+=("-DCMAKE_C_FLAGS=${flags}")
         cmake_args+=("-DCMAKE_EXE_LINKER_FLAGS=${flags}")
         cmake_args+=("-DCMAKE_SHARED_LINKER_FLAGS=${flags}")
     fi

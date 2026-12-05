@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "netleaf_lang.h"
 #include "netleaf_module.h"
+#define NL_LOG_LANG_IMPL   /* 本单元生成 core 日志词条表（其他单元只取枚举） */
 #include "../common/nl_log_lang.h"   /* core 日志词条表（在 lang 中注册并应用） */
 #include <stdio.h>
 #include <string.h>

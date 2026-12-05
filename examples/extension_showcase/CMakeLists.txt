@@ -130,6 +130,11 @@ target_include_directories(extension_showcase PRIVATE
     "${SHOWCASE_DIR}"
 )
 
+# NL_LANG_ENABLE：本示例的 lang API 门控宏。此处 netleaf_lang 是 find_library
+# 找到的 IMPORTED target，不带主工程 target_compile_definitions(PUBLIC) 的
+# 传递定义，需显式补上——否则 netleaf_lang.h 声明被裁剪、调用静默 no-op。
+target_compile_definitions(extension_showcase PRIVATE NL_LANG_ENABLE)
+
 target_link_libraries(extension_showcase PRIVATE
     netleaf_core
     netleaf_lang

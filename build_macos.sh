@@ -112,7 +112,8 @@ build_macos() {
         -DBUILD_TLS3=ON \
         -DBUILD_LANG=ON \
         -DBUILD_MQTT=ON \
-        -DBUILD_MQTT_SERVER=ON; then
+        -DBUILD_MQTT_SERVER=ON \
+        -DCMAKE_C_FLAGS="-DNL_LANG_ENABLE"; then
         echo -e "${RED}[FAIL] configure failed: macOS ${arch}${NC}"
         return 1
     fi

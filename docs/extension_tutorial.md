@@ -89,7 +89,9 @@ gcc -shared -fPIC -std=c99 -Iinclude -Iexamples/extension_showcase -DNL_EXTENSIO
     examples/extension_showcase/showcase_extension.c \
     -o libnetleaf_extension_showcase.so -Lbuild/lib -lnetleaf
 
-gcc -std=c99 -Iinclude -Iexamples/extension_showcase \
+# -DNL_LANG_ENABLE：demo 大量调用 nl_lang_* API，不加该宏时
+# netleaf_lang.h 的声明被门控裁剪，API 静默退化为 no-op 宏
+gcc -std=c99 -DNL_LANG_ENABLE -Iinclude -Iexamples/extension_showcase \
     examples/extension_showcase/extension_showcase_demo.c \
     -o extension_showcase -Lbuild/lib -lnetleaf -lnetleaf_lang \
     -L. -lnetleaf_extension_showcase
@@ -101,7 +103,8 @@ gcc -shared -std=c99 -Iinclude -Iexamples\extension_showcase -DNL_EXTENSION_EXPO
     examples\extension_showcase\showcase_extension.c ^
     -o netleaf_extension_showcase.dll -Lbuild\lib -lnetleaf
 
-gcc -std=c99 -Iinclude -Iexamples\extension_showcase ^
+:: -DNL_LANG_ENABLE：同上，demo 的 nl_lang_* 调用需要完整声明
+gcc -std=c99 -DNL_LANG_ENABLE -Iinclude -Iexamples\extension_showcase ^
     examples\extension_showcase\extension_showcase_demo.c ^
     -o extension_showcase.exe -Lbuild\lib -lnetleaf -lnetleaf_lang ^
     -L. -lnetleaf_extension_showcase
@@ -115,8 +118,9 @@ gcc -std=c99 -Iinclude -Iexamples\extension_showcase ^
 - `extension_showcase.exe`（宿主演示程序）
 
 > 使用 MinGW / GCC / Clang 均可（MSVC 自 v3.1.0-11/28-4 起不再支持）。示例源码使用 C99 标准，仅依赖主库公开头文件。
+> 手动编译调用 `nl_lang_*` 的代码时必须加 `-DNL_LANG_ENABLE`（走 CMake 构建则无需——`BUILD_LANG=ON` 时 CMake 已自动定义，见 `CMakeLists.txt`）。不加时头文件 API 声明被门控裁剪，调用静默退化为 no-op 宏，不报错但功能失效。
 > 仅做语法检查（无需先构建主库）：
-> `gcc -fsyntax-only -std=c99 -Wall -Wextra -Wpedantic -Iinclude -Iexamples/extension_showcase examples/extension_showcase/extension_showcase_demo.c`
+> `gcc -fsyntax-only -std=c99 -Wall -Wextra -Wpedantic -DNL_LANG_ENABLE -Iinclude -Iexamples/extension_showcase examples/extension_showcase/extension_showcase_demo.c`
 
 ### 3.2 运行示例
 

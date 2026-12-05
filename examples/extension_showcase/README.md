@@ -92,7 +92,8 @@ gcc -shared -fPIC -std=c99 -Iinclude -Iexamples/extension_showcase -DNL_EXTENSIO
     examples/extension_showcase/showcase_extension.c \
     -o libnetleaf_extension_showcase.so -Lbuild/lib -lnetleaf
 
-gcc -std=c99 -Iinclude -Iexamples/extension_showcase \
+# -DNL_LANG_ENABLE：demo 调用 nl_lang_* API，不加时声明被门控裁剪、静默 no-op
+gcc -std=c99 -DNL_LANG_ENABLE -Iinclude -Iexamples/extension_showcase \
     examples/extension_showcase/extension_showcase_demo.c \
     -o extension_showcase -Lbuild/lib -lnetleaf -lnetleaf_lang \
     -L. -lnetleaf_extension_showcase
@@ -104,15 +105,20 @@ gcc -shared -std=c99 -Iinclude -Iexamples\extension_showcase -DNL_EXTENSION_EXPO
     examples\extension_showcase\showcase_extension.c ^
     -o netleaf_extension_showcase.dll -Lbuild\lib -lnetleaf
 
-gcc -std=c99 -Iinclude -Iexamples\extension_showcase ^
+:: -DNL_LANG_ENABLE：同上
+gcc -std=c99 -DNL_LANG_ENABLE -Iinclude -Iexamples\extension_showcase ^
     examples\extension_showcase\extension_showcase_demo.c ^
     -o extension_showcase.exe -Lbuild\lib -lnetleaf -lnetleaf_lang ^
     -L. -lnetleaf_extension_showcase
 ```
 
+> 手动编译调用 `nl_lang_*` 的代码必须加 `-DNL_LANG_ENABLE`（CMake 构建无需，
+> `BUILD_LANG=ON` 时自动定义）；不加时 API 声明被门控裁剪，调用静默退化为 no-op 宏。
+>
 > 仅做语法检查（无需已构建主库）：
 > ```bash
-> gcc -fsyntax-only -std=c99 -Wall -Wextra -Wpedantic -Iinclude -Iexamples/extension_showcase \
+> gcc -fsyntax-only -std=c99 -Wall -Wextra -Wpedantic -DNL_LANG_ENABLE \
+>     -Iinclude -Iexamples/extension_showcase \
 >     examples/extension_showcase/extension_showcase_demo.c
 > ```
 

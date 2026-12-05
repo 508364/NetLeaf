@@ -298,6 +298,11 @@ endif()
 # Lang 为官方软依赖：BUILD_LANG=ON 时构建并定义 NL_LANG_ENABLE；OFF 时扩展
 # 不链接 lang，netleaf_lang.h 中的声明/宏退化为 no-op，无需改动扩展源码。
 if(BUILD_LANG)
+    # 全局定义 NL_LANG_ENABLE：门控声明（netleaf_lang.h 第62行起）不再依赖
+    # "target 恰好链接了 netleaf_lang"——任何 CMake 构建的 target 都能拿到
+    # 完整 API 声明；漏链 lang 的调用方从"宏退化静默 no-op"变为链接期显式报错。
+    # 手动 gcc 编译（不走 CMake）仍需自行 -DNL_LANG_ENABLE，见 docs/extension_tutorial.md。
+    add_compile_definitions(NL_LANG_ENABLE)
     add_subdirectory(src/lang)
 endif()
 add_subdirectory(src/ipc)

@@ -70,9 +70,10 @@ enum {
     NL_LOGMSG_TLS_HS_FAIL          = 53
 };
 
-/* 词条表与注册函数仅在链接了 lang 的编译单元（lang 扩展等）生成；
- * core 侧只取上面的枚举，避免 static 表 unused 告警。 */
-#ifdef NL_LANG_ENABLE
+/* 词条表与注册函数仅在 lang 扩展的编译单元生成（NL_LOG_LANG_IMPL 由
+ * src/lang/netleaf_lang.c 在 include 前定义）；其余编译单元（core 等）
+ * 只取上面的枚举——即使全局定义了 NL_LANG_ENABLE 也不生成 static 表。 */
+#if defined(NL_LANG_ENABLE) && defined(NL_LOG_LANG_IMPL)
 
 /* 本词条集支持的语言（linkagg 等先例：NL_LANG_CODES 用在初始化器） */
 static const char* nl_log_lang_codes[] = NL_LANG_CODES("en_us", "zh_cn");

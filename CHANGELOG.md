@@ -1,5 +1,21 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/05-5c（2026-12-05）
+
+### NL_LANG_ENABLE 编译门控落实（CMake 全局 + 脚本 + 文档）
+
+**问题**：`netleaf_lang.h` 的 API 声明在 `#ifdef NL_LANG_ENABLE` 门控内，未定义该宏时声明被裁剪、`nl_lang_*` 调用静默退化为 no-op 宏（不报错但功能失效）。CMake 路径靠"target 链接 netleaf_lang 时 PUBLIC 传递"自动定义，但存在两类缺口：手动 gcc 编译（文档命令未带 -D）与示例 CMake 的 IMPORTED target（find_library 创建的 target 不继承主工程 PUBLIC 定义）。
+
+**落实**：
+
+- **CMakeLists.txt**：`BUILD_LANG=ON` 时 `add_compile_definitions(NL_LANG_ENABLE)` 全局定义——任何 CMake 构建的 target 都拿到完整声明，漏链 lang 的调用方从"宏退化静默 no-op"变为链接期显式报错；`BUILD_LANG=OFF` 行为不变（退化机制保留）
+- **词条表守卫加固**：`nl_log_lang.h` 表条件改为 `NL_LANG_ENABLE && NL_LOG_LANG_IMPL`（仅 `src/lang/netleaf_lang.c` 定义），全局宏下 core 不再生成 static 表（避免 unused 告警回归）
+- **5 个编译脚本**（build_all.sh / build_all-Clang.bat / build_macos.sh / build_android.sh / build_android.bat）：cmake 参数显式追加 `-DCMAKE_C_FLAGS=-DNL_LANG_ENABLE` 双保险
+- **示例 CMake**：`extension_showcase` target 补 `target_compile_definitions(... NL_LANG_ENABLE)`（IMPORTED target 缺口）
+- **文档**（docs/extension_tutorial.md、examples/extension_showcase/README.md）：手动编译命令（Linux/macOS/Windows 与 `-fsyntax-only` 共 6 处）补 `-DNL_LANG_ENABLE`，并注明"不加时声明被门控裁剪、调用静默退化"
+
+**验证**：构建 0 警告 0 错误，ctest **12/12 通过**；flags.make 确认 `netleaf_core` / `netleaf_lang` 均带 `-DNL_LANG_ENABLE`。
+
 ## v3.1.0-12/05-5b（2026-12-05）
 
 ### 日志来源前缀 [source]（扩展按识别 id 接入）+ 修复对端 IP 显示
