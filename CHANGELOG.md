@@ -1,5 +1,28 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/06-6a（2026-12-06）
+
+### REST 路由能力（两条服务路径接入 + 请求/响应辅助）
+
+**背景**：库只有静态表路由与反代，缺少带路径参数、方法分发的动态 REST 路由，对外接口类应用接入成本高。
+
+**核心层**（平台无关，`include/nl_rest.h` + `src/common/nl_rest.c`，三平台共用）：
+
+- **路由匹配**：按斜杠分段比较；`:name` 捕获单段、尾部独立星号段匹配其后全部路径；按 GET/POST/PUT/DELETE/PATCH 等方法分发（`NL_REST_ANY` 任意方法）；path 命中但方法不符自动回 **405 + Allow 头**
+- **请求上下文**：`nl_rest_param`（路径参数）、`nl_rest_query`（query 预解析键值）、`nl_rest_header`（请求头，大小写不敏感）
+- **响应辅助**：`nl_rest_resp_status` / `nl_rest_resp_header` / `nl_rest_resp_text` / `nl_rest_resp_json` / `nl_rest_resp_json_obj`（复用 `nl_json_stringify`）/ `nl_rest_resp_html`
+- **一站式 `nl_rest_serve()`**：原始请求字节 → 解析 → 匹配 → handler → 完整 HTTP 响应字节；HEAD 自动去 body（Content-Length 保留）、204 去 body
+
+**两条服务路径接入**（无匹配均回退原有处理，可与静态路由/反代共存）：
+
+- **nl_server**：`nl_server_set_rest()` 挂载，legacy 与 worker 两处 handler 调用点优先走 REST
+- **Web 引擎**：`nl_web_add_route_handler()` 注册（懒创建路由器），三平台数据驱动引擎在静态表查找前插入 REST 段——Linux epoll / macOS kqueue / Windows IOCP 同构；分包请求（头/body 未齐）保留缓冲等待追加；非 HTTP 字节流（TCP 透传首包）回退原流程按路由类型处理，不破坏隧道
+- **方法解析统一**：三平台请求行方法解析改用公共层 `nl_px_parse_method`（9 种方法），修复 PATCH 等此前回退 GET 导致方法分发失准的问题
+
+**示例与文档**：`examples/rest_kv`（Web 引擎 CRUD 全套 + README 手动编译与 curl 命令）；README 新增"REST 路由"特性条目与使用示例章节。
+
+**验证**：构建 0 警告 0 错误；新增 `test_rest` 单测 **32/32 通过**（参数/通配/方法分发/405+Allow/query/HEAD/坏请求）；两条路径 curl 实测 **14/14 通过**（含分包 POST 头体分次到达）；ctest 全量 **13/13 通过**。macOS/Windows 为同构同步（本机无法编译，靠结构对照自查）。
+
 ## v3.1.0-12/05-5c（2026-12-05）
 
 ### NL_LANG_ENABLE 编译门控落实（CMake 全局 + 脚本 + 文档）

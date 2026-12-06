@@ -141,6 +141,18 @@ target_compile_definitions(test_http_frames PRIVATE NL_HTTP_STATIC)
 add_test(NAME HttpFramesTest COMMAND test_http_frames)
 
 # ----------------------------------------------------------------
+# 6a. test_rest — REST 路由核心逻辑（路径参数/方法分发/405/query/
+#     header/通配/HEAD，纯内存回环不触网）
+# ----------------------------------------------------------------
+add_executable(test_rest test_rest.c)
+target_link_libraries(test_rest PRIVATE netleaf_core)
+if(WIN32)
+    target_link_libraries(test_rest PRIVATE ${NL_TEST_SYS_LIBS})
+endif()
+target_include_directories(test_rest PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME RestTest COMMAND test_rest)
+
+# ----------------------------------------------------------------
 # 6b. test_https_ws — WSS 同端口集成测试（第206轮）
 #     HTTPS 与 WSS 共用一个 nlh_tls_server：101 升级、echo、并存、CLOSE
 #     证书用 mbedtls 自带 server1 自签（NL_TEST_CERT_DIR 注入源码路径）

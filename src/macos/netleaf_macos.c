@@ -36,6 +36,7 @@
 #include "../common/nl_px_local.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
 #include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
+#include "nl_rest.h"                  /* REST 路由（nl_server / web 引擎共用） */
 
 #define MAX_EVENTS 1024
 #define BUFFER_SIZE 8192
@@ -86,6 +87,9 @@ struct nl_server {
     /* worker 池必须经 nl_server_start_workers() 显式启用；
      * 未启用时 TCP/HTTP/WS 由 kqueue 监听线程就地处理。 */
     int worker_pool_enabled;
+    /* REST 路由器（nl_server_set_rest 挂载，调用方持有所有权）；
+     * 非空时请求优先走 REST 分发，无匹配回退 handler。 */
+    nl_rest_router_t* rest;
 };
 
 struct nl_client {
@@ -245,12 +249,9 @@ static int parse_http_request(const char* data, size_t len,
         *space1 = '\0';
         *space2 = '\0';
 
-        // Parse method
-        if (strncmp(line, "GET", 3) == 0) *method = NL_METHOD_GET;
-        else if (strncmp(line, "POST", 4) == 0) *method = NL_METHOD_POST;
-        else if (strncmp(line, "PUT", 3) == 0) *method = NL_METHOD_PUT;
-        else if (strncmp(line, "DELETE", 6) == 0) *method = NL_METHOD_DELETE;
-        else *method = NL_METHOD_GET;
+        // Parse method（公共层统一映射：PATCH/HEAD/OPTIONS/TRACE/CONNECT
+        // 不再回退 GET——REST 方法分发依赖完整方法集）
+        *method = (nl_http_method_t)nl_px_parse_method(line);
 
         // Parse path
         strncpy(path, space1 + 1, path_size - 1);
@@ -477,7 +478,13 @@ static void* listener_thread(void* arg) {
                         char* response = NULL;
                         size_t response_len = 0;
 
-                        server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+                        if (server->rest &&
+                            nl_rest_serve(server->rest, req->data, nl_buffer_size(req),
+                                          &response, &response_len) == NL_REST_DONE) {
+                            /* REST 分发已生成完整响应（日志/发送/keepalive 走下方公共路径） */
+                        } else {
+                            server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+                        }
 
                         /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
                         nl_filesrv_log_request(fd, (int)method, path, response, response_len);
@@ -597,7 +604,13 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             } else {
             char* response = NULL;
             size_t response_len = 0;
-            server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            if (server->rest &&
+                nl_rest_serve(server->rest, req->data, nl_buffer_size(req),
+                              &response, &response_len) == NL_REST_DONE) {
+                /* REST 分发已生成完整响应 */
+            } else {
+                server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            }
 
             /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
             nl_filesrv_log_request(fd, (int)method, path, response, response_len);
@@ -868,6 +881,10 @@ int nl_server_start_workers(nl_server_t* server) {
     if (server->running) return NL_ERROR;
     server->worker_pool_enabled = 1;
     return NL_OK;
+}
+
+void nl_server_set_rest(nl_server_t* server, nl_rest_router_t* router) {
+    if (server) server->rest = router;   /* 不接管所有权：调用方负责销毁 */
 }
 
 void nl_server_set_handler(nl_server_t* server, nl_request_handler handler, void* user_data) {
@@ -1936,6 +1953,8 @@ struct nl_web_server {
     nl_web_route_t** route_hash;
     int route_hash_size;
     int route_hash_count;
+    // REST 动态路由（nl_web_add_route_handler 懒创建，服务端持有并销毁）
+    nl_rest_router_t* rest;
     // 数据驱动反向代理引擎（kqueue 多路复用 + ring buffer 状态表）：
     // 不为每个连接建对象，状态编码为 8 位无状态字节 + fd 映射整数数组。
     // P1: 引擎状态抽为 nl_web_macos_engine_t 子结构；P6: server 持有 engines[N]，
@@ -3347,6 +3366,51 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
                         continue;
                     }
+                    /* ---- REST 动态路由（静态表未命中前，数据驱动引擎路径）----
+                     * 自包含等待：头/CL/body 未齐 → 保留缓冲 continue（等下次可读）；
+                     * 命中 → 同步 send + pr_mac_conn_finish 收口；未命中回退静态查找。 */
+                    if (s->rest) {
+                        int r_hstart = (int)(line_end - hbuf) + 1;
+                        char* r_hend = (char*)nl_px_find_hdr_end(hbuf + r_hstart,
+                                                                 (size_t)(*hlen - r_hstart));
+                        if (r_hend) {
+                        char* r_hdrs = hbuf + r_hstart;
+                        size_t r_hl = (size_t)((r_hend + 4) - r_hdrs);
+                        int r_ka = 0;
+                        long long r_cl = nl_px_req_eval(proto, r_hdrs, r_hl, &r_ka);
+                        if (r_cl >= 0) {
+                        int r_boff = (int)(r_hend + 4 - hbuf);
+                        if ((long long)(*hlen - r_boff) >= r_cl) {
+                        char* r_out = NULL;
+                        size_t r_outlen = 0;
+                        int r_rrc = nl_rest_serve(s->rest, hbuf,
+                                                  (size_t)r_boff + (r_cl > 0 ? (size_t)r_cl : 0),
+                                                  &r_out, &r_outlen);
+                        if (r_ka) eng->pr_state[idx] |= PR_ST_KA;
+                        else      eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
+                        if (r_rrc == NL_REST_DONE) {
+                            if (r_out && r_outlen > 0) send(cfd, r_out, r_outlen, 0);
+                            free(r_out);
+                            /* body 剻离（同下方本地路由逻辑）：管道化残留保留 */
+                            int r_tail = *hlen - r_boff - (int)(r_cl > 0 ? r_cl : 0);
+                            if (r_tail > 0) memmove(hbuf, hbuf + r_boff + (int)(r_cl > 0 ? r_cl : 0),
+                                                    (size_t)r_tail);
+                            *hlen = r_tail > 0 ? r_tail : 0;
+                            if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+                            hbuf[*hlen] = '\0';
+                            (void)pr_mac_conn_finish(eng, idx);   /* 复用/关按状态机 */
+                            continue;
+                        }
+                        /* BAD（非 HTTP 字节流，如 TCP 透传首包）与 NOMATCH：
+                         * 均回退原流程按路由类型处理 */
+                        } else {
+                            continue;   /* body 未齐：保留缓冲等追加，勿落静态 404 */
+                        }   /* body 齐 */
+                        }   /* CL 合法 */
+                        }   /* 头齐（8KB 仍无终止符同样回退：原流程自判） */
+                        if (!r_hend && *hlen < 8192) continue;   /* 头未齐：等追加 */
+                    }
+
                     int ridx = pr_lookup_route_idx(s, path);
                     nl_web_route_t* r = NULL;
                     pthread_mutex_lock(&s->mutex);
@@ -3969,6 +4033,35 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
         }
     }
 
+    /* REST 动态路由优先（路径参数 :id / 方法分发）：命中直接响应回收；
+     * 无匹配回退下方静态内容路由（共存，不破坏既有行为）。
+     * 注意：本路径为单次 recv 模型（与静态路由一致），请求须一包到齐。 */
+    if (server->rest) {
+        char* rest_out = NULL;
+        size_t rest_len = 0;
+        int rrc = nl_rest_serve(server->rest, buffer, (size_t)received,
+                                &rest_out, &rest_len);
+        if (rrc == NL_REST_DONE) {
+            if (rest_out && rest_len > 0) {
+                ssize_t total = 0;
+                while (total < (ssize_t)rest_len) {
+                    ssize_t w = send(client, rest_out + total, rest_len - total, 0);
+                    if (w <= 0) break;
+                    total += w;
+                }
+            }
+            free(rest_out);
+            close(client);
+            return;
+        }
+        if (rrc == NL_REST_BAD) {
+            send_http_error(client, 400, "Bad Request");
+            close(client);
+            return;
+        }
+        /* NL_REST_NOMATCH：继续静态路由查找 */
+    }
+
     pthread_mutex_lock(&server->mutex);
     // 使用 hash 表 O(1) 查找路由；若 hash 未初始化则回退到线性链表
     nl_web_route_t* route = nl_route_hash_lookup_simple(server, norm_path);
@@ -4420,7 +4513,10 @@ nl_web_server_t* nl_web_create(int port) {
 
 void nl_web_destroy(nl_web_server_t* server) {
     if (!server) return;
-    
+
+    nl_rest_router_destroy(server->rest);   /* REST 路由器随服务销毁 */
+    server->rest = NULL;
+
     pthread_mutex_lock(&g_web_servers_mutex);
     struct nl_web_server** pp = &g_web_servers;
     while (*pp) {
@@ -5544,6 +5640,27 @@ int nl_web_add_route(nl_web_server_t* server, const char* path, const char* cont
     }
     pthread_mutex_unlock(&server->mutex);
     return NL_ENOMEM;
+}
+
+nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
+                                     const char* pattern,
+                                     nl_rest_handler_t handler,
+                                     void* userdata) {
+    if (!server || !pattern || !handler) return NL_EINVAL;
+    pthread_mutex_lock(&server->mutex);
+    if (!server->rest) {
+        server->rest = nl_rest_router_create();
+        if (!server->rest) {
+            pthread_mutex_unlock(&server->mutex);
+            return NL_ENOMEM;
+        }
+    }
+    nl_status_t rc = nl_rest_add(server->rest, method, pattern, handler, userdata);
+    pthread_mutex_unlock(&server->mutex);
+    if (rc == NL_OK) nl_log(NL_LOG_INFO, "Web: REST route %s %s added",
+                            method == NL_REST_ANY ? "ANY" : nl_px_method_name(method),
+                            pattern);
+    return rc;
 }
 
 int nl_web_remove_route(nl_web_server_t* server, const char* path) {

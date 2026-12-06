@@ -246,6 +246,9 @@ set(NETLEAF_COMMON_SOURCES
     # 第206轮去重：WS 升级握手/帧解析/帧构造纯逻辑（三平台
     # netleaf_websocket_<plat>.c 共用；与 websocket 一样无条件编入核心库）
     src/common/nl_ws_frame.c
+    # REST 风格路由（路径参数/方法分发/请求上下文/响应辅助，
+    # nl_server 与 web 引擎两条路径共用；平台无关）
+    src/common/nl_rest.c
 )
 
 set(NETLEAF_CORE_SOURCES

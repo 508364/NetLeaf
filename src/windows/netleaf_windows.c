@@ -19,6 +19,7 @@
 #include "../common/nl_px_local.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
 #include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
+#include "nl_rest.h"                  /* REST 路由（nl_server / web 引擎共用） */
 
 #ifdef NETLEAF_LEGACY_WORKER_POOL
 #include "netleaf_worker_pool_windows.h"
@@ -96,6 +97,8 @@ struct nl_server {
     SOCKET accept_client;         // AcceptEx 备用 socket（预创建）
     HANDLE* io_threads;           // 完成消费线程（listener 自身为线程 0）
     int num_io_threads;
+    // REST 路由器（nl_server_set_rest 挂载，调用方持有所有权）
+    nl_rest_router_t* rest;
     // ---- UDP IOCP 接收环（多槽 outstanding WSARecvFrom，取代旧单缓冲） ----
     // nl_server_start 分配（仅 UDP），nl_server_destroy 在 fd 关闭后释放 ——
     // closesocket 会以 aborted 完成写回各槽 OVERLAPPED，故槽位必须活到 fd 关闭之后。
@@ -251,11 +254,9 @@ static int parse_http_request(const char* data, size_t len,
         *space1 = '\0';
         *space2 = '\0';
 
-        if (strncmp(line, "GET", 3) == 0) *method = NL_METHOD_GET;
-        else if (strncmp(line, "POST", 4) == 0) *method = NL_METHOD_POST;
-        else if (strncmp(line, "PUT", 3) == 0) *method = NL_METHOD_PUT;
-        else if (strncmp(line, "DELETE", 6) == 0) *method = NL_METHOD_DELETE;
-        else *method = NL_METHOD_GET;
+        /* 公共层统一映射：PATCH/HEAD/OPTIONS/TRACE/CONNECT 不再回退 GET
+         * ——REST 方法分发依赖完整方法集 */
+        *method = (nl_http_method_t)nl_px_parse_method(line);
 
         strncpy(path, space1 + 1, path_size - 1);
         path[path_size - 1] = '\0';
@@ -453,7 +454,13 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
             } else {
             char* response = NULL;
             size_t response_len = 0;
-            server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            if (server->rest &&
+                nl_rest_serve(server->rest, c->buf, (size_t)c->len,
+                              &response, &response_len) == NL_REST_DONE) {
+                /* REST 分发已生成完整响应 */
+            } else {
+                server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            }
 
             /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
             nl_filesrv_log_request((intptr_t)c->fd, (int)method, path, response, response_len);
@@ -1007,6 +1014,10 @@ int nl_server_start_workers(nl_server_t* server) {
     if (!server) return NL_EINVAL;
     /* Windows 服务端是纯 IOCP（listener 线程自身参与完成处理），没有 worker 池 */
     return NL_OK;
+}
+
+void nl_server_set_rest(nl_server_t* server, nl_rest_router_t* router) {
+    if (server) server->rest = router;   /* 不接管所有权：调用方负责销毁 */
 }
 
 void nl_server_set_handler(nl_server_t* server, nl_request_handler handler, void* user_data) {
@@ -2185,6 +2196,8 @@ struct nl_web_server {
     nl_web_route_t** route_hash;
     int route_hash_size;
     int route_hash_count;
+    // REST 动态路由（nl_web_add_route_handler 懒创建，服务端持有并销毁）
+    nl_rest_router_t* rest;
     // 数据驱动反向代理引擎（select 多路复用 + ring 状态表）
     SOCKET *pr_fd_client;      // [idx] -> 客户端 SOCKET
     SOCKET *pr_fd_upstream;    // [idx] -> 上游 SOCKET（0=未连接）
@@ -3760,6 +3773,79 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 }
                 s->pr_up[idx].req_is_head = (strcmp(method, "HEAD") == 0) ? 1 : 0;
 
+                /* ---- REST 动态路由（静态表未命中前，IOCP 引擎路径）----
+                 * 自包含等待：头/CL/body 未齐 → post WSARecv 等追加；命中 →
+                 * 临时切阻塞同步 send（TRACE 先例）+ drain/KA/close 收口；
+                 * 未命中回退静态查找。 */
+                if (s->rest) {
+                    int r_start = (int)(line_end - hbuf) + 1;
+                    char* r_hend = (char*)nl_px_find_hdr_end(hbuf + r_start,
+                                                             (size_t)(*hlen - r_start));
+                    if (!r_hend) {
+                        if (*hlen < 8192) {
+                            pr_iocp_ctx_t* r_cctx = &((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[idx];
+                            WSABUF r_ws = {(ULONG)(8192 - *hlen), hbuf + *hlen};
+                            DWORD r_fl = 0, r_du = 0;
+                            WSARecv(cfd, &r_ws, 1, &r_du, &r_fl, (LPOVERLAPPED)r_cctx, NULL);
+                            return;                          /* 头未齐：等追加 */
+                        }
+                        /* 8KB 仍无头终止符：回退原流程判定（TCP 透传/超大头 400 各归各） */
+                    } else {
+                    char* r_hdrs = hbuf + r_start;
+                    size_t r_hl = (size_t)((r_hend + 4) - r_hdrs);
+                    int r_ka = 0;
+                    long long r_cl = nl_px_req_eval(proto, r_hdrs, r_hl, &r_ka);
+                    if (r_cl >= 0) {
+                    int r_boff = (int)(r_hend + 4 - hbuf);
+                    if ((long long)(*hlen - r_boff) >= r_cl) {
+                    char* r_out = NULL;
+                    size_t r_outlen = 0;
+                    int r_rrc = nl_rest_serve(s->rest, hbuf,
+                                              (size_t)r_boff + (r_cl > 0 ? (size_t)r_cl : 0),
+                                              &r_out, &r_outlen);
+                    if (r_ka) s->pr_state[idx] |= PR_ST_KA;
+                    else      s->pr_state[idx] &= (uint8_t)~PR_ST_KA;
+                    if (r_rrc == NL_REST_DONE) {
+                        /* 临时切阻塞同步发（TRACE 先例）+ 剥离 + 状态机收口 */
+                        u_long r_nb = 0;
+                        ioctlsocket(cfd, FIONBIO, &r_nb);
+                        if (r_out && r_outlen > 0) send(cfd, r_out, r_outlen, 0);
+                        free(r_out);
+                        int r_tail = *hlen - r_boff - (int)(r_cl > 0 ? r_cl : 0);
+                        if (r_tail > 0) memmove(hbuf, hbuf + r_boff + (int)(r_cl > 0 ? r_cl : 0),
+                                                (size_t)r_tail);
+                        *hlen = r_tail > 0 ? r_tail : 0;
+                        if (s->pr_req_drain) s->pr_req_drain[idx] = 0;
+                        hbuf[*hlen] = '\0';
+                        int r_has_drain = (s->pr_req_drain && s->pr_req_drain[idx] > 0);
+                        if (r_has_drain) {
+                            s->pr_state[idx] |= PR_ST_DRAIN;
+                            pr_post_drain_recv(s, idx);
+                            return;
+                        }
+                        if ((s->pr_state[idx] & PR_ST_KA) && *hlen == 0) {
+                            pr_conn_keep_win(s, idx);
+                            return;
+                        }
+                        pr_close_defer(defer, ndefer, cfd);
+                        pr_free_slot(s, idx);
+                        return;
+                    }
+                    /* BAD（非 HTTP 字节流，如 TCP 透传首包）与 NOMATCH：
+                     * 均回退原流程按路由类型处理 */
+                    } else {
+                        /* body 未齐：post WSARecv 等追加（勿落静态 404） */
+                        pr_iocp_ctx_t* r_cctx = &((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[idx];
+                        WSABUF r_ws = {(ULONG)(8192 - *hlen), hbuf + *hlen};
+                        DWORD r_fl = 0, r_du = 0;
+                        WSARecv(cfd, &r_ws, 1, &r_du, &r_fl, (LPOVERLAPPED)r_cctx, NULL);
+                        return;
+                    }   /* body 齐 */
+                    }   /* CL 合法（非法 CL 回退原流程 400） */
+                    }   /* 头齐 */
+                    /* NOMATCH：回退静态查找（KA 位已按本请求头记录） */
+                }
+
                 // 第204轮缺陷4：一次临界区内拿到下标+指针（Windows 临界区同线程
                 // 可递归进入，外层只产生一次真实争用，替代原先两次 Enter/Leave）；
                 // 并缓存给 plan_build 内部 lookup，免再走两次 s->mutex。
@@ -4966,6 +5052,35 @@ static void nl_handle_client(nl_web_server_t* server, SOCKET client) {
         }
     }
 
+    /* REST 动态路由优先（路径参数 :id / 方法分发）：命中直接响应回收；
+     * 无匹配回退下方静态内容路由（共存，不破坏既有行为）。
+     * 注意：本路径为单次 recv 模型（与静态路由一致），请求须一包到齐。 */
+    if (server->rest) {
+        char* rest_out = NULL;
+        size_t rest_len = 0;
+        int rrc = nl_rest_serve(server->rest, buffer, (size_t)received,
+                                &rest_out, &rest_len);
+        if (rrc == NL_REST_DONE) {
+            if (rest_out && rest_len > 0) {
+                int total = 0;
+                while (total < (int)rest_len) {
+                    int w = send(client, rest_out + total, (int)rest_len - total, 0);
+                    if (w <= 0) break;
+                    total += w;
+                }
+            }
+            free(rest_out);
+            closesocket(client);
+            return;
+        }
+        if (rrc == NL_REST_BAD) {
+            send_http_error(client, 400, "Bad Request");
+            closesocket(client);
+            return;
+        }
+        /* NL_REST_NOMATCH：继续静态路由查找 */
+    }
+
     EnterCriticalSection(&server->mutex);
     // 使用 hash 表 O(1) 查找路由；若 hash 未初始化则回退到线性链表
     nl_web_route_t* route = nl_route_hash_lookup_simple(server, norm_path);
@@ -5402,7 +5517,10 @@ nl_web_server_t* nl_web_create(int port) {
 
 void nl_web_destroy(nl_web_server_t* server) {
     if (!server) return;
-    
+
+    nl_rest_router_destroy(server->rest);   /* REST 路由器随服务销毁 */
+    server->rest = NULL;
+
     init_web_mutex();
     EnterCriticalSection(&g_web_servers_mutex);
     struct nl_web_server** pp = &g_web_servers;
@@ -6094,6 +6212,27 @@ int nl_web_add_route(nl_web_server_t* server, const char* path, const char* cont
     }
     LeaveCriticalSection(&server->mutex);
     return NL_ENOMEM;
+}
+
+nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
+                                     const char* pattern,
+                                     nl_rest_handler_t handler,
+                                     void* userdata) {
+    if (!server || !pattern || !handler) return NL_EINVAL;
+    EnterCriticalSection(&server->mutex);
+    if (!server->rest) {
+        server->rest = nl_rest_router_create();
+        if (!server->rest) {
+            LeaveCriticalSection(&server->mutex);
+            return NL_ENOMEM;
+        }
+    }
+    nl_status_t rc = nl_rest_add(server->rest, method, pattern, handler, userdata);
+    LeaveCriticalSection(&server->mutex);
+    if (rc == NL_OK) nl_log(NL_LOG_INFO, "Web: REST route %s %s added",
+                            method == NL_REST_ANY ? "ANY" : nl_px_method_name(method),
+                            pattern);
+    return rc;
 }
 
 int nl_web_remove_route(nl_web_server_t* server, const char* path) {

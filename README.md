@@ -34,6 +34,8 @@
 
 - **智能路由 / 多语言 / Vue 集成** - 404 路由建议、国际化错误消息、后端 Vue 组件生成
 
+- **REST 路由（v3.1.0）** - 路径参数（`/users/:id`）、尾部通配、按 GET/POST/PUT/DELETE/PATCH 分发（path 命中方法不符自动 405 + Allow 头），请求头/query 读取与 JSON/HTML/text 响应辅助；`nl_server` 与全异步 Web 引擎两条路径共用（`nl_rest.h`）
+
 - **IPC / 链接聚合** - 命名管道/Unix Socket 进程间通信、同端口负载均衡
 
 - **动态编码** - UTF-8/GBK/Big5 等自动协商与转码
@@ -226,6 +228,57 @@ nl_web_add_proxy_dir(server, "/api/v2/",  "http://127.0.0.1:9000/v2/");  // 剥�
   （`/api/foo?a=1` → 上游 `/v1/foo?a=1`，等价 nginx `proxy_pass http://backend/v1/;`）；
 - 前缀边界由尾斜杠控制：`/api/` 不匹配 `/apifoo`；可与 `nl_web_add_proxy`
   精确路由混合共存，精确匹配永远优先。
+
+### REST 路由（路径参数 / 方法分发）
+
+> `nl_rest.h`（平台无关，随核心库导出）。两条服务路径共用同一套注册与 handler：
+> `nl_server` 走 `nl_server_set_rest`，Web 引擎走 `nl_web_add_route_handler`。
+> 无匹配时回退原有 handler / 静态路由，可与反代、静态内容共存。
+
+```c
+#include "netleaf.h"
+#include "nl_rest.h"
+
+static void on_get_user(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
+    (void)ud;
+    const char* id = nl_rest_param(req, "id");              // /users/:id 捕获
+    const char* v  = nl_rest_query((nl_rest_req_t*)req, "verbose");  // ?verbose=1
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"id\":\"%s\",\"verbose\":%s}",
+             id, v ? "true" : "false");
+    nl_rest_resp_json(resp, buf);                           // application/json
+}
+
+static void on_create_user(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
+    (void)ud;
+    nl_rest_resp_status(resp, 201);
+    nl_rest_resp_header(resp, "X-REST", "1");
+    nl_rest_resp_json(resp, "{\"ok\":true}");               // req->body 为原始请求体
+}
+
+int main(void) {
+    nl_web_server_t* server = nl_web_create(8080);
+
+    nl_web_add_route_handler(server, NL_METHOD_GET,    "/users/:id",   on_get_user,   NULL);
+    nl_web_add_route_handler(server, NL_METHOD_POST,   "/users",       on_create_user, NULL);
+    nl_web_add_route_handler(server, NL_METHOD_ANY,    "/health",      on_get_user,   NULL);
+
+    nl_web_start(server);
+    /* curl localhost:8080/users/42?verbose=1  -> {"id":"42","verbose":true}
+     * curl -X POST localhost:8080/users       -> 201 {"ok":true}
+     * curl -X PATCH localhost:8080/users/42   -> 405 + Allow 头        */
+    nl_web_stop(server);
+    nl_web_destroy(server);
+    return 0;
+}
+```
+
+- **路径参数**：`:name` 捕获单段（`nl_rest_param` 读取）；尾部独立星号段匹配其后全部路径（如 `/files/` 加星号段捕获 `a/b/c.txt`）。
+- **方法分发**：同一 pattern 可按方法分别注册；`NL_REST_ANY` 匹配任意方法；path 命中但方法不符自动回 405 并带 `Allow` 头。
+- **请求上下文**：`nl_rest_query` 读 query 键值（预解析，最多 8 项）、`nl_rest_header` 读请求头（大小写不敏感）。
+- **响应辅助**：`nl_rest_resp_status` / `nl_rest_resp_header` / `nl_rest_resp_text` / `nl_rest_resp_json` / `nl_rest_resp_json_obj`（复用 `nl_json_stringify`）/ `nl_rest_resp_html`。
+- **nl_server 路径**：`nl_rest_router_t* r = nl_rest_router_create(); nl_rest_add(r, ...); nl_server_set_rest(server, r);`（不接管所有权，销毁由调用方负责）。
+- 完整可运行示例见 [examples/rest_kv](file:///workspace/examples/rest_kv/README.md)（内存 KV 的 CRUD 全套 + curl 体验命令）。
 
 ### MQTT 客户端
 
