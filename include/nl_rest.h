@@ -21,7 +21,8 @@
 #ifndef NETLEAF_NL_REST_H
 #define NETLEAF_NL_REST_H
 
-#include "netleaf.h"   /* nl_http_method_t / NL_API / nl_status_t */
+#include "netleaf.h"    /* nl_http_method_t / NL_API / nl_status_t */
+#include "nl_access.h"  /* nl_access_t（路由器级访问控制守卫） */
 
 /* 任意方法（注册时用） */
 #define NL_REST_ANY            (-1)
@@ -82,6 +83,8 @@ typedef struct nl_rest_route {
 typedef struct nl_rest_router {
     nl_rest_route_t* head;
     int              count;
+    nl_access_t*     access;            /* 访问控制守卫（nl_rest_set_access 挂载，
+                                         * 不接管所有权；NULL=不启用） */
 } nl_rest_router_t;
 
 /* ---- 路由器 ---- */
@@ -131,6 +134,15 @@ NL_API nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
                                             nl_rest_handler_t handler,
                                             void* userdata);
 
+/**
+ * @brief 向 web 引擎的 REST 路由器挂载访问控制（懒创建路由器，服务端持有）
+ *
+ * 挂载后引擎内所有 REST 路由命中时先过守卫；静态/反代路由不受影响。
+ * access 不接管所有权，调用方负责销毁。未调用 add_route_handler 也可用
+ * （内部先建空路由器再挂载）。
+ */
+NL_API void nl_web_set_access(nl_web_server_t* server, nl_access_t* acc);
+
 /* ---- 一站式处理 ---- */
 /**
  * @brief 原始 HTTP 请求 -> 匹配路由 -> 执行 handler -> 完整 HTTP 响应
@@ -142,5 +154,20 @@ NL_API nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
  */
 NL_API int nl_rest_serve(nl_rest_router_t* r, const char* raw, size_t raw_len,
                          char** out, size_t* out_len);
+
+/**
+ * @brief 同 nl_rest_serve，另带对端 fd（访问控制白名单需要真实来源 IP）
+ *
+ * 路由命中（含 405 探测）后、handler 执行前先过路由器的 access 守卫：
+ * 拒绝 -> 本层构造 401/403 响应并返回 NL_REST_DONE。peer_fd 传 -1 表示
+ * 来源未知（白名单场景按未命中拒绝）。未挂 access 时行为与 nl_rest_serve
+ * 完全一致。
+ */
+NL_API int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
+                              intptr_t peer_fd, char** out, size_t* out_len);
+
+/* ---- 访问控制挂载 ---- */
+/** @brief 挂载访问控制到路由器（不接管所有权，调用方负责销毁） */
+NL_API void nl_rest_set_access(nl_rest_router_t* r, nl_access_t* acc);
 
 #endif /* NETLEAF_NL_REST_H */

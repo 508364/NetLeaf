@@ -90,6 +90,9 @@ struct nl_server {
     /* REST 路由器（nl_server_set_rest 挂载，调用方持有所有权）；
      * 非空时请求优先走 REST 分发，无匹配回退 handler。 */
     nl_rest_router_t* rest;
+    /* 访问控制（nl_server_set_access 挂载，调用方持有所有权）；
+     * 非空时进入 handler/REST 前统一判定（IP 黑白名单 + 凭据）。 */
+    nl_access_t* access;
 };
 
 struct nl_client {
@@ -477,13 +480,32 @@ static void* listener_thread(void* arg) {
                         } else {
                         char* response = NULL;
                         size_t response_len = 0;
+                        int acc_denied = 0;
 
+                        /* 全局访问控制（nl_server_set_access）：进 handler 前拦截；
+                         * 未挂载时指针判空，零开销走原路径 */
+                        if (server->access) {
+                            char pip[64], axh[192];
+                            pip[0] = '\0';
+                            if (nl_access_needs_peer(server->access))
+                                nl_access_peer_ip((intptr_t)fd, pip, sizeof(pip));
+                            int ast = nl_access_check(server->access, pip,
+                                                      req->data, nl_buffer_size(req),
+                                                      axh, sizeof(axh));
+                            if (ast) {
+                                nl_access_deny_response(ast, axh, &response, &response_len);
+                                acc_denied = 1;
+                            }
+                        }
+                        if (!acc_denied) {
                         if (server->rest &&
-                            nl_rest_serve(server->rest, req->data, nl_buffer_size(req),
+                            nl_rest_serve_from(server->rest, req->data, nl_buffer_size(req),
+                                          (intptr_t)fd,
                                           &response, &response_len) == NL_REST_DONE) {
                             /* REST 分发已生成完整响应（日志/发送/keepalive 走下方公共路径） */
                         } else {
                             server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+                        }
                         }
 
                         /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
@@ -604,12 +626,32 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             } else {
             char* response = NULL;
             size_t response_len = 0;
+            int acc_denied = 0;
+
+            /* 全局访问控制（nl_server_set_access）：进 handler 前拦截；
+             * 未挂载时指针判空，零开销走原路径 */
+            if (server->access) {
+                char pip[64], axh[192];
+                pip[0] = '\0';
+                if (nl_access_needs_peer(server->access))
+                    nl_access_peer_ip((intptr_t)fd, pip, sizeof(pip));
+                int ast = nl_access_check(server->access, pip,
+                                          req->data, nl_buffer_size(req),
+                                          axh, sizeof(axh));
+                if (ast) {
+                    nl_access_deny_response(ast, axh, &response, &response_len);
+                    acc_denied = 1;
+                }
+            }
+            if (!acc_denied) {
             if (server->rest &&
-                nl_rest_serve(server->rest, req->data, nl_buffer_size(req),
+                nl_rest_serve_from(server->rest, req->data, nl_buffer_size(req),
+                              (intptr_t)fd,
                               &response, &response_len) == NL_REST_DONE) {
                 /* REST 分发已生成完整响应 */
             } else {
                 server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            }
             }
 
             /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
@@ -885,6 +927,10 @@ int nl_server_start_workers(nl_server_t* server) {
 
 void nl_server_set_rest(nl_server_t* server, nl_rest_router_t* router) {
     if (server) server->rest = router;   /* 不接管所有权：调用方负责销毁 */
+}
+
+void nl_server_set_access(nl_server_t* server, nl_access_t* acc) {
+    if (server) server->access = acc;    /* 不接管所有权：调用方负责销毁 */
 }
 
 void nl_server_set_handler(nl_server_t* server, nl_request_handler handler, void* user_data) {
@@ -3383,8 +3429,9 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         if ((long long)(*hlen - r_boff) >= r_cl) {
                         char* r_out = NULL;
                         size_t r_outlen = 0;
-                        int r_rrc = nl_rest_serve(s->rest, hbuf,
+                        int r_rrc = nl_rest_serve_from(s->rest, hbuf,
                                                   (size_t)r_boff + (r_cl > 0 ? (size_t)r_cl : 0),
+                                                  (intptr_t)cfd,
                                                   &r_out, &r_outlen);
                         if (r_ka) eng->pr_state[idx] |= PR_ST_KA;
                         else      eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
@@ -4039,8 +4086,8 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
     if (server->rest) {
         char* rest_out = NULL;
         size_t rest_len = 0;
-        int rrc = nl_rest_serve(server->rest, buffer, (size_t)received,
-                                &rest_out, &rest_len);
+        int rrc = nl_rest_serve_from(server->rest, buffer, (size_t)received,
+                                     (intptr_t)client, &rest_out, &rest_len);
         if (rrc == NL_REST_DONE) {
             if (rest_out && rest_len > 0) {
                 ssize_t total = 0;
@@ -5661,6 +5708,14 @@ nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
                             method == NL_REST_ANY ? "ANY" : nl_px_method_name(method),
                             pattern);
     return rc;
+}
+
+void nl_web_set_access(nl_web_server_t* server, nl_access_t* acc) {
+    if (!server) return;
+    pthread_mutex_lock(&server->mutex);
+    if (!server->rest) server->rest = nl_rest_router_create();
+    if (server->rest) nl_rest_set_access(server->rest, acc);
+    pthread_mutex_unlock(&server->mutex);
 }
 
 int nl_web_remove_route(nl_web_server_t* server, const char* path) {

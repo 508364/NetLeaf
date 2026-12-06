@@ -99,6 +99,9 @@ struct nl_server {
     int num_io_threads;
     // REST 路由器（nl_server_set_rest 挂载，调用方持有所有权）
     nl_rest_router_t* rest;
+    // 访问控制（nl_server_set_access 挂载，调用方持有所有权）；
+    // 非空时进入 handler/REST 前统一判定（IP 黑白名单 + 凭据）
+    nl_access_t* access;
     // ---- UDP IOCP 接收环（多槽 outstanding WSARecvFrom，取代旧单缓冲） ----
     // nl_server_start 分配（仅 UDP），nl_server_destroy 在 fd 关闭后释放 ——
     // closesocket 会以 aborted 完成写回各槽 OVERLAPPED，故槽位必须活到 fd 关闭之后。
@@ -454,12 +457,32 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
             } else {
             char* response = NULL;
             size_t response_len = 0;
+            int acc_denied = 0;
+
+            /* 全局访问控制（nl_server_set_access）：进 handler 前拦截；
+             * 未挂载时指针判空，零开销走原路径 */
+            if (server->access) {
+                char pip[64], axh[192];
+                pip[0] = '\0';
+                if (nl_access_needs_peer(server->access))
+                    nl_access_peer_ip((intptr_t)c->fd, pip, sizeof(pip));
+                int ast = nl_access_check(server->access, pip,
+                                          c->buf, c->len,
+                                          axh, sizeof(axh));
+                if (ast) {
+                    nl_access_deny_response(ast, axh, &response, &response_len);
+                    acc_denied = 1;
+                }
+            }
+            if (!acc_denied) {
             if (server->rest &&
-                nl_rest_serve(server->rest, c->buf, (size_t)c->len,
+                nl_rest_serve_from(server->rest, c->buf, (size_t)c->len,
+                              (intptr_t)c->fd,
                               &response, &response_len) == NL_REST_DONE) {
                 /* REST 分发已生成完整响应 */
             } else {
                 server->handler(path, method, body, body_size, &response, &response_len, server->user_data);
+            }
             }
 
             /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
@@ -1018,6 +1041,10 @@ int nl_server_start_workers(nl_server_t* server) {
 
 void nl_server_set_rest(nl_server_t* server, nl_rest_router_t* router) {
     if (server) server->rest = router;   /* 不接管所有权：调用方负责销毁 */
+}
+
+void nl_server_set_access(nl_server_t* server, nl_access_t* acc) {
+    if (server) server->access = acc;    /* 不接管所有权：调用方负责销毁 */
 }
 
 void nl_server_set_handler(nl_server_t* server, nl_request_handler handler, void* user_data) {
@@ -3800,8 +3827,9 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                     if ((long long)(*hlen - r_boff) >= r_cl) {
                     char* r_out = NULL;
                     size_t r_outlen = 0;
-                    int r_rrc = nl_rest_serve(s->rest, hbuf,
+                    int r_rrc = nl_rest_serve_from(s->rest, hbuf,
                                               (size_t)r_boff + (r_cl > 0 ? (size_t)r_cl : 0),
+                                              (intptr_t)cfd,
                                               &r_out, &r_outlen);
                     if (r_ka) s->pr_state[idx] |= PR_ST_KA;
                     else      s->pr_state[idx] &= (uint8_t)~PR_ST_KA;
@@ -5058,8 +5086,8 @@ static void nl_handle_client(nl_web_server_t* server, SOCKET client) {
     if (server->rest) {
         char* rest_out = NULL;
         size_t rest_len = 0;
-        int rrc = nl_rest_serve(server->rest, buffer, (size_t)received,
-                                &rest_out, &rest_len);
+        int rrc = nl_rest_serve_from(server->rest, buffer, (size_t)received,
+                                     (intptr_t)client, &rest_out, &rest_len);
         if (rrc == NL_REST_DONE) {
             if (rest_out && rest_len > 0) {
                 int total = 0;
@@ -6233,6 +6261,14 @@ nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
                             method == NL_REST_ANY ? "ANY" : nl_px_method_name(method),
                             pattern);
     return rc;
+}
+
+void nl_web_set_access(nl_web_server_t* server, nl_access_t* acc) {
+    if (!server) return;
+    EnterCriticalSection(&server->mutex);
+    if (!server->rest) server->rest = nl_rest_router_create();
+    if (server->rest) nl_rest_set_access(server->rest, acc);
+    LeaveCriticalSection(&server->mutex);
 }
 
 int nl_web_remove_route(nl_web_server_t* server, const char* path) {

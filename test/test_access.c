@@ -1,0 +1,204 @@
+/*
+ * test_access.c - 访问控制核心逻辑单测（平台无关）
+ * 覆盖：三层判定顺序（IP 黑/白名单 -> 凭据）、X-API-Key/Bearer/Basic
+ * 校验、拒绝响应构造、REST 守卫集成（serve_from）、配置边界。
+ */
+#include "nl_access.h"
+#include "nl_rest.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int checks = 0, fails = 0;
+#define CHECK(cond, msg) do { \
+    checks++; \
+    if (!(cond)) { fails++; printf("FAIL: %s (line %d)\n", msg, __LINE__); } \
+} while (0)
+
+/* ---- 测试 handler ---- */
+
+static void h_ok(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
+    (void)req; (void)ud;
+    nl_rest_resp_json(resp, "{\"ok\":true}");
+}
+
+static const char* RQ =
+    "GET /users/1 HTTP/1.1\r\nHost: t\r\n\r\n";
+static const char* RQ_KEY =
+    "GET /users/1 HTTP/1.1\r\nHost: t\r\nX-API-Key: sekret\r\n\r\n";
+static const char* RQ_BEARER =
+    "GET /users/1 HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer sekret\r\n\r\n";
+static const char* RQ_BASIC =
+    "GET /users/1 HTTP/1.1\r\nHost: t\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n";
+static const char* RQ_BADKEY =
+    "GET /users/1 HTTP/1.1\r\nHost: t\r\nX-API-Key: wrong\r\n\r\n";
+
+int main(void) {
+    char xh[256];
+
+    /* 1. 未配置：零配置即放行 */
+    {
+        nl_access_t* a = nl_access_create();
+        CHECK(nl_access_check(a, "10.0.0.1", RQ, strlen(RQ), xh, sizeof(xh)) == 0,
+              "unconfigured access passes");
+        nl_access_destroy(a);
+    }
+
+    /* 2. IP 黑名单：命中 403，未命中放行 */
+    {
+        nl_access_t* a = nl_access_create();
+        CHECK(nl_access_deny_ip(a, "10.0.0.9") == NL_OK, "deny ip registered");
+        CHECK(nl_access_check(a, "10.0.0.9", RQ, strlen(RQ), xh, sizeof(xh)) == 403,
+              "deny hit -> 403");
+        CHECK(nl_access_check(a, "10.0.0.1", RQ, strlen(RQ), xh, sizeof(xh)) == 0,
+              "deny miss -> pass");
+        CHECK(nl_access_deny_ip(a, "not-an-ip") == NL_ERROR, "bad ip rejected");
+        nl_access_destroy(a);
+    }
+
+    /* 3. IP 白名单：命中放行、未命中 403、未知来源 403 */
+    {
+        nl_access_t* a = nl_access_create();
+        CHECK(nl_access_allow_ip(a, "192.168.1.10") == NL_OK, "allow ip registered");
+        CHECK(nl_access_check(a, "192.168.1.10", RQ, strlen(RQ), xh, sizeof(xh)) == 0,
+              "allow hit -> pass");
+        CHECK(nl_access_check(a, "192.168.1.11", RQ, strlen(RQ), xh, sizeof(xh)) == 403,
+              "allow miss -> 403");
+        CHECK(nl_access_check(a, NULL, RQ, strlen(RQ), xh, sizeof(xh)) == 403,
+              "unknown peer -> 403 under allow");
+        nl_access_destroy(a);
+    }
+
+    /* 4. 黑名单优先于白名单 */
+    {
+        nl_access_t* a = nl_access_create();
+        nl_access_allow_ip(a, "10.0.0.5");
+        nl_access_deny_ip(a, "10.0.0.5");
+        CHECK(nl_access_check(a, "10.0.0.5", RQ, strlen(RQ), xh, sizeof(xh)) == 403,
+              "deny wins over allow");
+        nl_access_destroy(a);
+    }
+
+    /* 5. Token：X-API-Key / Bearer 正确过、错误 401 带 WWW-Authenticate */
+    {
+        nl_access_t* a = nl_access_create();
+        nl_access_add_token(a, "sekret");
+        CHECK(nl_access_check(a, "1.2.3.4", RQ_KEY, strlen(RQ_KEY), xh, sizeof(xh)) == 0,
+              "x-api-key match -> pass");
+        CHECK(nl_access_check(a, "1.2.3.4", RQ_BEARER, strlen(RQ_BEARER),
+                              xh, sizeof(xh)) == 0, "bearer match -> pass");
+        int st = nl_access_check(a, "1.2.3.4", RQ_BADKEY, strlen(RQ_BADKEY),
+                                 xh, sizeof(xh));
+        CHECK(st == 401, "wrong key -> 401");
+        CHECK(strstr(xh, "WWW-Authenticate: Basic") != NULL,
+              "401 carries WWW-Authenticate");
+        st = nl_access_check(a, "1.2.3.4", RQ, strlen(RQ), xh, sizeof(xh));
+        CHECK(st == 401, "missing credentials -> 401");
+        nl_access_destroy(a);
+    }
+
+    /* 6. Basic：正确凭证过、错误 401、realm 可定制 */
+    {
+        nl_access_t* a = nl_access_create();
+        nl_access_set_basic(a, "user", "pass");
+        nl_access_set_realm(a, "api");
+        CHECK(nl_access_check(a, "1.2.3.4", RQ_BASIC, strlen(RQ_BASIC),
+                              xh, sizeof(xh)) == 0, "basic match -> pass");
+        int st = nl_access_check(a, "1.2.3.4", RQ, strlen(RQ), xh, sizeof(xh));
+        CHECK(st == 401, "basic missing -> 401");
+        CHECK(strstr(xh, "realm=\"api\"") != NULL, "custom realm in header");
+        nl_access_destroy(a);
+    }
+
+    /* 7. 组合：IP 过但凭据缺 -> 401；IP 挡住则 403（先于凭据） */
+    {
+        nl_access_t* a = nl_access_create();
+        nl_access_allow_ip(a, "10.0.0.5");
+        nl_access_deny_ip(a, "10.0.0.9");
+        nl_access_add_token(a, "sekret");
+        CHECK(nl_access_check(a, "10.0.0.5", RQ_KEY, strlen(RQ_KEY),
+                              xh, sizeof(xh)) == 0, "ip+token both pass");
+        CHECK(nl_access_check(a, "10.0.0.5", RQ, strlen(RQ), xh, sizeof(xh)) == 401,
+              "ip pass but no cred -> 401");
+        CHECK(nl_access_check(a, "10.0.0.9", RQ_KEY, strlen(RQ_KEY),
+                              xh, sizeof(xh)) == 403, "ip deny -> 403 before cred");
+        nl_access_destroy(a);
+    }
+
+    /* 8. 拒绝响应构造：状态行 / CL / JSON body */
+    {
+        char* out = NULL;
+        size_t ol = 0;
+        CHECK(nl_access_deny_response(401, "WWW-Authenticate: Basic realm=\"r\"\r\n",
+                                      &out, &ol) == NL_OK, "deny response built");
+        CHECK(out && strstr(out, "HTTP/1.1 401 Unauthorized\r\n") != NULL,
+              "401 status line");
+        CHECK(out && strstr(out, "WWW-Authenticate: Basic realm=\"r\"\r\n") != NULL,
+              "401 extra header present");
+        CHECK(out && strstr(out, "{\"error\":\"unauthorized\"}") != NULL,
+              "401 json body");
+        free(out);
+        out = NULL;
+        CHECK(nl_access_deny_response(403, "", &out, &ol) == NL_OK, "403 built");
+        CHECK(out && strstr(out, "HTTP/1.1 403 Forbidden\r\n") != NULL,
+              "403 status line");
+        free(out);
+    }
+
+    /* 9. REST 守卫集成：serve_from 挂 access 后拒绝/放行/未挂回退 */
+    {
+        nl_rest_router_t* r = nl_rest_router_create();
+        nl_rest_add(r, NL_METHOD_GET, "/users/:id", h_ok, NULL);
+        char* out = NULL;
+        size_t ol = 0;
+
+        /* 未挂 access：正常分发 */
+        CHECK(nl_rest_serve_from(r, RQ, strlen(RQ), -1, &out, &ol) == NL_REST_DONE,
+              "no access -> handler runs");
+        CHECK(out && strstr(out, "\"ok\":true") != NULL, "handler body present");
+        free(out); out = NULL;
+
+        /* 挂 token access：无凭据 -> 401 DONE；带凭据 -> 200 */
+        nl_access_t* a = nl_access_create();
+        nl_access_add_token(a, "sekret");
+        nl_rest_set_access(r, a);
+        int rc = nl_rest_serve_from(r, RQ, strlen(RQ), -1, &out, &ol);
+        CHECK(rc == NL_REST_DONE, "guarded request is DONE (not NOMATCH)");
+        CHECK(out && strstr(out, "HTTP/1.1 401 Unauthorized") != NULL,
+              "guard denies with 401");
+        free(out); out = NULL;
+        rc = nl_rest_serve_from(r, RQ_KEY, strlen(RQ_KEY), -1, &out, &ol);
+        CHECK(rc == NL_REST_DONE && out && strstr(out, "\"ok\":true") != NULL,
+              "valid token reaches handler");
+        free(out); out = NULL;
+
+        /* 无匹配路径仍回退（NOMATCH），不受守卫影响 */
+        const char* other = "GET /other HTTP/1.1\r\nHost: t\r\n\r\n";
+        CHECK(nl_rest_serve_from(r, other, strlen(other), -1, &out, &ol)
+              == NL_REST_NOMATCH, "unmatched path still NOMATCH");
+        free(out); out = NULL;
+
+        /* 旧接口 nl_rest_serve 等价 serve_from(-1) */
+        CHECK(nl_rest_serve(r, RQ, strlen(RQ), &out, &ol) == NL_REST_DONE,
+              "legacy serve honors guard");
+        free(out);
+
+        nl_rest_set_access(r, NULL);
+        nl_rest_router_destroy(r);
+        nl_access_destroy(a);
+    }
+
+    /* 10. 性能 sanity：未配置判定必须走零开销快路径 */
+    {
+        nl_access_t* a = nl_access_create();
+        volatile int sink = 0;
+        for (int i = 0; i < 1000000; i++)
+            sink += nl_access_check(a, "1.2.3.4", RQ, strlen(RQ), xh, sizeof(xh));
+        CHECK(sink == 0, "1M unconfigured checks all pass");
+        nl_access_destroy(a);
+    }
+
+    printf("test_access: %d checks, %d failed -> %s\n",
+           checks, fails, fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}

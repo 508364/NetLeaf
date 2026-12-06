@@ -249,6 +249,9 @@ set(NETLEAF_COMMON_SOURCES
     # REST 风格路由（路径参数/方法分发/请求上下文/响应辅助，
     # nl_server 与 web 引擎两条路径共用；平台无关）
     src/common/nl_rest.c
+    # 访问控制（IP 黑白名单 / Token / HTTP Basic Auth，
+    # REST 路由守卫与 nl_server 全局共用；平台无关）
+    src/common/nl_access.c
 )
 
 set(NETLEAF_CORE_SOURCES

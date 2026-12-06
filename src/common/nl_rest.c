@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+void nl_rest_set_access(nl_rest_router_t* r, nl_access_t* acc) {
+    if (r) r->access = acc;      /* 不接管所有权，调用方负责销毁 */
+}
+
 /* 本地内存查找（避免 memmem 非标准；同 nl_proxy_core 的 px_memfind 思路） */
 static const char* rest_memfind(const char* s, size_t n, const char* needle, size_t nl) {
     if (nl == 0) return s;
@@ -275,6 +279,11 @@ static void rest_build(nl_rest_resp_t* resp, int head_request,
 
 int nl_rest_serve(nl_rest_router_t* r, const char* raw, size_t raw_len,
                   char** out, size_t* out_len) {
+    return nl_rest_serve_from(r, raw, raw_len, -1, out, out_len);
+}
+
+int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
+                       intptr_t peer_fd, char** out, size_t* out_len) {
     if (!r || !out || !out_len) return NL_REST_BAD;
     *out = NULL;
     *out_len = 0;
@@ -362,11 +371,27 @@ int nl_rest_serve(nl_rest_router_t* r, const char* raw, size_t raw_len,
         }
     }
 
-    /* 路由匹配：方法+路径同时命中 -> 执行；仅 path 命中 -> 记录方法集 */
+    /* 路由匹配：方法+路径同时命中 -> 执行；仅 path 命中 -> 记录方法集。
+     * 访问控制在首次路径命中时判定一次（405 探测同样受保护）：
+     * 拒绝 -> 401/403 响应 DONE；放行 -> 继续原分发。 */
     nl_rest_route_t* path_hit = NULL;
     int allow_mask = 0;
+    int acc_done = 0, acc_st = 0;
+    char acc_xh[192];
+    acc_xh[0] = '\0';
     for (nl_rest_route_t* it = r->head; it; it = it->next) {
         if (!rest_match_pattern(it->pattern, path, &req)) continue;
+        if (r->access && !acc_done) {
+            acc_done = 1;
+            char pip[64];
+            pip[0] = '\0';
+            /* 仅 IP 名单需要来源（省 getpeername syscall；纯凭据零开销） */
+            if (peer_fd >= 0 && nl_access_needs_peer(r->access))
+                nl_access_peer_ip(peer_fd, pip, sizeof(pip));
+            acc_st = nl_access_check(r->access, pip[0] ? pip : NULL,
+                                     raw, raw_len, acc_xh, sizeof(acc_xh));
+            if (acc_st) break;                 /* 拒绝：结束匹配 */
+        }
         if (it->method == NL_REST_ANY || it->method == method) {
             nl_rest_resp_t resp;
             memset(&resp, 0, sizeof(resp));
@@ -380,6 +405,17 @@ int nl_rest_serve(nl_rest_router_t* r, const char* raw, size_t raw_len,
         if (!path_hit) path_hit = it;
         if (it->method >= 0 && it->method < 32)
             allow_mask |= (1 << it->method);
+    }
+
+    if (acc_st) {
+        /* 访问控制拒绝：统一构造 401/403（HEAD 按 RFC 去 body、保留 CL） */
+        if (nl_access_deny_response(acc_st, acc_xh, out, out_len) != NL_OK)
+            return NL_REST_BAD;
+        if (method == NL_METHOD_HEAD && *out && *out_len > 0) {
+            const char* he = rest_memfind(*out, *out_len, "\r\n\r\n", 4);
+            if (he) *out_len = (size_t)(he - *out) + 4;
+        }
+        return NL_REST_DONE;
     }
 
     if (path_hit) {

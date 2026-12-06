@@ -153,6 +153,18 @@ target_include_directories(test_rest PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME RestTest COMMAND test_rest)
 
 # ----------------------------------------------------------------
+# 6a2. test_access — 访问控制核心逻辑（IP 黑白名单/Token/Basic、
+#      三层判定顺序、REST 守卫集成，纯内存不触网）
+# ----------------------------------------------------------------
+add_executable(test_access test_access.c)
+target_link_libraries(test_access PRIVATE netleaf_core)
+if(WIN32)
+    target_link_libraries(test_access PRIVATE ${NL_TEST_SYS_LIBS})
+endif()
+target_include_directories(test_access PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME AccessTest COMMAND test_access)
+
+# ----------------------------------------------------------------
 # 6b. test_https_ws — WSS 同端口集成测试（第206轮）
 #     HTTPS 与 WSS 共用一个 nlh_tls_server：101 升级、echo、并存、CLOSE
 #     证书用 mbedtls 自带 server1 自签（NL_TEST_CERT_DIR 注入源码路径）
