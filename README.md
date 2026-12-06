@@ -1,4 +1,3 @@
-<meta name="msvalidate.01" content="C198C83BC3851F0308C0ACE140E9DA71" />
 <div align="center">
   <img src="Logo.svg" width="72" height="72" alt="NetLeaf Logo">
   <h1>NetLeaf</h1>
