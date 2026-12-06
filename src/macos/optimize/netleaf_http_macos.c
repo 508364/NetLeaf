@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <signal.h>
+#include <strings.h>   /* strcasecmp（keep-alive 判定；消除 C99 隐式声明告警） */
 
 /*
  * macOS 平台 HTTP/1/2/3 纯 HTTP 适配层（netleaf_http 库）。

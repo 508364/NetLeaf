@@ -5,6 +5,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <strings.h>   /* strcasecmp（keep-alive 判定；Windows MinGW 提供，
+                        * 与 nl_http_tls_ws.c 一致，消除隐式声明告警） */
 
 /*
  * Windows 平台 HTTP/1/2 适配层（纯 HTTP，无 TLS）。

@@ -33,6 +33,10 @@ int nl_log_set_source_ext(const char* ext_id);
  * 与公共枚举成员名的宏冲突。 */
 #define NL_HTTP_LOG_ERROR 3
 
+#include <strings.h>   /* strcasecmp（keep-alive 判定；Windows MinGW 提供，
+                        * 与 nl_http_tls_ws.c / 平台文件一致，消除 C99
+                        * 隐式声明告警） */
+
 /* HTTPS 客户端：封装 socket + TLS 上下文 + 目标主机名。
  * tls_ctx == NULL 表示明文 HTTP（cfg 传 NULL 时，v3.1.0 起支持）。 */
 struct nl_http_client {

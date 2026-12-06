@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/random.h>
+#include <strings.h>   /* strcasecmp（keep-alive 判定；消除 C99 隐式声明告警） */
 
 /*
  * Linux 平台 HTTP/1/2 适配层（纯 HTTP，无 TLS）。

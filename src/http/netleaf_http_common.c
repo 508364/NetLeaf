@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>   /* SIZE_MAX（Content-Length 溢出防护上限） */
 
 /* ============================================================
  * 公共静态数据
@@ -414,7 +415,10 @@ static int nl_http_scan_request(const char* buf, size_t total, size_t* need_tota
                 size_t val = 0;
                 int any = 0, bad = 0;
                 while (v < ve && *v >= '0' && *v <= '9') {
-                    if (val > ((size_t)1 << 52)) { bad = 1; break; }
+                    /* 上限按 SIZE_MAX 自适应（(size_t)1<<52 在 32 位平台
+                     * 移位越界为 UB 且失去乘 10 溢出防护）：保证下一步
+                     * val*10+digit 不越过 SIZE_MAX */
+                    if (val > (SIZE_MAX - 9) / 10) { bad = 1; break; }
                     val = val * 10 + (size_t)(*v - '0');
                     any = 1;
                     v++;

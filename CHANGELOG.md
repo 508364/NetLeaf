@@ -42,6 +42,14 @@
 
 **验证**：构建 0 警告 0 错误；新增 `test_access` 单测 **45/45 通过**（三层顺序/token/basic/恒定比较/代理头三模式/防伪造/守卫集成/1M 快路径）；curl 实测 **19/19 通过**（web token 5 项、nl_server basic 5 项、deny/allow IP 4 项、FRP XFF 开启 4 项与默认忽略 2 项）；ctest 全量 **14/14 通过**。
 
+### 编译告警修补（32 位移位越界 + C99 隐式声明）
+
+**移位越界**：`netleaf_http_common.c` 的 Content-Length 溢出防护写成 `(size_t)1 << 52`——32 位平台（i686/armv7）`size_t` 仅 32 位，移位 ≥ 宽度是 UB 且防护本身失效（clang `-Wshift-count-overflow` 报警）。改为 `val > (SIZE_MAX - 9) / 10`：按平台 `SIZE_MAX` 自适应，严格保证下一步 `val*10+digit` 不越界（64 位上限约 1.8e18，覆盖原 2^52 范围）；补 `<stdint.h>`。
+
+**strcasecmp 隐式声明**：`netleaf_http_tls_common.inc.c` 与 `src/{linux,macos,windows}/optimize/netleaf_http_*.c` 四处 keep-alive 判定用 `strcasecmp` 却未 include `<strings.h>`（部分平台靠上游头传递恰好可见，clang 严格模式报 `-Wimplicit-function-declaration`）。统一补显式 include——Windows 侧为 MinGW 提供的 `<strings.h>`（与 `nl_http_tls_ws.c` 先例一致；`netleaf_module.c` 的 MSVC `_stricmp` 分支不受影响）。
+
+**验证**：clang 17 `-m32 -Wshift-count-overflow` 与 `-std=c99 -Wimplicit-function-declaration` 复现原告警、新写法均干净；gcc 全量构建 0 警告 0 错误；ctest **14/14 通过**。
+
 ## v3.1.0-12/05-5c（2026-12-05）
 
 ### NL_LANG_ENABLE 编译门控落实（CMake 全局 + 脚本 + 文档）
