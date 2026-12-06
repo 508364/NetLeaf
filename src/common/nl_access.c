@@ -115,6 +115,15 @@ void nl_access_set_realm(nl_access_t* a, const char* realm) {
     if (a && realm && realm[0]) snprintf(a->realm, sizeof(a->realm), "%s", realm);
 }
 
+void nl_access_set_proxy_peer(nl_access_t* a, int mode) {
+    if (!a) return;
+    if (mode == NL_ACCESS_PEER_X_REAL_IP ||
+        mode == NL_ACCESS_PEER_X_FORWARDED_FOR)
+        a->proxy_mode = mode;
+    else
+        a->proxy_mode = NL_ACCESS_PEER_DIRECT;
+}
+
 /* ---------------- 判定 ---------------- */
 
 /* 恒定时间字符串比较（token/凭据防时序侧信道）：长度参与掩码，
@@ -223,11 +232,42 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
     if (extra_hdr && extra_cap > 0) extra_hdr[0] = '\0';
     if (!acc_configured(a)) return 0;                    /* 未配置：零开销放行 */
 
+    /* IP 来源：默认只认 TCP 对端；FRP/反代场景显式开启代理头选项后，
+     * 按头覆盖（仅用于名单匹配——凭据校验不依赖来源 IP）。
+     * XFF 取最右值（紧邻代理追加的来源，客户端伪造的前缀在左侧）；
+     * 头解析失败/缺失回退 TCP 对端。 */
+    char ipbuf[64];
+    const char* ip = peer_ip;
+    if (a->proxy_mode != NL_ACCESS_PEER_DIRECT &&
+        (a->allow || a->deny) && raw) {
+        const char* hdrs = NULL;
+        size_t hlen = 0;
+        if (acc_find_hdrs(raw, raw_len, &hdrs, &hlen)) {
+            const char* hname = (a->proxy_mode == NL_ACCESS_PEER_X_REAL_IP)
+                ? "x-real-ip" : "x-forwarded-for";
+            char v[256];
+            if (acc_hdr_value(hdrs, hlen, hname, v, sizeof(v)) && v[0]) {
+                if (a->proxy_mode == NL_ACCESS_PEER_X_FORWARDED_FOR) {
+                    char* comma = strrchr(v, ',');
+                    char* pick = comma ? comma + 1 : v;
+                    while (*pick == ' ' || *pick == '\t') pick++;
+                    char* e = pick + strlen(pick);
+                    while (e > pick && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                    *e = '\0';
+                    if (pick[0]) snprintf(ipbuf, sizeof(ipbuf), "%s", pick);
+                } else {
+                    snprintf(ipbuf, sizeof(ipbuf), "%s", v);
+                }
+                if (ipbuf[0]) ip = ipbuf;
+            }
+        }
+    }
+
     /* 1. 黑名单命中即拒 */
-    if (a->deny && peer_ip && acc_ip_match(a->deny, peer_ip)) return 403;
+    if (a->deny && ip && ip[0] && acc_ip_match(a->deny, ip)) return 403;
 
     /* 2. 白名单已配置：未命中（含未知来源）即拒 */
-    if (a->allow && (!peer_ip || !peer_ip[0] || !acc_ip_match(a->allow, peer_ip)))
+    if (a->allow && (!ip || !ip[0] || !acc_ip_match(a->allow, ip)))
         return 403;
 
     /* 3. 凭据：未配置任何凭据时 IP 名单即全部门槛 */

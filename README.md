@@ -36,6 +36,8 @@
 
 - **REST 路由（v3.1.0）** - 路径参数（`/users/:id`）、尾部通配、按 GET/POST/PUT/DELETE/PATCH 分发（path 命中方法不符自动 405 + Allow 头），请求头/query 读取与 JSON/HTML/text 响应辅助；`nl_server` 与全异步 Web 引擎两条路径共用（`nl_rest.h`）
 
+- **访问控制（v3.1.0）** - IP 黑白名单、Token（`X-API-Key`/`Bearer`）、HTTP Basic 三层判定，REST 路由守卫与 `nl_server` 全局两种挂载；FRP/反代场景可选信任 `X-Forwarded-For`/`X-Real-IP` 取真实客户端（默认不信任防伪造绕过）（`nl_access.h`）
+
 - **IPC / 链接聚合** - 命名管道/Unix Socket 进程间通信、同端口负载均衡
 
 - **动态编码** - UTF-8/GBK/Big5 等自动协商与转码
@@ -279,6 +281,50 @@ int main(void) {
 - **响应辅助**：`nl_rest_resp_status` / `nl_rest_resp_header` / `nl_rest_resp_text` / `nl_rest_resp_json` / `nl_rest_resp_json_obj`（复用 `nl_json_stringify`）/ `nl_rest_resp_html`。
 - **nl_server 路径**：`nl_rest_router_t* r = nl_rest_router_create(); nl_rest_add(r, ...); nl_server_set_rest(server, r);`（不接管所有权，销毁由调用方负责）。
 - 完整可运行示例见 [examples/rest_kv](file:///workspace/examples/rest_kv/README.md)（内存 KV 的 CRUD 全套 + curl 体验命令）。
+
+### 访问控制（IP 名单 / Token / Basic Auth）
+
+> `nl_access.h`（平台无关，随核心库导出）。REST 路由与 `nl_server` 两条路径共用同一套配置对象；未挂载时调用点指针判空，对现有服务零开销。
+
+```c
+#include "netleaf.h"
+#include "nl_rest.h"     /* nl_rest_set_access / nl_web_set_access */
+#include "nl_access.h"
+
+int main(void) {
+    nl_access_t* acc = nl_access_create();
+    nl_access_deny_ip(acc, "203.0.113.7");          /* 黑名单：命中 403 */
+    nl_access_allow_ip(acc, "10.0.0.0");            /* 白名单：配置后仅名单内放行 */
+    nl_access_add_token(acc, "my-api-key");         /* X-API-Key / Bearer 任一匹配 */
+    nl_access_set_basic(acc, "admin", "s3cret");    /* HTTP Basic 凭据 */
+    nl_access_set_realm(acc, "api");                /* 401 弹窗域名提示 */
+
+    /* FRP / 反代后取真实客户端 IP（默认不信任，须显式开启）：
+     * 只有紧邻代理会写/追加这些头，客户端自带的伪造前缀在 XFF 左侧不参与 */
+    nl_access_set_proxy_peer(acc, NL_ACCESS_PEER_X_FORWARDED_FOR);
+    /* 或 NL_ACCESS_PEER_X_REAL_IP（代理覆盖写 X-Real-IP 的场景） */
+
+    nl_web_server_t* server = nl_web_create(8080);
+    nl_web_add_route_handler(server, NL_METHOD_GET, "/ping", on_ping, NULL);
+    nl_web_set_access(server, acc);     /* REST 路由守卫：命中后 handler 前判定 */
+
+    /* nl_server 全局挂载（进 handler 前判定，覆盖非 REST 请求）：
+     * nl_server_set_access(server, acc); */
+
+    nl_web_start(server);
+    /* curl localhost:8080/ping                -> 401 + WWW-Authenticate
+     * curl -H 'X-API-Key: my-api-key' ...     -> 200
+     * curl -u admin:s3cret ...                -> 200                     */
+    nl_web_stop(server);
+    nl_web_destroy(server);
+    nl_access_destroy(acc);            /* 挂载不接管所有权，销毁由调用方负责 */
+    return 0;
+}
+```
+
+- **判定顺序**：IP 黑名单 → IP 白名单（配置了就必须命中，来源未知按未命中拒绝）→ 凭据（token/basic 任一，未配置凭据时 IP 名单即全部门槛）；401 带 `WWW-Authenticate: Basic`，403 为 JSON 错误体。
+- **FRP 场景**：frpc 与 NetLeaf 同机时 TCP 对端是 `127.0.0.1`，开 `X_FORWARDED_FOR` 后按头内真实客户端判名单，本地连接不被误封；不开则头被忽略（客户端伪造 `X-Forwarded-For` 无法绕过黑名单）。
+- **性能**：未挂载零开销；纯凭据校验免 `getpeername`，挂载 A/B 压测差异在噪声级。
 
 ### MQTT 客户端
 

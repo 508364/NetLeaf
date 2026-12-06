@@ -198,6 +198,70 @@ int main(void) {
         nl_access_destroy(a);
     }
 
+    /* 11. 代理头选项（FRP/反代取真实 IP，默认不信任防伪造绕过） */
+    {
+        const char* rq_xff =
+            "GET / HTTP/1.1\r\nHost: t\r\n"
+            "X-Forwarded-For: 9.9.9.9, 1.2.3.4\r\n\r\n";
+        const char* rq_xff_single =
+            "GET / HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n";
+        const char* rq_xri =
+            "GET / HTTP/1.1\r\nHost: t\r\nX-Real-IP: 1.2.3.4\r\n\r\n";
+
+        /* 默认 DIRECT：代理头一律忽略，按 TCP 对端（127.0.0.1）判 */
+        nl_access_t* a = nl_access_create();
+        nl_access_deny_ip(a, "1.2.3.4");
+        CHECK(nl_access_check(a, "127.0.0.1", rq_xff, strlen(rq_xff),
+                              xh, sizeof(xh)) == 0,
+              "DIRECT mode ignores XFF (forged header cannot bypass)");
+        CHECK(nl_access_check(a, "1.2.3.4", rq_xff, strlen(rq_xff),
+                              xh, sizeof(xh)) == 403,
+              "DIRECT mode still denies real TCP peer");
+
+        /* XFF 模式：最右值（紧邻代理追加）参与名单 */
+        nl_access_set_proxy_peer(a, NL_ACCESS_PEER_X_FORWARDED_FOR);
+        CHECK(nl_access_check(a, "127.0.0.1", rq_xff_single,
+                              strlen(rq_xff_single), xh, sizeof(xh)) == 403,
+              "XFF mode: rightmost value denied");
+        CHECK(nl_access_check(a, "127.0.0.1", rq_xff, strlen(rq_xff),
+                              xh, sizeof(xh)) == 403,
+              "XFF mode: rightmost of chain denied");
+        /* 左侧伪造值不参与名单匹配 */
+        nl_access_deny_ip(a, "9.9.9.9");
+        CHECK(nl_access_check(a, "127.0.0.1", rq_xff, strlen(rq_xff),
+                              xh, sizeof(xh)) == 403,
+              "XFF chain: rightmost (real) still wins");
+        nl_access_t* f = nl_access_create();
+        nl_access_deny_ip(f, "9.9.9.9");
+        nl_access_set_proxy_peer(f, NL_ACCESS_PEER_X_FORWARDED_FOR);
+        CHECK(nl_access_check(f, "127.0.0.1", rq_xff, strlen(rq_xff),
+                              xh, sizeof(xh)) == 0,
+              "XFF leftmost forged value does not hit deny");
+        nl_access_destroy(f);
+        /* 头缺失回退 TCP 对端 */
+        CHECK(nl_access_check(a, "1.2.3.4", RQ, strlen(RQ), xh, sizeof(xh)) == 403,
+              "XFF mode falls back to TCP peer when header absent");
+
+        /* X-Real-IP 模式 */
+        nl_access_set_proxy_peer(a, NL_ACCESS_PEER_X_REAL_IP);
+        CHECK(nl_access_check(a, "127.0.0.1", rq_xri, strlen(rq_xri),
+                              xh, sizeof(xh)) == 403,
+              "X-Real-IP mode: header value denied");
+        nl_access_destroy(a);
+
+        /* 白名单 + XFF：FRP 后真实客户端放行、TCP 对端（frpc）不在名单也放行 */
+        nl_access_t* w = nl_access_create();
+        nl_access_allow_ip(w, "1.2.3.4");
+        nl_access_set_proxy_peer(w, NL_ACCESS_PEER_X_FORWARDED_FOR);
+        CHECK(nl_access_check(w, "127.0.0.1", rq_xff_single,
+                              strlen(rq_xff_single), xh, sizeof(xh)) == 0,
+              "allow list honors XFF (FRP real client passes)");
+        CHECK(nl_access_check(w, "127.0.0.1", RQ, strlen(RQ),
+                              xh, sizeof(xh)) == 403,
+              "allow list denies when no XFF (unknown real client)");
+        nl_access_destroy(w);
+    }
+
     printf("test_access: %d checks, %d failed -> %s\n",
            checks, fails, fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

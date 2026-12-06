@@ -32,6 +32,13 @@ typedef struct nl_access_ip {
     struct nl_access_ip* next;
 } nl_access_ip_t;
 
+/* 对端 IP 来源模式（FRP / 反向代理场景，默认不信任任何代理头） */
+#define NL_ACCESS_PEER_DIRECT       0  /* TCP 对端（默认：代理头一律忽略） */
+#define NL_ACCESS_PEER_X_REAL_IP    1  /* 优先 X-Real-IP（单跳代理覆盖写），
+                                        * 无该头回退 TCP 对端 */
+#define NL_ACCESS_PEER_X_FORWARDED_FOR 2 /* 取 X-Forwarded-For 最右值
+                                          * （紧邻代理追加的来源），无则回退 */
+
 typedef struct nl_access {
     nl_access_ip_t* allow;             /* 白名单（NULL=不启用） */
     int             allow_cnt;
@@ -41,6 +48,7 @@ typedef struct nl_access {
     int             token_cnt;
     char*           cred;              /* "user:pass"（basic 凭据，NULL=未启用） */
     char            realm[64];         /* WWW-Authenticate realm，默认 restricted */
+    int             proxy_mode;        /* NL_ACCESS_PEER_*，默认 DIRECT */
 } nl_access_t;
 
 /* ---- 配置 ---- */
@@ -60,6 +68,16 @@ NL_API nl_status_t nl_access_set_basic(nl_access_t* a, const char* user,
 
 /* 401 响应的 WWW-Authenticate realm（默认 "restricted"） */
 NL_API void nl_access_set_realm(nl_access_t* a, const char* realm);
+
+/**
+ * @brief 对端 IP 来源模式（FRP / nginx 等反代后取真实客户端 IP）
+ *
+ * 默认 NL_ACCESS_PEER_DIRECT：只认 TCP 对端，代理头一律忽略——
+ * 客户端可伪造 XFF 绕过黑名单，故必须显式开启才信任。
+ * FRP/单跳反代场景按代理实际写入的头选择 X_REAL_IP 或
+ * X_FORWARDED_FOR；名单匹配外的凭据校验不受该选项影响。
+ */
+NL_API void nl_access_set_proxy_peer(nl_access_t* a, int mode);
 
 /* ---- 判定 ----
  * 返回 0=放行；401/403=拒绝（extra_hdr 填附加响应头，如 WWW-Authenticate）。

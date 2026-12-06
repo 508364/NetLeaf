@@ -23,6 +23,25 @@
 
 **验证**：构建 0 警告 0 错误；新增 `test_rest` 单测 **32/32 通过**（参数/通配/方法分发/405+Allow/query/HEAD/坏请求）；两条路径 curl 实测 **14/14 通过**（含分包 POST 头体分次到达）；ctest 全量 **13/13 通过**。macOS/Windows 为同构同步（本机无法编译，靠结构对照自查）。
 
+### 访问控制（IP 黑白名单 / Token / HTTP Basic + FRP 代理头选项）
+
+**背景**：服务端缺少认证与来源管控手段，公网暴露时无凭据即可访问，也无法按来源 IP 收敛。
+
+**核心层**（平台无关，`include/nl_access.h` + `src/common/nl_access.c`，三平台共用）：
+
+- **三层判定**（顺序固定）：IP 黑名单命中 → 403；IP 白名单已配置且未命中（含来源未知）→ 403；配置了凭据时须通过其一 → 否则 401（带 `WWW-Authenticate`）。未配置任何凭据时 IP 名单即全部门槛
+- **凭据**：Token（`X-API-Key` 或 `Authorization: Bearer`，可注册多个任一匹配）与 HTTP Basic（`Authorization: Basic` 解码比对）同配时任一通过；比对用恒定时间比较防时序侧信道
+- **IP 名单**：注册时 `inet_pton` 预解析为二进制，判定只做 `memcmp`；仅精确 IP 匹配（不支持网段）
+- **FRP / 反代代理头选项**（`nl_access_set_proxy_peer`，默认关闭）：`NL_ACCESS_PEER_DIRECT` 只认 TCP 对端、代理头一律忽略——客户端可伪造 `X-Forwarded-For` 绕过黑名单，故必须显式开启；`NL_ACCESS_PEER_X_REAL_IP` 优先取 `X-Real-IP`（单跳代理覆盖写）；`NL_ACCESS_PEER_X_FORWARDED_FOR` 取 `X-Forwarded-For` **最右值**（紧邻代理追加的来源，客户端伪造的前缀在左侧不参与）。头缺失回退 TCP 对端，反代后真实客户端参与名单判定、frpc 本地连接不被误封
+
+**两条服务路径接入**（未挂载时调用点指针判空，零开销）：
+
+- **REST 路由**：`nl_rest_set_access()` 挂路由器、`nl_web_set_access()` 挂引擎内部路由器；`nl_rest_serve_from()` 在路由命中（含 405 探测）后、handler 前判定，拒绝响应由本层统一构造（HEAD 去 body 保留 CL）
+- **nl_server 全局**：`nl_server_set_access()` 挂载，legacy/worker 调用点进 handler 前判定
+- **性能**：纯凭据校验免 `getpeername`（`nl_access_needs_peer` 条件获取）；keep-alive A/B 压测挂载差异为噪声级（约 2~5%，2 核环境波动内），`bench_web` 改动前后 engine1 14038→14711、legacy 18624→18659 无回归
+
+**验证**：构建 0 警告 0 错误；新增 `test_access` 单测 **45/45 通过**（三层顺序/token/basic/恒定比较/代理头三模式/防伪造/守卫集成/1M 快路径）；curl 实测 **19/19 通过**（web token 5 项、nl_server basic 5 项、deny/allow IP 4 项、FRP XFF 开启 4 项与默认忽略 2 项）；ctest 全量 **14/14 通过**。
+
 ## v3.1.0-12/05-5c（2026-12-05）
 
 ### NL_LANG_ENABLE 编译门控落实（CMake 全局 + 脚本 + 文档）
