@@ -330,12 +330,14 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
         query = qmark + 1;
     }
 
-    /* body：按 Content-Length 截取（缺省为 0；不超过实际字节） */
+    /* body：按 Content-Length 收齐才执行 handler——未收齐（TCP 分段/单次
+     * recv 模型）返回 INCOMPLETE，杜绝静默缩短 body 交(handler)处理 */
     long long cl = nl_px_req_content_length(hdrs, hdrs_len);
     if (cl < 0) return NL_REST_BAD;
     const char* body = hend + hsep;
     size_t body_avail = raw_len - (size_t)(body - raw);
-    size_t body_size = ((size_t)cl < body_avail) ? (size_t)cl : body_avail;
+    if ((size_t)cl > body_avail) return NL_REST_INCOMPLETE;
+    size_t body_size = (size_t)cl;
 
     nl_rest_req_t req;
     memset(&req, 0, sizeof(req));
@@ -355,12 +357,15 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
             const char* amp = strchr(p, '&');
             size_t seglen = amp ? (size_t)(amp - p) : strlen(p);
             const char* eq = (const char*)memchr(p, '=', seglen);
-            size_t klen = eq ? (size_t)(eq - p) : seglen;
+            size_t real_klen = eq ? (size_t)(eq - p) : seglen;  /* 真实键长（截断前） */
+            size_t klen = real_klen;
             if (klen >= NL_REST_MAX_NAME) klen = NL_REST_MAX_NAME - 1;
             memcpy(req.query_key[req.query_count], p, klen);
             req.query_key[req.query_count][klen] = '\0';
             if (eq) {
-                size_t vlen = seglen - klen - 1;
+                /* 值长度必须用真实键长算——键名截断后再减会放大 vlen，
+                 * memcpy 越过段尾读到相邻内存（越界读 + 串值） */
+                size_t vlen = seglen - real_klen - 1;
                 if (vlen >= NL_REST_MAX_VAL) vlen = NL_REST_MAX_VAL - 1;
                 memcpy(req.query_val[req.query_count], eq + 1, vlen);
                 req.query_val[req.query_count][vlen] = '\0';

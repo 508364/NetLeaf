@@ -184,9 +184,10 @@ static int acc_find_hdrs(const char* raw, size_t raw_len,
     return 1;
 }
 
-/* 头区按名取值（大小写不敏感，值裁首尾空白写入 buf）；未找到返回 0 */
-static int acc_hdr_value(const char* hdrs, size_t hdrs_len,
-                         const char* lname, char* buf, size_t cap) {
+/* 头区按名定位值范围（大小写不敏感，值已裁首尾空白）——原地指针，
+ * 不复制不截断（超长头的尾部内容仍可访问，XFF 最右项不被切掉） */
+static int acc_hdr_span(const char* hdrs, size_t hdrs_len, const char* lname,
+                        const char** vs, size_t* vlen) {
     size_t nlen = strlen(lname);
     const char* p = hdrs;
     const char* end = hdrs + hdrs_len;
@@ -204,18 +205,30 @@ static int acc_hdr_value(const char* hdrs, size_t hdrs_len,
             }
             if (i == nlen) {
                 const char* v = p + nlen + 1;
-                size_t vlen = llen - nlen - 1;
-                while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
-                while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
-                if (vlen >= cap) vlen = cap - 1;
-                memcpy(buf, v, vlen);
-                buf[vlen] = '\0';
+                size_t vl = llen - nlen - 1;
+                while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+                *vs = v;
+                *vlen = vl;
                 return 1;
             }
         }
         p = nl ? nl + 1 : end;
     }
     return 0;
+}
+
+/* 头区按名取值（复制入 buf，超长截前缀）；凭据比对用——截断只会导致
+ * 比对失败（拒绝），不构成绕过 */
+static int acc_hdr_value(const char* hdrs, size_t hdrs_len,
+                         const char* lname, char* buf, size_t cap) {
+    const char* v;
+    size_t vl;
+    if (!acc_hdr_span(hdrs, hdrs_len, lname, &v, &vl)) return 0;
+    if (vl >= cap) vl = cap - 1;
+    memcpy(buf, v, vl);
+    buf[vl] = '\0';
+    return 1;
 }
 
 static int acc_configured(const nl_access_t* a) {
@@ -234,9 +247,11 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
 
     /* IP 来源：默认只认 TCP 对端；FRP/反代场景显式开启代理头选项后，
      * 按头覆盖（仅用于名单匹配——凭据校验不依赖来源 IP）。
-     * XFF 取最右值（紧邻代理追加的来源，客户端伪造的前缀在左侧）；
-     * 头解析失败/缺失回退 TCP 对端。 */
+     * XFF 取最右项（紧邻代理追加的来源，客户端伪造的前缀在左侧）：
+     * 原地定位不截断（超长头尾部真实来源不丢），候选项先校验为合法
+     * IP 才覆盖——空项/非法文本保持 TCP 对端，防名单被垃圾头绕过。 */
     char ipbuf[64];
+    ipbuf[0] = '\0';
     const char* ip = peer_ip;
     if (a->proxy_mode != NL_ACCESS_PEER_DIRECT &&
         (a->allow || a->deny) && raw) {
@@ -245,20 +260,34 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
         if (acc_find_hdrs(raw, raw_len, &hdrs, &hlen)) {
             const char* hname = (a->proxy_mode == NL_ACCESS_PEER_X_REAL_IP)
                 ? "x-real-ip" : "x-forwarded-for";
-            char v[256];
-            if (acc_hdr_value(hdrs, hlen, hname, v, sizeof(v)) && v[0]) {
+            const char* vs;
+            size_t vl;
+            if (acc_hdr_span(hdrs, hlen, hname, &vs, &vl) && vl > 0) {
+                const char* s = vs;
+                size_t n = vl;
                 if (a->proxy_mode == NL_ACCESS_PEER_X_FORWARDED_FOR) {
-                    char* comma = strrchr(v, ',');
-                    char* pick = comma ? comma + 1 : v;
-                    while (*pick == ' ' || *pick == '\t') pick++;
-                    char* e = pick + strlen(pick);
-                    while (e > pick && (e[-1] == ' ' || e[-1] == '\t')) e--;
-                    *e = '\0';
-                    if (pick[0]) snprintf(ipbuf, sizeof(ipbuf), "%s", pick);
-                } else {
-                    snprintf(ipbuf, sizeof(ipbuf), "%s", v);
+                    /* 最右项：从尾部回退到上一个逗号（原地，尾部完整） */
+                    size_t i = n;
+                    while (i > 0 && vs[i - 1] != ',') i--;
+                    s = vs + i;
+                    n = vl - i;
+                    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+                    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
                 }
-                if (ipbuf[0]) ip = ipbuf;
+                /* 单项 IP 上限 45（IPv6 最长）——空项跳过、超长视为非法；
+                 * inet_pton 通过才覆盖，非法文本不改变 TCP 对端来源 */
+                if (n > 0 && n < sizeof(ipbuf)) {
+                    memcpy(ipbuf, s, n);
+                    ipbuf[n] = '\0';
+                    struct in_addr v4;
+                    struct in6_addr v6;
+                    if (inet_pton(AF_INET, ipbuf, &v4) == 1 ||
+                        inet_pton(AF_INET6, ipbuf, &v6) == 1) {
+                        ip = ipbuf;
+                    } else {
+                        ipbuf[0] = '\0';
+                    }
+                }
             }
         }
     }

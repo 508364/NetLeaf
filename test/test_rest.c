@@ -50,6 +50,16 @@ static void h_any(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
     nl_rest_resp_text(resp, "any-method");
 }
 
+/* 回显第一对 query 的值（长键名截断场景的越界读回归检测） */
+static void h_qecho(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
+    (void)ud;
+    char buf[320];
+    const char* val = NULL;
+    if (req->query_count > 0) val = req->query_val[0];
+    snprintf(buf, sizeof(buf), "{\"v\":\"%s\"}", val ? val : "-");
+    nl_rest_resp_json(resp, buf);
+}
+
 static void h_files(const nl_rest_req_t* req, nl_rest_resp_t* resp, void* ud) {
     (void)ud;
     const char* rest = nl_rest_param(req, "*");
@@ -72,6 +82,7 @@ int main(void) {
     CHECK(nl_rest_add(r, NL_METHOD_POST, "/items/:id", h_post_item, NULL) == NL_OK,
           "add POST same pattern");
     CHECK(nl_rest_add(r, NL_METHOD_GET, "/query", h_query, NULL) == NL_OK, "add query route");
+    CHECK(nl_rest_add(r, NL_METHOD_GET, "/qecho", h_qecho, NULL) == NL_OK, "add qecho route");
     CHECK(nl_rest_add(r, NL_REST_ANY, "/any", h_any, NULL) == NL_OK, "add ANY route");
     CHECK(nl_rest_add(r, NL_METHOD_GET, "/files/*", h_files, NULL) == NL_OK, "add wildcard route");
     CHECK(nl_rest_add(r, NL_METHOD_GET, "", NULL, NULL) == NL_ERROR, "reject empty pattern");
@@ -170,6 +181,39 @@ int main(void) {
     {
         rc = nl_rest_serve(r, "GARBAGE", 7, &out, &out_len);
         CHECK(rc == NL_REST_BAD, "bad request rejected");
+    }
+
+    /* 10. body 未收齐 -> INCOMPLETE（不执行 handler、无响应分配） */
+    {
+        const char* req10 =
+            "POST /items/7 HTTP/1.1\r\nContent-Length: 50\r\n\r\nshort";
+        rc = nl_rest_serve(r, req10, strlen(req10), &out, &out_len);
+        CHECK(rc == NL_REST_INCOMPLETE, "truncated body -> INCOMPLETE");
+        CHECK(out == NULL, "no response when body incomplete");
+        /* 收齐后正常处理（同请求补足 45 字节） */
+        char full[256];
+        int n = snprintf(full, sizeof(full), "%s%*s", req10, 45, "");
+        rc = nl_rest_serve(r, full, (size_t)n, &out, &out_len);
+        CHECK(rc == NL_REST_DONE, "complete body served after resume");
+        free(out); out = NULL;
+    }
+
+    /* 11. 超长 query 键名（>NL_REST_MAX_NAME 截断）：值不得越界串读 */
+    {
+        char req11[512];
+        char longkey[80];
+        memset(longkey, 'k', sizeof(longkey) - 1);
+        longkey[sizeof(longkey) - 1] = '\0';   /* 79 字符 > 47 上限 */
+        int n = snprintf(req11, sizeof(req11),
+                         "GET /qecho?%s=VALUE123 HTTP/1.1\r\n\r\n", longkey);
+        rc = nl_rest_serve(r, req11, (size_t)n, &out, &out_len);
+        CHECK(rc == NL_REST_DONE, "long-key query request handled");
+        CHECK(out && strstr(out, "VALUE123") != NULL,
+              "query value intact (no cross-segment read)");
+        CHECK(out && strstr(out, "VALUE123 HTTP") == NULL &&
+              strstr(out, "VALUE123\r") == NULL,
+              "value not polluted by adjacent bytes");
+        free(out); out = NULL;
     }
 
     nl_rest_router_destroy(r);

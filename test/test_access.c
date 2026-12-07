@@ -262,6 +262,45 @@ int main(void) {
         nl_access_destroy(w);
     }
 
+    /* 12. XFF 边界：超长头尾部不截断 / 空尾项回退 / 非法尾项不覆盖 */
+    {
+        /* 超长头（前缀 >256 字节填充），最右项为真实来源 1.2.3.4 */
+        char big[600];
+        size_t off = 0;
+        off += (size_t)snprintf(big + off, sizeof(big) - off,
+                                "GET / HTTP/1.1\r\nHost: t\r\n"
+                                "X-Forwarded-For: ");
+        for (int i = 0; i < 30; i++)      /* 30 x "10.0.0.1, " 填充超 256 */
+            off += (size_t)snprintf(big + off, sizeof(big) - off, "10.0.0.1, ");
+        off += (size_t)snprintf(big + off, sizeof(big) - off,
+                                "1.2.3.4\r\n\r\n");
+
+        nl_access_t* a = nl_access_create();
+        nl_access_deny_ip(a, "1.2.3.4");
+        nl_access_set_proxy_peer(a, NL_ACCESS_PEER_X_FORWARDED_FOR);
+        CHECK(nl_access_check(a, "127.0.0.1", big, off, xh, sizeof(xh)) == 403,
+              "long XFF: rightmost real source still denied (no truncation)");
+
+        /* 空尾项：回退 TCP 对端（deny 127.0.0.1 命中），且不读未初始化 */
+        const char* rq_empty_tail =
+            "GET / HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 1.2.3.4, \r\n\r\n";
+        nl_access_deny_ip(a, "127.0.0.1");
+        CHECK(nl_access_check(a, "127.0.0.1", rq_empty_tail,
+                              strlen(rq_empty_tail), xh, sizeof(xh)) == 403,
+              "empty rightmost falls back to TCP peer");
+        CHECK(nl_access_check(a, "9.9.9.9", rq_empty_tail,
+                              strlen(rq_empty_tail), xh, sizeof(xh)) == 0,
+              "empty rightmost: non-denied peer passes (no garbage IP)");
+
+        /* 非法尾项文本：不覆盖 TCP 对端（deny 127.0.0.1 仍命中，防绕过） */
+        const char* rq_bad_tail =
+            "GET / HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: not-an-ip\r\n\r\n";
+        CHECK(nl_access_check(a, "127.0.0.1", rq_bad_tail,
+                              strlen(rq_bad_tail), xh, sizeof(xh)) == 403,
+              "invalid rightmost does not overwrite TCP peer (no bypass)");
+        nl_access_destroy(a);
+    }
+
     printf("test_access: %d checks, %d failed -> %s\n",
            checks, fails, fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

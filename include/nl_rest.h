@@ -35,6 +35,9 @@
 /* nl_rest_serve() 返回值 */
 #define NL_REST_DONE           0    /* 已匹配并处理，*out 为完整 HTTP 响应（调用方 free） */
 #define NL_REST_NOMATCH        1    /* 无路由匹配：调用方回退原有处理/静态路由 */
+#define NL_REST_INCOMPLETE     2    /* Content-Length 声明的 body 未收齐：
+                                     * 不执行 handler，调用方补收后重试或拒绝
+                                     * （engine/worker 调用前已判齐，不会收到） */
 #define NL_REST_BAD            (-1) /* 请求无法解析（非 HTTP / 头未收齐） */
 
 typedef struct nl_rest_req {

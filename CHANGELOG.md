@@ -50,6 +50,18 @@
 
 **验证**：clang 17 `-m32 -Wshift-count-overflow` 与 `-std=c99 -Wimplicit-function-declaration` 复现原告警、新写法均干净；gcc 全量构建 0 警告 0 错误；ctest **14/14 通过**。
 
+### 安全与健壮性修补（XFF 截断绕过 / query 越界读 / 空尾项未初始化 / body 静默截断）
+
+**XFF 截断绕过**（`nl_access.c`）：代理头原先复制进 256 字节小缓冲再找最右项——超长 `X-Forwarded-For` 的尾部（紧邻代理追加的真实来源）被截掉，名单按错误 IP 判定可绕过。改为 `acc_hdr_span` **原地定位**（不复制不截断），从值尾部回退逗号取最右项，超长头尾部完整参与判定；顺带省去一次拷贝。
+
+**空尾项未初始化读 + 非法值覆盖**：最右项为空时 `ipbuf` 未写入即被读取（未初始化内存）；非法 IP 文本（如 `not-an-ip`）覆盖 TCP 对端来源后 `inet_pton` 失败不匹配名单——deny 场景等于绕过。修复：`ipbuf` 初始化、空项跳过、候选项 **先经 `inet_pton` 验证合法才覆盖**，非法/空项一律回退 TCP 对端来源。
+
+**长 query 键名越界读**（`nl_rest.c`）：query 预解析中键名截断到 47 后，值长度仍用截断后的 `klen` 计算（`seglen - klen - 1` 被放大），`memcpy` 越过段尾读到相邻内存并串入值——业务回显该参数存在信息泄露。改为用截断前的真实键长计算，值恰好等于实际字节范围。
+
+**body 静默截断执行 handler**（`nl_rest.c` + 三平台 `nl_handle_client`）：`nl_rest_serve` 原先 `min(Content-Length, 已收字节)` 静默缩短 body 交 handler——单次 recv 模型下正常 TCP 分段即触发，handler 拿到不完整请求体。新增返回码 `NL_REST_INCOMPLETE`：body 未收齐**不执行 handler**；`nl_handle_client` 三平台收到后同步补收（正常一包到齐零额外开销），超出请求缓冲回 413。engine/worker 调用前已判齐（引擎按 CL 等待、worker 走 `parse_http_request` 的 INCOMPLETE 等待），不受影响。
+
+**验证**：`test_rest` 扩至 **39/39**（INCOMPLETE/收齐恢复/长键名值完整）、`test_access` 扩至 **49/49**（超长 XFF 尾部不截断/空尾项回退/非法尾项不覆盖）；综合 curl 实测 **26/26**（REST 两条路径 + 分包 POST 头体分次 + token/basic/IP + FRP XFF 开关五场景）；ctest **14/14**；性能无回归（engine1 基线 14038 → 14144、legacy 18624 → 18143 均在噪声带内）。
+
 ## v3.1.0-12/05-5c（2026-12-05）
 
 ### NL_LANG_ENABLE 编译门控落实（CMake 全局 + 脚本 + 文档）

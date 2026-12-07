@@ -5103,6 +5103,22 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
         size_t rest_len = 0;
         int rrc = nl_rest_serve_from(server->rest, buffer, (size_t)received,
                                      (intptr_t)client, &rest_out, &rest_len);
+        /* body 被 TCP 分段截断：单次 recv 模型下同步补收再处理
+         * （正常一包到齐时零额外开销）；超出请求缓冲 -> 413 */
+        while (rrc == NL_REST_INCOMPLETE && (size_t)received < sizeof(buffer) - 1) {
+            ssize_t more = recv(client, buffer + received,
+                                sizeof(buffer) - 1 - (size_t)received, 0);
+            if (more <= 0) { close(client); return; }
+            received += more;
+            buffer[received] = '\0';
+            rrc = nl_rest_serve_from(server->rest, buffer, (size_t)received,
+                                     (intptr_t)client, &rest_out, &rest_len);
+        }
+        if (rrc == NL_REST_INCOMPLETE) {
+            send_http_error(client, 413, "Payload Too Large");
+            close(client);
+            return;
+        }
         if (rrc == NL_REST_DONE) {
             if (rest_out && rest_len > 0) {
                 ssize_t total = 0;
