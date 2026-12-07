@@ -1,5 +1,50 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/07-6b（2026-12-07）
+
+> 版本归属修正：第86/87 轮工作（安全健壮性修补、无头请求与未知方法）归入本条目 6b，不再计入 6a（6a 仅含 12/06 的 REST 路由、访问控制与编译告警修补）。
+
+### 安全与健壮性修补（XFF 截断绕过 / query 越界读 / 空尾项未初始化 / body 静默截断）
+
+**XFF 截断绕过**（`nl_access.c`）：代理头原先复制进 256 字节小缓冲再找最右项——超长 `X-Forwarded-For` 的尾部（紧邻代理追加的真实来源）被截掉，名单按错误 IP 判定可绕过。改为 `acc_hdr_span` **原地定位**（不复制不截断），从值尾部回退逗号取最右项，超长头尾部完整参与判定；顺带省去一次拷贝。
+
+**空尾项未初始化读 + 非法值覆盖**：最右项为空时 `ipbuf` 未写入即被读取（未初始化内存）；非法 IP 文本（如 `not-an-ip`）覆盖 TCP 对端来源后 `inet_pton` 失败不匹配名单——deny 场景等于绕过。修复：`ipbuf` 初始化、空项跳过、候选项 **先经 `inet_pton` 验证合法才覆盖**，非法/空项一律回退 TCP 对端来源。
+
+**长 query 键名越界读**（`nl_rest.c`）：query 预解析中键名截断到 47 后，值长度仍用截断后的 `klen` 计算（`seglen - klen - 1` 被放大），`memcpy` 越过段尾读到相邻内存并串入值——业务回显该参数存在信息泄露。改为用截断前的真实键长计算，值恰好等于实际字节范围。
+
+**body 静默截断执行 handler**（`nl_rest.c` + 三平台 `nl_handle_client`）：`nl_rest_serve` 原先 `min(Content-Length, 已收字节)` 静默缩短 body 交 handler——单次 recv 模型下正常 TCP 分段即触发，handler 拿到不完整请求体。新增返回码 `NL_REST_INCOMPLETE`：body 未收齐**不执行 handler**；`nl_handle_client` 三平台收到后同步补收（正常一包到齐零额外开销），超出请求缓冲回 413。engine/worker 调用前已判齐（引擎按 CL 等待、worker 走 `parse_http_request` 的 INCOMPLETE 等待），不受影响。
+
+**验证**：`test_rest` 扩至 **39/39**（INCOMPLETE/收齐恢复/长键名值完整）、`test_access` 扩至 **49/49**（超长 XFF 尾部不截断/空尾项回退/非法尾项不覆盖）；综合 curl 实测 **26/26**（REST 两条路径 + 分包 POST 头体分次 + token/basic/IP + FRP XFF 开关五场景）；ctest **14/14**；性能无回归（engine1 基线 14038 → 14144、legacy 18624 → 18143 均在噪声带内）。
+
+> 口径澄清：上条"XFF 截断绕过/非法尾项绕过"仅指 **IP 黑白名单层**被错误来源判定影响；Token/Basic 凭据是独立校验层，不依赖来源 IP——IP 层被绕过时凭据门槛依然生效（三层判定顺序：IP 黑名单 → IP 白名单 → 凭据）。
+
+### 无头请求识别 / 未知方法语义 / 测试盲区与移位告警补遗
+
+**无头 HTTP/1.0 请求死等**（三平台 engine REST 接入层）：接入层从请求行之后用 `nl_px_find_hdr_end` 找 4 字节 `\r\n\r\n`——**无头请求**（请求行后即空行，终止符只有 2 字节 `\r\n`）永远找不到，`*hlen < 8192` 时一直 return 等待追加（客户端挂死）。修复：请求行后立即是 `\r\n` 时按**空头区**判定（终止 2 字节、`hdrs_len=0`、body 偏移 `r_hstart+2`，与 serve 内部解析一致），非空头区维持原 4 字节查找。
+
+**未知方法误入 GET 路由**：`nl_px_parse_method` 对未知方法（`BREW` 等）默认返回 `GET`——REST 分发把未知方法当 GET 命中 GET 路由（200）。修复：枚举新增 `NL_METHOD_UNKNOWN = -1`，解析返回 UNKNOWN；REST 分发对 UNKNOWN **不命中任何路由**（含 ANY）——path 命中回 405、否则 404。静态/worker 路径的 `router_find_route(method=-1)` 自然不命中，同样不再误入 GET。
+
+**测试盲区**（"全部通过"不等于无缺陷）：
+- **永真断言**：`test_rest` 存在 `cond ? 1 : 1` 三元两分支恒为 1 的 CHECK——无论实现对错都通过。改为验证 body 确实在头块之后（`find_header_block(out)` 后含 `"id":"42"`）。
+- **未补 NUL 的 strstr UB**：`rest_build` 分配 `total` 字节不补 `\0`，测试直接 `strstr(out, …)` 读越界（侥幸不崩）。修复：响应缓冲 `malloc(total+1)` 并置 `buf[total]='\0'`（发送仍按 `out_len` 不含 NUL），并新增 `out[out_len]=='\0'` 断言锁死契约。
+- **弱断言改精确**：长键名 query 回归从"含 VALUE123 / 不含污染串"两条弱断言合并为精确断言 `"v":"VALUE123"`（带右引号边界，越界串读必失败）。
+
+**405 分支有符号移位补遗**：`allow_mask |= (1 << it->method)` 与 Allow 构造循环 `1 << m`（m 到 31）——有符号 `1<<31` 为 UB（上轮告警修补遗漏项）。改无符号 `1u <<`、`allow_mask` 改 `unsigned`；`it->method<0`（ANY=-1）已有守卫。本项为静态源码修复，随全量构建复跑验证（0 警告）。
+
+**验证**：`test_rest` 扩至 **43/43**（NUL 契约/未知方法 405/404/ANY 不命中/qecho 精确值）、`test_access` 49/49；专项 raw socket 实测 **4/4**（无头 HTTP/1.0 立即 200——修复前死等、`BREW` path→405、无 path→404、正常 GET 回归）；综合实测 26/26 回归；ctest **14/14**；bench engine1 14408（噪声带内）。
+
+### 执行路径优化 / 内存占用 / 同类项去重合并（第88轮）
+
+**头区单次定位**（执行路径）：`nl_access_check` 原先 IP 代理头段与凭据段**各扫一遍头区**（`acc_find_hdrs` 调用两次）——合并为进入函数时定位一次、两段复用：同时配置 IP 名单与凭据的请求少一次头区遍历；任一未配置的场景次数不变（`acc_configured` 已短路）。
+
+**同类项去重合并**：
+- **`nl_px_hdr_span` 公共化**：nl_access（XFF 最右项、Token/Authorization 头定位）与 `nl_rest_header` 原先各有一份"按行找头名 + 大小写不敏感比较 + 裁空白"循环——收敛为 `nl_proxy_core` 中一份实现，两处调用；bug 修复只落一处。
+- **`acc_pref` + `acc_basic_ok`**：Token 分支与仅 Basic 分支原先各写一份大小写前缀比较（`bearer `/`basic `）与 base64 解码恒定时间比对（约 60 行重复）——收敛为两个约 10 行的共享函数，语义逐字保持（含 `strlen(v) > plen` 等价的边界）。
+
+**内存占用**：`rest_build` 响应缓冲 `malloc(total+1)` 补 NUL——以 +1 字节消除 `strstr/strlen` 越界 UB（发送仍按 `out_len`，网络字节不变）；`nl_access_check` 栈缓冲无增长（`ipbuf[64]` 单份复用、`v[512]` token/basic 分支复用单份）；头定位原地指针零拷贝（XFF 场景较修复前的 256 字节复制净省一次 memcpy）。
+
+**验证**：构建 0 警告 0 错误；`test_rest` 43/43、`test_access` 49/49（去重重构后行为逐字回归）；综合实测 26/26；专项实测 4/4；ctest **14/14**；bench engine1 噪声带内（见下方各轮基线）。
+
 ## v3.1.0-12/06-6a（2026-12-06）
 
 ### REST 路由能力（两条服务路径接入 + 请求/响应辅助）
@@ -49,18 +94,6 @@
 **strcasecmp 隐式声明**：`netleaf_http_tls_common.inc.c` 与 `src/{linux,macos,windows}/optimize/netleaf_http_*.c` 四处 keep-alive 判定用 `strcasecmp` 却未 include `<strings.h>`（部分平台靠上游头传递恰好可见，clang 严格模式报 `-Wimplicit-function-declaration`）。统一补显式 include——Windows 侧为 MinGW 提供的 `<strings.h>`（与 `nl_http_tls_ws.c` 先例一致；`netleaf_module.c` 的 MSVC `_stricmp` 分支不受影响）。
 
 **验证**：clang 17 `-m32 -Wshift-count-overflow` 与 `-std=c99 -Wimplicit-function-declaration` 复现原告警、新写法均干净；gcc 全量构建 0 警告 0 错误；ctest **14/14 通过**。
-
-### 安全与健壮性修补（XFF 截断绕过 / query 越界读 / 空尾项未初始化 / body 静默截断）
-
-**XFF 截断绕过**（`nl_access.c`）：代理头原先复制进 256 字节小缓冲再找最右项——超长 `X-Forwarded-For` 的尾部（紧邻代理追加的真实来源）被截掉，名单按错误 IP 判定可绕过。改为 `acc_hdr_span` **原地定位**（不复制不截断），从值尾部回退逗号取最右项，超长头尾部完整参与判定；顺带省去一次拷贝。
-
-**空尾项未初始化读 + 非法值覆盖**：最右项为空时 `ipbuf` 未写入即被读取（未初始化内存）；非法 IP 文本（如 `not-an-ip`）覆盖 TCP 对端来源后 `inet_pton` 失败不匹配名单——deny 场景等于绕过。修复：`ipbuf` 初始化、空项跳过、候选项 **先经 `inet_pton` 验证合法才覆盖**，非法/空项一律回退 TCP 对端来源。
-
-**长 query 键名越界读**（`nl_rest.c`）：query 预解析中键名截断到 47 后，值长度仍用截断后的 `klen` 计算（`seglen - klen - 1` 被放大），`memcpy` 越过段尾读到相邻内存并串入值——业务回显该参数存在信息泄露。改为用截断前的真实键长计算，值恰好等于实际字节范围。
-
-**body 静默截断执行 handler**（`nl_rest.c` + 三平台 `nl_handle_client`）：`nl_rest_serve` 原先 `min(Content-Length, 已收字节)` 静默缩短 body 交 handler——单次 recv 模型下正常 TCP 分段即触发，handler 拿到不完整请求体。新增返回码 `NL_REST_INCOMPLETE`：body 未收齐**不执行 handler**；`nl_handle_client` 三平台收到后同步补收（正常一包到齐零额外开销），超出请求缓冲回 413。engine/worker 调用前已判齐（引擎按 CL 等待、worker 走 `parse_http_request` 的 INCOMPLETE 等待），不受影响。
-
-**验证**：`test_rest` 扩至 **39/39**（INCOMPLETE/收齐恢复/长键名值完整）、`test_access` 扩至 **49/49**（超长 XFF 尾部不截断/空尾项回退/非法尾项不覆盖）；综合 curl 实测 **26/26**（REST 两条路径 + 分包 POST 头体分次 + token/basic/IP + FRP XFF 开关五场景）；ctest **14/14**；性能无回归（engine1 基线 14038 → 14144、legacy 18624 → 18143 均在噪声带内）。
 
 ## v3.1.0-12/05-5c（2026-12-05）
 

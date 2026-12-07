@@ -4047,18 +4047,29 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
          * 响应通道；未命中回退下方静态查找（共存）。请求整体受 8KB 缓冲约束。 */
         if (s->rest) {
             int r_hstart = (int)(line_end - hbuf) + 1;
-            char* r_hend = (char*)nl_px_find_hdr_end(hbuf + r_hstart,
-                                                     (size_t)(*hlen - r_hstart));
+            /* 空头区（无头 HTTP/1.0 请求，请求行后即空行）：终止符是
+             * 2 字节 \r\n，find_hdr_end 找 4 字节 \r\n\r\n 会漏判 → 一直
+             * 等待；非空头区找标准 4 字节终止。 */
+            char* r_hend = NULL;
+            int r_empty = 0;
+            if ((size_t)(*hlen - r_hstart) >= 2 &&
+                hbuf[r_hstart] == '\r' && hbuf[r_hstart + 1] == '\n') {
+                r_empty = 1;
+                r_hend = hbuf + r_hstart;          /* 指向空行起点 */
+            } else {
+                r_hend = (char*)nl_px_find_hdr_end(hbuf + r_hstart,
+                                                   (size_t)(*hlen - r_hstart));
+            }
             if (!r_hend) {
                 if (*hlen < 8192) return;            /* 头未齐：等追加 */
                 /* 8KB 仍无头终止符：回退原流程判定（TCP 透传/超大头 400 各归各） */
             } else {
             char* r_hdrs = hbuf + r_hstart;
-            size_t r_hl = (size_t)((r_hend + 4) - r_hdrs);
+            size_t r_hl = r_empty ? 0 : (size_t)((r_hend + 4) - r_hdrs);
             int r_ka = 0;
             long long r_cl = nl_px_req_eval(proto, r_hdrs, r_hl, &r_ka);
             if (r_cl >= 0) {
-            int r_boff = (int)(r_hend + 4 - hbuf);
+            int r_boff = r_empty ? (r_hstart + 2) : (int)(r_hend + 4 - hbuf);
             if ((long long)(*hlen - r_boff) >= r_cl) {
             char* r_out = NULL;
             size_t r_outlen = 0;

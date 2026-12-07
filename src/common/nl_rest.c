@@ -129,38 +129,25 @@ const char* nl_rest_query(nl_rest_req_t* req, const char* key) {
 }
 
 /* 头区（"Name: value\r\n..."）按名字取值（大小写不敏感）；
- * 值去首尾空白后拷入 req->hscratch 返回。 */
+ * 值去首尾空白后拷入 req->hscratch 返回。定位走公共 nl_px_hdr_span。 */
 const char* nl_rest_header(nl_rest_req_t* req, const char* name) {
     if (!req || !name || !req->hdrs || req->hdrs_len == 0) return NULL;
     char lname[NL_REST_MAX_NAME];
     size_t nlen = strlen(name);
     if (nlen >= sizeof(lname)) return NULL;
-    for (size_t i = 0; i < nlen; i++) {          /* nl_px_ci_starts 的 prefix 须小写 */
+    for (size_t i = 0; i < nlen; i++) {          /* nl_px_hdr_span 的前缀须小写 */
         char c = name[i];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
         lname[i] = c;
     }
     lname[nlen] = '\0';
-    const char* p = req->hdrs;
-    const char* end = req->hdrs + req->hdrs_len;
-    while (p < end) {
-        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
-        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (llen > 0 && p[llen - 1] == '\r') llen--;
-        if (llen > nlen && p[nlen] == ':' &&
-            nl_px_ci_starts(p, nlen, lname)) {
-            const char* v = p + nlen + 1;
-            size_t vlen = llen - nlen - 1;
-            while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
-            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
-            if (vlen >= NL_REST_MAX_VAL) vlen = NL_REST_MAX_VAL - 1;
-            memcpy(req->hscratch, v, vlen);
-            req->hscratch[vlen] = '\0';
-            return req->hscratch;
-        }
-        p = nl ? nl + 1 : end;
-    }
-    return NULL;
+    const char* v;
+    size_t vl;
+    if (!nl_px_hdr_span(req->hdrs, req->hdrs_len, lname, &v, &vl)) return NULL;
+    if (vl >= NL_REST_MAX_VAL) vl = NL_REST_MAX_VAL - 1;
+    memcpy(req->hscratch, v, vl);
+    req->hscratch[vl] = '\0';
+    return req->hscratch;
 }
 
 /* ---------------- 响应辅助 ---------------- */
@@ -263,10 +250,13 @@ static void rest_build(nl_rest_resp_t* resp, int head_request,
     if ((size_t)hn >= sizeof(head)) hn = (int)sizeof(head) - 1;
 
     size_t total = (size_t)hn + blen;
-    char* buf = (char*)malloc(total ? total : 1);
+    /* +1 补 NUL：响应缓冲以 C 字符串收尾（strlen/strstr 可安全使用），
+     * 实际发送仍按 *out_len（不含 NUL） */
+    char* buf = (char*)malloc(total + 1);
     if (buf) {
         memcpy(buf, head, (size_t)hn);
         if (blen > 0) memcpy(buf + hn, resp->body, blen);
+        buf[total] = '\0';
     }
     free(resp->body);
     resp->body = NULL;
@@ -380,7 +370,7 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
      * 访问控制在首次路径命中时判定一次（405 探测同样受保护）：
      * 拒绝 -> 401/403 响应 DONE；放行 -> 继续原分发。 */
     nl_rest_route_t* path_hit = NULL;
-    int allow_mask = 0;
+    unsigned allow_mask = 0;
     int acc_done = 0, acc_st = 0;
     char acc_xh[192];
     acc_xh[0] = '\0';
@@ -397,7 +387,10 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
                                      raw, raw_len, acc_xh, sizeof(acc_xh));
             if (acc_st) break;                 /* 拒绝：结束匹配 */
         }
-        if (it->method == NL_REST_ANY || it->method == method) {
+        /* 未知方法（NL_METHOD_UNKNOWN）不命中任何路由——path 命中记
+         * path_hit 走 405，否则 404，杜绝误入 GET/ANY 路由 */
+        if (method != NL_METHOD_UNKNOWN &&
+            (it->method == NL_REST_ANY || it->method == method)) {
             nl_rest_resp_t resp;
             memset(&resp, 0, sizeof(resp));
             resp.status = 200;
@@ -409,7 +402,7 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
         }
         if (!path_hit) path_hit = it;
         if (it->method >= 0 && it->method < 32)
-            allow_mask |= (1 << it->method);
+            allow_mask |= (1u << it->method);   /* 无符号：1<<31 对有符号为 UB */
     }
 
     if (acc_st) {
@@ -433,7 +426,7 @@ int nl_rest_serve_from(nl_rest_router_t* r, const char* raw, size_t raw_len,
         char allow[64] = "";
         size_t used = 0;
         for (int m = 0; m < 32; m++) {
-            if (allow_mask & (1 << m)) {
+            if (allow_mask & (1u << m)) {   /* 无符号移位：m=31 时有符号 1<<31 为 UB */
                 const char* nm = nl_px_method_name(m);
                 int n = snprintf(allow + used, sizeof(allow) - used, "%s%s",
                                  used ? ", " : "", nm);

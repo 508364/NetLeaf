@@ -101,11 +101,15 @@ int main(void) {
         const char* req1 = "GET /items/42 HTTP/1.1\r\nHost: x\r\nAccept-Language: zh\r\n\r\n";
         rc = nl_rest_serve(r, req1, strlen(req1), &out, &out_len);
         CHECK(rc == NL_REST_DONE, "param route matched");
+        CHECK(out && out_len > 0 && out[out_len] == '\0',
+              "response NUL-terminated (strstr legal)");   /* UB 盲区回归 */
         CHECK(out && strstr(out, "HTTP/1.1 200 OK") != NULL, "200 status line");
         CHECK(out && strstr(out, "\"id\":\"42\"") != NULL, "param id captured");
         CHECK(out && strstr(out, "\"lang\":\"zh\"") != NULL, "header read case-insensitive");
-        CHECK(out && find_header_block(out) && strstr(find_header_block(out), "{\"id\"}") == NULL
-              ? 1 : 1, "body after header block");   /* 结构存在性由 strstr 覆盖 */
+        /* 原断言 "? 1 : 1" 两分支恒真——永真盲区；改为验证 body 确实在头块之后 */
+        CHECK(out && find_header_block(out) &&
+              strstr(find_header_block(out), "\"id\":\"42\"") != NULL,
+              "body after header block");
         free(out); out = NULL;
     }
 
@@ -208,11 +212,27 @@ int main(void) {
                          "GET /qecho?%s=VALUE123 HTTP/1.1\r\n\r\n", longkey);
         rc = nl_rest_serve(r, req11, (size_t)n, &out, &out_len);
         CHECK(rc == NL_REST_DONE, "long-key query request handled");
-        CHECK(out && strstr(out, "VALUE123") != NULL,
-              "query value intact (no cross-segment read)");
-        CHECK(out && strstr(out, "VALUE123 HTTP") == NULL &&
-              strstr(out, "VALUE123\r") == NULL,
-              "value not polluted by adjacent bytes");
+        /* 精确断言：值带右引号边界——越界串读时 "v":"VALUE123" 不成立 */
+        CHECK(out && strstr(out, "\"v\":\"VALUE123\"") != NULL,
+              "query value exact (no cross-segment read)");
+        free(out); out = NULL;
+    }
+
+    /* 12. 未知方法不误入 GET/ANY 路由（parse_method -> NL_METHOD_UNKNOWN） */
+    {
+        const char* req12 = "BREW /items/1 HTTP/1.1\r\n\r\n";
+        rc = nl_rest_serve(r, req12, strlen(req12), &out, &out_len);
+        CHECK(rc == NL_REST_DONE, "unknown method on known path handled");
+        CHECK(out && strstr(out, "HTTP/1.1 405") != NULL,
+              "unknown method -> 405 (not GET 200)");
+        free(out); out = NULL;
+        const char* req12b = "BREW /zzz HTTP/1.1\r\n\r\n";
+        rc = nl_rest_serve(r, req12b, strlen(req12b), &out, &out_len);
+        CHECK(rc == NL_REST_NOMATCH, "unknown method unknown path -> 404");
+        const char* req12c = "BREW /any HTTP/1.1\r\n\r\n";
+        rc = nl_rest_serve(r, req12c, strlen(req12c), &out, &out_len);
+        CHECK(rc == NL_REST_DONE && out && strstr(out, "405") != NULL,
+              "unknown method misses ANY route too");
         free(out); out = NULL;
     }
 

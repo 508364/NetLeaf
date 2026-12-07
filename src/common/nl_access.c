@@ -10,6 +10,7 @@
 #include "nl_access.h"
 #include "nl_util.h"          /* nl_base64_decode */
 #include "nl_px_local.h"      /* nl_px_sockaddr_ip（纯 IP 格式化） */
+#include "nl_proxy_core.h"    /* nl_px_hdr_span（第88轮去重：头查找公共实现） */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,51 +185,42 @@ static int acc_find_hdrs(const char* raw, size_t raw_len,
     return 1;
 }
 
-/* 头区按名定位值范围（大小写不敏感，值已裁首尾空白）——原地指针，
- * 不复制不截断（超长头的尾部内容仍可访问，XFF 最右项不被切掉） */
-static int acc_hdr_span(const char* hdrs, size_t hdrs_len, const char* lname,
-                        const char** vs, size_t* vlen) {
-    size_t nlen = strlen(lname);
-    const char* p = hdrs;
-    const char* end = hdrs + hdrs_len;
-    while (p < end) {
-        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
-        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (llen > 0 && p[llen - 1] == '\r') llen--;
-        if (llen > nlen && p[nlen] == ':') {
-            /* 前缀大小写不敏感比较 */
-            size_t i;
-            for (i = 0; i < nlen; i++) {
-                char c = p[i];
-                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                if (c != lname[i]) break;
-            }
-            if (i == nlen) {
-                const char* v = p + nlen + 1;
-                size_t vl = llen - nlen - 1;
-                while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
-                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
-                *vs = v;
-                *vlen = vl;
-                return 1;
-            }
-        }
-        p = nl ? nl + 1 : end;
-    }
-    return 0;
-}
-
 /* 头区按名取值（复制入 buf，超长截前缀）；凭据比对用——截断只会导致
- * 比对失败（拒绝），不构成绕过 */
+ * 比对失败（拒绝），不构成绕过。定位走公共 nl_px_hdr_span（第88轮去重）。 */
 static int acc_hdr_value(const char* hdrs, size_t hdrs_len,
                          const char* lname, char* buf, size_t cap) {
     const char* v;
     size_t vl;
-    if (!acc_hdr_span(hdrs, hdrs_len, lname, &v, &vl)) return 0;
+    if (!nl_px_hdr_span(hdrs, hdrs_len, lname, &v, &vl)) return 0;
     if (vl >= cap) vl = cap - 1;
     memcpy(buf, v, vl);
     buf[vl] = '\0';
     return 1;
+}
+
+/* 大小写不敏感前缀匹配；命中返回后缀起点（"bearer x" / "basic x" 共用） */
+static const char* acc_pref(const char* v, const char* pref) {
+    size_t pl = strlen(pref);
+    if (!v || strlen(v) <= pl) return NULL;
+    for (size_t i = 0; i < pl; i++) {
+        char c = v[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != pref[i]) return NULL;
+    }
+    return v + pl;
+}
+
+/* Basic 凭据比对：authorization 值（"basic xxx"）解码后与注册凭据恒定时间比较。
+ * 第88轮去重：原先 token/basic 两个分支各写一份相同逻辑。 */
+static int acc_basic_ok(const char* auth_val, const nl_access_t* a) {
+    const char* part = acc_pref(auth_val, "basic ");
+    if (!part || !a->cred) return 0;
+    size_t dec_len = 0;
+    char* dec = nl_base64_decode(part, &dec_len);
+    if (!dec) return 0;
+    int ok = acc_ct_eq(dec, dec_len, a->cred, strlen(a->cred));
+    free(dec);
+    return ok;
 }
 
 static int acc_configured(const nl_access_t* a) {
@@ -245,6 +237,11 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
     if (extra_hdr && extra_cap > 0) extra_hdr[0] = '\0';
     if (!acc_configured(a)) return 0;                    /* 未配置：零开销放行 */
 
+    /* 头区一次定位：IP 代理头与凭据判定共用（原先两段各扫一遍头区） */
+    const char* hdrs = NULL;
+    size_t hlen = 0;
+    int have_hdrs = (raw != NULL) && acc_find_hdrs(raw, raw_len, &hdrs, &hlen);
+
     /* IP 来源：默认只认 TCP 对端；FRP/反代场景显式开启代理头选项后，
      * 按头覆盖（仅用于名单匹配——凭据校验不依赖来源 IP）。
      * XFF 取最右项（紧邻代理追加的来源，客户端伪造的前缀在左侧）：
@@ -254,39 +251,35 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
     ipbuf[0] = '\0';
     const char* ip = peer_ip;
     if (a->proxy_mode != NL_ACCESS_PEER_DIRECT &&
-        (a->allow || a->deny) && raw) {
-        const char* hdrs = NULL;
-        size_t hlen = 0;
-        if (acc_find_hdrs(raw, raw_len, &hdrs, &hlen)) {
-            const char* hname = (a->proxy_mode == NL_ACCESS_PEER_X_REAL_IP)
-                ? "x-real-ip" : "x-forwarded-for";
-            const char* vs;
-            size_t vl;
-            if (acc_hdr_span(hdrs, hlen, hname, &vs, &vl) && vl > 0) {
-                const char* s = vs;
-                size_t n = vl;
-                if (a->proxy_mode == NL_ACCESS_PEER_X_FORWARDED_FOR) {
-                    /* 最右项：从尾部回退到上一个逗号（原地，尾部完整） */
-                    size_t i = n;
-                    while (i > 0 && vs[i - 1] != ',') i--;
-                    s = vs + i;
-                    n = vl - i;
-                    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
-                    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
-                }
-                /* 单项 IP 上限 45（IPv6 最长）——空项跳过、超长视为非法；
-                 * inet_pton 通过才覆盖，非法文本不改变 TCP 对端来源 */
-                if (n > 0 && n < sizeof(ipbuf)) {
-                    memcpy(ipbuf, s, n);
-                    ipbuf[n] = '\0';
-                    struct in_addr v4;
-                    struct in6_addr v6;
-                    if (inet_pton(AF_INET, ipbuf, &v4) == 1 ||
-                        inet_pton(AF_INET6, ipbuf, &v6) == 1) {
-                        ip = ipbuf;
-                    } else {
-                        ipbuf[0] = '\0';
-                    }
+        (a->allow || a->deny) && have_hdrs) {
+        const char* hname = (a->proxy_mode == NL_ACCESS_PEER_X_REAL_IP)
+            ? "x-real-ip" : "x-forwarded-for";
+        const char* vs;
+        size_t vl;
+        if (nl_px_hdr_span(hdrs, hlen, hname, &vs, &vl) && vl > 0) {
+            const char* s = vs;
+            size_t n = vl;
+            if (a->proxy_mode == NL_ACCESS_PEER_X_FORWARDED_FOR) {
+                /* 最右项：从尾部回退到上一个逗号（原地，尾部完整） */
+                size_t i = n;
+                while (i > 0 && vs[i - 1] != ',') i--;
+                s = vs + i;
+                n = vl - i;
+                while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+                while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+            }
+            /* 单项 IP 上限 45（IPv6 最长）——空项跳过、超长视为非法；
+             * inet_pton 通过才覆盖，非法文本不改变 TCP 对端来源 */
+            if (n > 0 && n < sizeof(ipbuf)) {
+                memcpy(ipbuf, s, n);
+                ipbuf[n] = '\0';
+                struct in_addr v4;
+                struct in6_addr v6;
+                if (inet_pton(AF_INET, ipbuf, &v4) == 1 ||
+                    inet_pton(AF_INET6, ipbuf, &v6) == 1) {
+                    ip = ipbuf;
+                } else {
+                    ipbuf[0] = '\0';
                 }
             }
         }
@@ -302,11 +295,9 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
     /* 3. 凭据：未配置任何凭据时 IP 名单即全部门槛 */
     if (a->token_cnt == 0 && !a->cred) return 0;
 
-    const char* hdrs = NULL;
-    size_t hlen = 0;
-    if (!acc_find_hdrs(raw, raw_len, &hdrs, &hlen)) goto need_auth;
+    if (!have_hdrs) goto need_auth;
 
-    /* Token：X-API-Key / Authorization: Bearer 任一注册值匹配即过 */
+    /* Token：X-API-Key 任一注册值匹配即过 */
     if (a->token_cnt > 0) {
         char v[512];
         if (acc_hdr_value(hdrs, hlen, "x-api-key", v, sizeof(v))) {
@@ -314,75 +305,24 @@ int nl_access_check(const nl_access_t* a, const char* peer_ip,
                 if (acc_ct_eq(v, strlen(v), a->tokens[i], strlen(a->tokens[i])))
                     return 0;
         }
+        /* Authorization：Bearer 或 Basic 任一通过即过（同一头，第88轮
+         * 两份手写前缀/解码逻辑收敛为 acc_pref + acc_basic_ok） */
         if (acc_hdr_value(hdrs, hlen, "authorization", v, sizeof(v))) {
-            const char* pref = "bearer ";
-            size_t plen = 7;
-            if (strlen(v) > plen) {
-                size_t i;
-                for (i = 0; i < plen; i++) {
-                    char c = v[i];
-                    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                    if (c != pref[i]) break;
-                }
-                if (i == plen) {
-                    const char* tok = v + plen;
-                    for (int k = 0; k < a->token_cnt; k++)
-                        if (acc_ct_eq(tok, strlen(tok),
-                                      a->tokens[k], strlen(a->tokens[k])))
-                            return 0;
-                }
+            const char* tok = acc_pref(v, "bearer ");
+            if (tok) {
+                for (int k = 0; k < a->token_cnt; k++)
+                    if (acc_ct_eq(tok, strlen(tok),
+                                  a->tokens[k], strlen(a->tokens[k])))
+                        return 0;
             }
-            /* Basic 凭据（同一 Authorization 头） */
-            if (a->cred) {
-                const char* bp = "basic ";
-                size_t bl = 6;
-                if (strlen(v) > bl) {
-                    size_t j;
-                    for (j = 0; j < bl; j++) {
-                        char c = v[j];
-                        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                        if (c != bp[j]) break;
-                    }
-                    if (j == bl) {
-                        size_t dec_len = 0;
-                        char* dec = nl_base64_decode(v + bl, &dec_len);
-                        if (dec) {
-                            int ok = acc_ct_eq(dec, dec_len,
-                                               a->cred, strlen(a->cred));
-                            free(dec);
-                            if (ok) return 0;
-                        }
-                    }
-                }
-            }
-        } else if (a->cred) {
-            /* 无 Authorization 头但配置了 basic：直接判失败 */
+            if (acc_basic_ok(v, a)) return 0;
         }
     } else {
         /* 仅配置了 basic（无 token）：单独解析 Authorization */
         char v[512];
-        if (acc_hdr_value(hdrs, hlen, "authorization", v, sizeof(v))) {
-            const char* bp = "basic ";
-            size_t bl = 6;
-            if (strlen(v) > bl) {
-                size_t j;
-                for (j = 0; j < bl; j++) {
-                    char c = v[j];
-                    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                    if (c != bp[j]) break;
-                }
-                if (j == bl) {
-                    size_t dec_len = 0;
-                    char* dec = nl_base64_decode(v + bl, &dec_len);
-                    if (dec) {
-                        int ok = acc_ct_eq(dec, dec_len,
-                                           a->cred, strlen(a->cred));
-                        free(dec);
-                        if (ok) return 0;
-                    }
-                }
-            }
-        }
+        if (acc_hdr_value(hdrs, hlen, "authorization", v, sizeof(v)) &&
+            acc_basic_ok(v, a))
+            return 0;
     }
 
 need_auth:

@@ -3417,15 +3417,25 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                      * 命中 → 同步 send + pr_mac_conn_finish 收口；未命中回退静态查找。 */
                     if (s->rest) {
                         int r_hstart = (int)(line_end - hbuf) + 1;
-                        char* r_hend = (char*)nl_px_find_hdr_end(hbuf + r_hstart,
-                                                                 (size_t)(*hlen - r_hstart));
+                        /* 空头区（无头 HTTP/1.0）：请求行后即空行，2 字节
+                         * 终止符；find_hdr_end 找 4 字节 \r\n\r\n 会漏判死等 */
+                        char* r_hend = NULL;
+                        int r_empty = 0;
+                        if ((size_t)(*hlen - r_hstart) >= 2 &&
+                            hbuf[r_hstart] == '\r' && hbuf[r_hstart + 1] == '\n') {
+                            r_empty = 1;
+                            r_hend = hbuf + r_hstart;
+                        } else {
+                            r_hend = (char*)nl_px_find_hdr_end(hbuf + r_hstart,
+                                                               (size_t)(*hlen - r_hstart));
+                        }
                         if (r_hend) {
                         char* r_hdrs = hbuf + r_hstart;
-                        size_t r_hl = (size_t)((r_hend + 4) - r_hdrs);
+                        size_t r_hl = r_empty ? 0 : (size_t)((r_hend + 4) - r_hdrs);
                         int r_ka = 0;
                         long long r_cl = nl_px_req_eval(proto, r_hdrs, r_hl, &r_ka);
                         if (r_cl >= 0) {
-                        int r_boff = (int)(r_hend + 4 - hbuf);
+                        int r_boff = r_empty ? (r_hstart + 2) : (int)(r_hend + 4 - hbuf);
                         if ((long long)(*hlen - r_boff) >= r_cl) {
                         char* r_out = NULL;
                         size_t r_outlen = 0;

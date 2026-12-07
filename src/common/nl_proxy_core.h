@@ -175,8 +175,14 @@ int nl_px_build_body_head(char* out, size_t cap, const char* content_type,
  * 与 nl_px_parse_request_line 同理（该函数即为去重而生）。 */
 
 /* method 字符串 → nl_http_method_t（netleaf.h 枚举的整值）。
- * 与原三平台 if 链逐字一致：方法区分大小写，未知/NULL 返回 NL_METHOD_GET。 */
+ * 与原三平台 if 链逐字一致：方法区分大小写，未知/NULL 返回 NL_METHOD_UNKNOWN。 */
 int nl_px_parse_method(const char* method_str);
+
+/* 头区按名定位值范围（大小写不敏感，值已裁首尾空白）——原地指针，
+ * 不复制不截断（超长头的尾部内容仍可访问）。lname 须为小写；找到返回 1。
+ * 第88轮去重：nl_access（XFF/凭据）与 nl_rest_header 共用此一份实现。 */
+int nl_px_hdr_span(const char* hdrs, size_t hdrs_len, const char* lname,
+                   const char** vs, size_t* vlen);
 
 /* nl_http_method_t → 方法名字符串（日志用；未知值返回 "UNKNOWN"） */
 const char* nl_px_method_name(int method);

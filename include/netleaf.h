@@ -43,6 +43,7 @@ typedef nl_proto_t nl_protocol_t;
 // 两个头此前各自定义同名 nl_http_method_t，同一编译单元同时包含会报
 // "conflicting types"；更名后不再重定义，可安全同包包含。
 typedef enum {
+    NL_METHOD_UNKNOWN = -1,  /* 未知方法（BREW 等）：不误入 GET 路由 */
     NL_METHOD_GET = 0,
     NL_METHOD_POST,
     NL_METHOD_PUT,

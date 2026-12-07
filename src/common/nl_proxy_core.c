@@ -831,6 +831,38 @@ int nl_px_ws_frame_header(const char* d, size_t n, size_t* out_total,
 
 /* method 字符串 → nl_http_method_t。与原三平台 if 链逐字一致
  * （方法区分大小写，未知/NULL → GET）。 */
+int nl_px_hdr_span(const char* hdrs, size_t hdrs_len, const char* lname,
+                   const char** vs, size_t* vlen) {
+    if (!hdrs || !lname || !vs || !vlen) return 0;
+    size_t nlen = strlen(lname);
+    const char* p = hdrs;
+    const char* end = hdrs + hdrs_len;
+    while (p < end) {
+        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (llen > 0 && p[llen - 1] == '\r') llen--;
+        if (llen > nlen && p[nlen] == ':') {
+            size_t i;
+            for (i = 0; i < nlen; i++) {          /* 前缀大小写不敏感比较 */
+                char c = p[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                if (c != lname[i]) break;
+            }
+            if (i == nlen) {
+                const char* v = p + nlen + 1;
+                size_t vl = llen - nlen - 1;
+                while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+                *vs = v;
+                *vlen = vl;
+                return 1;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return 0;
+}
+
 int nl_px_parse_method(const char* method_str) {
     if (method_str && strcmp(method_str, "POST") == 0)   return NL_METHOD_POST;
     if (method_str && strcmp(method_str, "PUT") == 0)    return NL_METHOD_PUT;
@@ -840,7 +872,10 @@ int nl_px_parse_method(const char* method_str) {
     if (method_str && strcmp(method_str, "OPTIONS") == 0) return NL_METHOD_OPTIONS;
     if (method_str && strcmp(method_str, "TRACE") == 0)  return NL_METHOD_TRACE;
     if (method_str && strcmp(method_str, "CONNECT") == 0) return NL_METHOD_CONNECT;
-    return NL_METHOD_GET;
+    if (method_str && strcmp(method_str, "GET") == 0)    return NL_METHOD_GET;
+    /* 未知方法返回 UNKNOWN（-1）而非默认 GET——REST/路由分发据此
+     * 不命中 GET 路由；各调用方按自身语义显式决定回退 */
+    return NL_METHOD_UNKNOWN;
 }
 
 /* nl_http_method_t → 方法名（日志用；未知值返回 "UNKNOWN"）。 */
