@@ -6,6 +6,24 @@
  */
 #include "netleaf_worker_pool_windows.h"
 
+/* worker 扩容互斥锁：扩容（grow）在锁内查 running 后创建线程，stop
+ * （nl_web_stop → nl_worker_pool_mark_stopped）在锁内置 running=0 ——
+ * 保证扩容句柄在 join 读 count 前全部落地，不漏 join。 */
+static CRITICAL_SECTION g_grow_cs;
+static INIT_ONCE g_grow_cs_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK nl_grow_cs_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_grow_cs);
+    return TRUE;
+}
+static void grow_cs_enter(void) {
+    InitOnceExecuteOnce(&g_grow_cs_once, nl_grow_cs_init, NULL, NULL);
+    EnterCriticalSection(&g_grow_cs);
+}
+static void grow_cs_leave(void) { LeaveCriticalSection(&g_grow_cs); }
+
+static void nl_worker_pool_maybe_grow(nl_worker_pool_ctx_t* ctx);
+
 static DWORD WINAPI nl_worker_thread(LPVOID arg) {
     nl_worker_pool_ctx_t* ctx = (nl_worker_pool_ctx_t*)arg;
     if (!ctx) return 0;
@@ -34,9 +52,38 @@ static DWORD WINAPI nl_worker_thread(LPVOID arg) {
         /* Windows：accept 的新 socket 继承 listening socket 的阻塞模式，恢复阻塞 */
         u_long nb = 0;
         ioctlsocket(client, FIONBIO, &nb);
+        nl_worker_pool_maybe_grow(ctx);
+        InterlockedIncrement(&ctx->busy);
         ctx->handle_client(ctx->owner, client);
+        InterlockedDecrement(&ctx->busy);
     }
     return 0;
+}
+
+/* listen 积压且**全部 worker 忙碌**时才补建 worker：keep-alive 连接会持续
+ * 占用 worker（阻塞 recv 等下一请求），固定槽位下高并发 ka 连接会令多余
+ * 连接排队饿死。未全忙时一次原子读即返回（短连接高 QPS 零额外开销——
+ * 早期每 accept 都 WSAPoll+抢锁的版本实测 QPS 腰斩）。 */
+static void nl_worker_pool_maybe_grow(nl_worker_pool_ctx_t* ctx) {
+    if (!ctx || ctx->count >= ctx->capacity) return;
+    if (InterlockedCompareExchange(&ctx->busy, 0, 0) < ctx->count)
+        return;                                  /* 有空闲 worker：不扩 */
+    WSAPOLLFD p;
+    p.fd = ctx->sock;
+    p.events = POLLRDNORM;
+    p.revents = 0;
+    if (WSAPoll(&p, 1, 0) <= 0) return;          /* 无积压：不扩 */
+    grow_cs_enter();
+    if (*ctx->running && ctx->count < ctx->capacity) {
+        int slot = ctx->count;
+        HANDLE h = CreateThread(NULL, 0, nl_worker_thread, ctx, 0, NULL);
+        if (h) {
+            /* 先落句柄再递增：join 按 count 取句柄不会读到空槽 */
+            ctx->handles[slot] = h;
+            ctx->count++;
+        }
+    }
+    grow_cs_leave();
 }
 
 int nl_worker_pool_start(nl_worker_pool_ctx_t* ctx, int target) {
@@ -60,13 +107,31 @@ int nl_worker_pool_start(nl_worker_pool_ctx_t* ctx, int target) {
 void nl_worker_pool_join(nl_worker_pool_ctx_t* ctx, int started) {
     if (!ctx) return;
     if (started > ctx->capacity) started = ctx->capacity;
-    for (int i = 0; i < started; i++) {
-        if (ctx->handles && ctx->handles[i]) {
-            WaitForSingleObject(ctx->handles[i], INFINITE);
-            CloseHandle(ctx->handles[i]);
-            ctx->handles[i] = NULL;
+    for (;;) {
+        grow_cs_enter();
+        int n = ctx->count;
+        grow_cs_leave();
+        if (n < started) n = started;
+        for (int i = 0; i < n; i++) {
+            if (ctx->handles && ctx->handles[i]) {
+                WaitForSingleObject(ctx->handles[i], INFINITE);
+                CloseHandle(ctx->handles[i]);
+                ctx->handles[i] = NULL;
+            }
         }
+        /* 等待期间扩容可能新增句柄：加锁复核（已知句柄全部退出 ⇒ running
+         * 已为 0 ⇒ grow 不再创建，复核通过即终态） */
+        grow_cs_enter();
+        int n2 = ctx->count;
+        grow_cs_leave();
+        if (n2 <= n) break;
     }
     ctx->count  = 0;
     ctx->active = 0;
+}
+
+void nl_worker_pool_mark_stopped(volatile long* running) {
+    grow_cs_enter();
+    if (running) InterlockedExchange(running, 0);
+    grow_cs_leave();
 }

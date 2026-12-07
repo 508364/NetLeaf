@@ -33,6 +33,26 @@
 
 **验证**：`test_rest` 扩至 **43/43**（NUL 契约/未知方法 405/404/ANY 不命中/qecho 精确值）、`test_access` 49/49；专项 raw socket 实测 **4/4**（无头 HTTP/1.0 立即 200——修复前死等、`BREW` path→405、无 path→404、正常 GET 回归）；综合实测 26/26 回归；ctest **14/14**；bench engine1 14408（噪声带内）。
 
+### legacy worker 池 keep-alive（h1load ka 模式 err=64 修复）
+
+**问题**：`force_legacy_pool=1` 的 legacy worker 池为"每请求一连接"设计——响应固定 `Connection: close` 并立即关闭；h1load ka 模式（每线程单连接循环发请求）第 1 请求成功、第 2 请求读到 EOF → err=64（64 线程 × 1 次），keep-alive 压测完全不可用。
+
+**连接级 keep-alive**（三平台 `nl_handle_client` 重构）：拆出 `nl_handle_request_once`（处理单请求，返回 1=可复用 / 0=须关闭 / -1=fd 已由 TLS 隧道内部关闭）+ 外层连接循环（阻塞 recv 复用连接）。判定链：请求侧 `legacy_req_keepalive_buf`（HTTP/1.1 且无 Connection: close）→ 响应侧 `legacy_resp_declares_close`（响应声明 close 则不复用）。各分支落点：
+- **FILE/Static content**：`nl_filesrv_send_response_ka`（新增变体）按请求生成 `Connection: keep-alive/close` 头——原共享层固定写 close 是客户端看到 close 的直接来源
+- **DIR 目录端点**：`nl_px_local_plan_build` 的 keepalive 参数由固定 0 改传请求判定（错误状态头仍固定 close，`declares_close` 兜底关闭）
+- **REDIRECT**：`nl_px_build_redirect_head` keepalive 参数同上
+- **REST**：nl_rest 响应不带 Connection 头（HTTP/1.1 默认持久）→ 仅受请求侧判定
+- **反代透传 / WS / 各错误响应**：维持关连接（return 0）——透传连接语义不复用、错误后不保持
+- **收发超时**：阻塞 recv/send 设 30s（与既有 LEGACY_IDLE_MS 同值）——空闲 ka 连接到期回收，worker 不被挂死
+
+**worker 动态扩容**：keep-alive 连接会持续占用 worker（阻塞等下一请求），固定 16 槽下 64 并发 ka 连接会令 48 个排队饿死（比 err=64 更糟）。start 时 workers 槽位按上限 64 预留（count 仍为 16）；`worker_maybe_grow` **仅在全部 worker 忙碌（active_workers ≥ worker_count，一次原子读即判）且 listen 有积压时**才进入 poll+锁+创建——未全忙时零额外开销（早期版本每 accept 都 poll+抢锁并可能一路建到 64 线程，短连接高 QPS 下 QPS 腰斩，已按基准定位修正）；互斥锁与 `nl_web_stop` 的 running 置 0 配对（stop 在锁内置 0，保证不漏 join）。回退单线程分支不扩容（无人 join）。
+
+**性能基准**（同机同参 `bench_web legacy A 8 4`，全量构建）：旧"每请求一连接" 18514 → 新 keep-alive **15297**。差值来自短连接客户端场景的协议固有代价：服务端响应 `Connection: keep-alive` 后须等客户端 FIN（+1 个往返）才回收连接——与 nginx 等对短连接客户端的行为一致；**keep-alive 复用客户端（h1load ka 模式）无此往返且省去每请求 connect 开销**（该场景修复前 err=64 完全不可用）。引擎主路径不受影响（engine1 13-14k 噪声带内）。
+
+**验证**（Linux 实测；macOS/Windows 同构同步，无本机 SDK 按惯例源码自查）：专项脚本 **7/7 PASS**——req1 响应声明 `Connection: keep-alive`（修复前 close）、req2 同连接再响应（修复前 EOF）、**h1load 式 64 线程 × 单连接 × 10 请求 err=0 / ok=640**（修复前 err=64）、显式 `Connection: close` 请求仍被尊重（响应 close 且服务端关闭）；ctest **14/14** 回归通过。
+
+
+
 ### 执行路径优化 / 内存占用 / 同类项去重合并（第88轮）
 
 **头区单次定位**（执行路径）：`nl_access_check` 原先 IP 代理头段与凭据段**各扫一遍头区**（`acc_find_hdrs` 调用两次）——合并为进入函数时定位一次、两段复用：同时配置 IP 名单与凭据的请求少一次头区遍历；任一未配置的场景次数不变（`acc_configured` 已短路）。

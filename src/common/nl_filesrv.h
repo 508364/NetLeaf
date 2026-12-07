@@ -35,6 +35,15 @@ char* nl_filesrv_read(const char* path, size_t* out_size);
 int nl_filesrv_send_response(intptr_t fd, const char* content_type,
                              const char* content, size_t len);
 
+/*
+ * 同上，但 Connection 头按 keepalive 条件生成（keep-alive / close）。
+ * legacy worker 池 keep-alive 复用连接时用：声明 keep-alive 的响应
+ * 不得带 close 头，否则客户端下一次请求前即关闭。
+ */
+int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
+                                const char* content, size_t len,
+                                int keepalive);
+
 /* 发送错误页（HTML，Content-Length 与三平台旧实现保持一致）。恒返回 0。 */
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);
 

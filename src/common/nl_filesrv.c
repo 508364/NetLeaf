@@ -174,6 +174,12 @@ char* nl_filesrv_read(const char* path, size_t* out_size) {
 
 int nl_filesrv_send_response(intptr_t fd, const char* content_type,
                              const char* content, size_t len) {
+    return nl_filesrv_send_response_ka(fd, content_type, content, len, 0);
+}
+
+int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
+                                const char* content, size_t len,
+                                int keepalive) {
     if (!content_type || !content) return 0;
 
     char header[4096];
@@ -181,9 +187,10 @@ int nl_filesrv_send_response(intptr_t fd, const char* content_type,
                               "HTTP/1.1 200 OK\r\n"
                               "Content-Type: %s\r\n"
                               "Content-Length: %zu\r\n"
-                              "Connection: close\r\n"
+                              "Connection: %s\r\n"
                               "\r\n",
-                              content_type, len);
+                              content_type, len,
+                              keepalive ? "keep-alive" : "close");
     if (header_len < 0 || (size_t)header_len >= sizeof(header)) return 0;
 
     send(NLFS_SOCK(fd), header, (size_t)header_len, 0);

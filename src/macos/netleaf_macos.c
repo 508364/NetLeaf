@@ -2001,6 +2001,8 @@ struct nl_web_server {
     int route_hash_count;
     // REST 动态路由（nl_web_add_route_handler 懒创建，服务端持有并销毁）
     nl_rest_router_t* rest;
+    // 忙碌 worker 数（原子，worker_maybe_grow 全忙判定用）
+    volatile long active_workers;
     // 数据驱动反向代理引擎（kqueue 多路复用 + ring buffer 状态表）：
     // 不为每个连接建对象，状态编码为 8 位无状态字节 + fd 映射整数数组。
     // P1: 引擎状态抽为 nl_web_macos_engine_t 子结构；P6: server 持有 engines[N]，
@@ -4033,15 +4035,73 @@ static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
     return up_sock;
 }
 
-static void nl_handle_client(nl_web_server_t* server, int client) {
-    char buffer[8192];
-    ssize_t received = recv(client, buffer, sizeof(buffer) - 1, 0);
-    
-    if (received <= 0) {
-        close(client);
-        return;
+/* legacy keep-alive 判定：请求行为 HTTP/1.1 且头区 Connection 不含 close → 持久
+ * （HTTP/1.0 与未知版本不复用，与原固定关闭语义一致）。粗扫描，忽略大小写。 */
+static int legacy_req_keepalive_buf(const char* d, size_t dl) {
+    if (!d || dl < 12) return 0;
+    const char* nl = memchr(d, '\n', dl);
+    if (!nl) return 0;
+    int v11 = 0;
+    for (const char* p = d; p + 8 <= nl + 1; p++)
+        if (memcmp(p, "HTTP/1.1", 8) == 0) { v11 = 1; break; }
+    if (!v11) return 0;
+    const char* he = memmem(d, dl, "\r\n\r\n", 4);
+    size_t hend = he ? (size_t)(he - d) : dl;
+    for (size_t i = 0; i + 10 < hend; i++) {
+        int m = 1;
+        for (int k = 0; k < 10; k++) {
+            char c = d[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection"[k]) { m = 0; break; }
+        }
+        if (!m) continue;
+        size_t j = i + 10;
+        while (j < hend && d[j] != '\n' && d[j] != ':') j++;
+        if (j < hend && d[j] == ':') {
+            j++;
+            size_t eol = j;
+            while (eol < hend && d[eol] != '\n') eol++;
+            for (size_t t = j; t + 5 <= eol; t++) {
+                int cm = 1;
+                for (int k = 0; k < 5; k++) {
+                    char c = d[t + k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c != "close"[k]) { cm = 0; break; }
+                }
+                if (cm) return 0;
+            }
+        }
+        i = (j > i) ? j : i + 1;
     }
-    
+    return 1;
+}
+
+static int legacy_req_keepalive(nl_buffer_t* req) {
+    return legacy_req_keepalive_buf(req->data, nl_buffer_size(req));
+}
+
+/* 响应头前 512 字节是否声明 Connection: close（忽略大小写） */
+static int legacy_resp_declares_close(const char* r, size_t n) {
+    size_t lim = n < 512 ? n : 512;
+    for (size_t i = 0; i + 19 <= lim; i++) {
+        int m = 1;
+        for (int k = 0; k < 19; k++) {
+            char c = r[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection: close"[k]) { m = 0; break; }
+        }
+        if (m) return 1;
+    }
+    return 0;
+}
+
+/* 连接级 keep-alive：单次请求处理（原 nl_handle_client 主体拆出）。
+ * 返回值语义：1=可复用（fd 未关，继续收下一请求）、0=调用方关闭、
+ * -1=fd 已由内部关闭（TLS 隧道），外层不得再 close。 */
+static int nl_handle_request_once(nl_web_server_t* server, int client,
+                                  char* buffer, size_t cap, size_t* plen) {
+    size_t received = *plen;
+    int req_ka = legacy_req_keepalive_buf(buffer, received);
     buffer[received] = '\0';
 
     /* 取长补短：核心库旧路径原先用 sscanf 粗糙解析（无法提取请求头），
@@ -4055,8 +4115,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
         char* line_end = memchr(buffer, '\n', (size_t)received);
         if (!line_end || line_end == buffer) {
             send_http_error(client, 400, "Bad Request");
-            close(client);
-            return;
+            return 0;
         }
         req_line_end_off = (size_t)(line_end - buffer) + 1;
         if (nl_px_parse_request_line(buffer, (size_t)(line_end - buffer),
@@ -4064,8 +4123,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                                      path, sizeof(path),
                                      protocol, sizeof(protocol)) != 0) {
             send_http_error(client, 400, "Bad Request");
-            close(client);
-            return;
+            return 0;
         }
     }
 
@@ -4100,19 +4158,17 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                                      (intptr_t)client, &rest_out, &rest_len);
         /* body 被 TCP 分段截断：单次 recv 模型下同步补收再处理
          * （正常一包到齐时零额外开销）；超出请求缓冲 -> 413 */
-        while (rrc == NL_REST_INCOMPLETE && (size_t)received < sizeof(buffer) - 1) {
-            ssize_t more = recv(client, buffer + received,
-                                sizeof(buffer) - 1 - (size_t)received, 0);
-            if (more <= 0) { close(client); return; }
-            received += more;
+        while (rrc == NL_REST_INCOMPLETE && received < cap - 1) {
+            ssize_t more = recv(client, buffer + received, cap - 1 - received, 0);
+            if (more <= 0) { return 0; }
+            received += (size_t)more;
             buffer[received] = '\0';
-            rrc = nl_rest_serve_from(server->rest, buffer, (size_t)received,
+            rrc = nl_rest_serve_from(server->rest, buffer, received,
                                      (intptr_t)client, &rest_out, &rest_len);
         }
         if (rrc == NL_REST_INCOMPLETE) {
             send_http_error(client, 413, "Payload Too Large");
-            close(client);
-            return;
+            return 0;
         }
         if (rrc == NL_REST_DONE) {
             if (rest_out && rest_len > 0) {
@@ -4123,14 +4179,13 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                     total += w;
                 }
             }
+            int ka = req_ka && !legacy_resp_declares_close(rest_out, rest_len);
             free(rest_out);
-            close(client);
-            return;
+            return ka;   /* nl_rest 响应不带 Connection 头：HTTP/1.1 默认持久 */
         }
         if (rrc == NL_REST_BAD) {
             send_http_error(client, 400, "Bad Request");
-            close(client);
-            return;
+            return 0;
         }
         /* NL_REST_NOMATCH：继续静态路由查找 */
     }
@@ -4179,8 +4234,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
         pthread_mutex_unlock(&server->mutex);
         send_http_error(client, esc ? 403 : 400,
                         esc ? "Forbidden" : "Bad Request");
-        close(client);
-        return;
+        return 0;
     }
     if (route) {
         if (route->type == NL_ROUTE_TYPE_REDIRECT) {
@@ -4188,11 +4242,13 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 int rcode = (server->redirect_type == NL_REDIRECT_PERMANENT) ? 301 : 302;
                 pthread_mutex_unlock(&server->mutex);
                 char redirect_response[1024];
+                /* keepalive 按请求传入（持久连接请求不再被 close 头打断） */
                 int rn = nl_px_build_redirect_head(redirect_response, sizeof(redirect_response),
-                                                   rcode, route->redirect_url, 0);
-                if (rn > 0) (void)write(client, redirect_response, (size_t)rn);
-                close(client);
-                return;
+                                                   rcode, route->redirect_url, req_ka);
+                if (rn > 0 && write(client, redirect_response, (size_t)rn) < 0) {
+                    return 0;   /* 写失败：连接不可复用 */
+                }
+                return req_ka;
             }
             else if (route->type == NL_ROUTE_TYPE_FILE) {
                 // Hot reload: read file content on each request
@@ -4201,8 +4257,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 FILE* fp = fopen(route->file_path, "rb");
                 if (!fp) {
                     send_http_error(client, 404, "File Not Found");
-                    close(client);
-                    return;
+                    return 0;
                 }
                 
                 fseek(fp, 0, SEEK_END);
@@ -4212,62 +4267,63 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 if (file_size <= 0 || file_size > 10 * 1024 * 1024) {
                     fclose(fp);
                     send_http_error(client, 500, "File Too Large");
-                    close(client);
-                    return;
+                    return 0;
                 }
                 
                 char* file_content = (char*)malloc(file_size + 1);
                 if (!file_content) {
                     fclose(fp);
                     send_http_error(client, 500, "Memory Error");
-                    close(client);
-                    return;
+                    return 0;
                 }
                 
                 size_t read_size = fread(file_content, 1, file_size, fp);
                 fclose(fp);
                 file_content[read_size] = '\0';
                 
-                send_http_response(client, route->content_type, file_content, read_size);
+                // Send response（Connection 头按请求 keepalive 生成）
+                nl_filesrv_send_response_ka(client, route->content_type,
+                                            file_content, read_size, req_ka);
                 free(file_content);
-                close(client);
-                return;
+                return req_ka;
             }
             else if (route->type == NL_ROUTE_TYPE_DIR) {
                 // 第203轮：目录/文件端点 —— 复用公共层 plan（端点即根、../ clamp、
                 // MIME 猜测、错误码映射均与引擎路径同一份实现）；
-                // keepalive 传 0：legacy 每请求一连接，响应完即关（头与行为一致）
+                // keepalive 按请求传入：持久连接的响应头与连接行为一致
                 pthread_mutex_unlock(&server->mutex);
                 int is_head = (strcmp(method, "HEAD") == 0);
                 nl_px_local_plan plan;
                 if (nl_px_local_plan_build(server, &g_pr_local_ops_macos, path,
-                                           is_head, 0, &plan) != 1 || plan.head_len == 0) {
+                                           is_head, req_ka, &plan) != 1 || plan.head_len == 0) {
                     send_http_error(client, 404, "Not Found");
-                    close(client);
-                    return;
+                    return 0;
                 }
                 if (write(client, plan.head, plan.head_len) < 0) {
-                    close(client);
-                    return;
+                    return 0;
                 }
+                {
+                int werr = 0;
                 if (plan.status == 200 && plan.type == NL_PX_LOCAL_FILE &&
                     !is_head && plan.file_size > 0) {
                     FILE* fp = fopen(plan.file_path, "rb");
-                    if (!fp) { close(client); return; }
+                    if (!fp) { return 0; }
                     char chunk[65536];
                     long long remain = plan.file_size;
                     while (remain > 0) {
                         size_t want = (remain > (long long)sizeof(chunk))
                                       ? sizeof(chunk) : (size_t)remain;
                         size_t got = fread(chunk, 1, want, fp);
-                        if (got == 0) break;
-                        if (write(client, chunk, got) < 0) break;
+                        if (got == 0) { werr = 1; break; }
+                        if (write(client, chunk, got) < 0) { werr = 1; break; }
                         remain -= (long long)got;
                     }
                     fclose(fp);
                 }
-                close(client);
-                return;
+                if (werr) return 0;
+                /* 头按 req_ka 生成；plan 错误状态头固定 close（declares_close 兜底关） */
+                return req_ka && !legacy_resp_declares_close(plan.head, plan.head_len);
+                }
             }
             else if (route->type == NL_ROUTE_TYPE_PROXY) {
                 // 反向代理：连接上游并双向透传
@@ -4275,8 +4331,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 int up_sock = nl_proxy_connect_upstream(route);
                 if (up_sock < 0) {
                     send_http_error(client, 502, "Bad Gateway");
-                    close(client);
-                    return;
+                    return 0;
                 }
 
                 // 高压优化：代理双向透传缓冲堆分配一次复用，避免 16KB 栈占用。
@@ -4284,8 +4339,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 if (!proxy_buf) {
                     close(up_sock);
                     send_http_error(client, 500, "Memory Error");
-                    close(client);
-                    return;
+                    return 0;
                 }
 
                 // 高压优化：TCP 上游加 5s 超时，避免上游无响应时 worker 线程被无限占用。
@@ -4297,13 +4351,12 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
 
                 if (route->protocol == NL_PROXY_TCP) {
                     /* 完成反代：纯字节透传（TCP 语义），不构造 HTTP 请求行。 */
-                    ssize_t sent = send(up_sock, buffer, (size_t)received, 0);
+                    ssize_t sent = send(up_sock, buffer, received, 0);
                     if (sent <= 0) {
                         free(proxy_buf);
                         close(up_sock);
                         send_http_error(client, 502, "Bad Gateway");
-                        close(client);
-                        return;
+                        return 0;
                     }
                     ssize_t n;
                     while ((n = recv(up_sock, proxy_buf, 65536, 0)) > 0) {
@@ -4311,8 +4364,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                     }
                     free(proxy_buf);
                     close(up_sock);
-                    close(client);
-                    return;
+                    return 0;   /* 透传结束：不复用客户端连接 */
                 }
 
                 // HTTP/HTTPS：重组 request line + 重写 Host/XFF/Connection + 透传
@@ -4356,7 +4408,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                  * 那个换行符已被抹掉，会误把首行内部当成行尾）。
                  * 客户端头区 = [首行后, 头终止符)，body = [终止符后, received)；
                  * 全程按 received 字节界处理，避免 C 串扫描把 body 截断。 */
-                if (req_line_end_off > 0 && req_line_end_off <= (size_t)received) {
+                if (req_line_end_off > 0 && req_line_end_off <= received) {
                     const char* hdrs = buffer + req_line_end_off;
                     const char* hend = NULL;
                     size_t hoff = (size_t)(hdrs - buffer);
@@ -4421,8 +4473,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                         free(proxy_buf);
                         close(up_sock);
                         send_http_error(client, 502, "Bad Gateway");
-                        close(client);
-                        return;
+                        return 0;
                     }
                     void* tls_conn = tls_api.conn_wrap(up_sock, up_host, NULL);
                     if (!tls_conn) {
@@ -4432,23 +4483,21 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                         free(proxy_buf);
                         close(up_sock);
                         send_http_error(client, 502, "Bad Gateway");
-                        close(client);
-                        return;
+                        return 0;
                     }
                     /* 隧道内部完成握手后的双向收发，并负责关闭双方 fd 与释放会话 */
                     (void)nl_px_tls_tunnel_run((intptr_t)client, (intptr_t)up_sock,
                                                tls_conn, &tls_api,
                                                upstream_req_full, total, 60000);
                     free(proxy_buf);
-                    return;
+                    return -1;   /* client fd 已由隧道关闭：外层不得再 close */
                 }
                 ssize_t sent2 = send(up_sock, upstream_req_full, (size_t)total, 0);
                 if (sent2 <= 0) {
                     free(proxy_buf);
                     close(up_sock);
                     send_http_error(client, 502, "Bad Gateway");
-                    close(client);
-                    return;
+                    return 0;
                 }
 
                 ssize_t n;
@@ -4457,8 +4506,7 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 }
                 free(proxy_buf);
                 close(up_sock);
-                close(client);
-                return;
+                return 0;   /* 透传结束：不复用客户端连接 */
             }
             else {
                 /* 第206轮：legacy 每请求一连接不支持 WS 升级（无状态机可切换），
@@ -4467,17 +4515,45 @@ static void nl_handle_client(nl_web_server_t* server, int client) {
                 if (route->type == NL_ROUTE_TYPE_WS) {
                     pthread_mutex_unlock(&server->mutex);
                     send_http_error(client, 404, "Not Found");
-                    close(client);
-                    return;
+                    return 0;
                 }
                 pthread_mutex_unlock(&server->mutex);
-                send_http_response(client, route->content_type, route->content, route->content_size);
-                close(client);
-                return;
+                // Static content（Connection 头按请求 keepalive 生成）
+                nl_filesrv_send_response_ka(client, route->content_type,
+                                            route->content, route->content_size, req_ka);
+                return req_ka;
             }
     }
     pthread_mutex_unlock(&server->mutex);
     send_http_error(client, 404, "Not Found");
+    return 0;
+}
+
+/* legacy worker 池连接级入口：keep-alive 循环 —— 每请求调 once，
+ * 返回 1 则复用连接继续收下一请求，0/-1 退出（-1 = fd 已由内部关闭）。
+ * 阻塞 recv/send 设 30s 超时：空闲 ka 连接到期回收，worker 不被挂死。 */
+static void nl_handle_client(nl_web_server_t* server, int client) {
+    struct timeval rtv;
+    rtv.tv_sec = 30;
+    rtv.tv_usec = 0;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+
+    char* buffer = (char*)malloc(8192);
+    if (!buffer) {
+        close(client);
+        return;
+    }
+    for (;;) {
+        ssize_t received = recv(client, buffer, 8192 - 1, 0);
+        if (received <= 0) break;              /* EOF / 30s 超时 / 错误 */
+        size_t plen = (size_t)received;
+        int r = nl_handle_request_once(server, client, buffer, 8192, &plen);
+        if (r < 0) { free(buffer); return; }    /* fd 已由内部关闭（TLS 隧道） */
+        if (r == 0) break;                     /* 连接不可复用 */
+        /* r == 1：keep-alive，等下一请求 */
+    }
+    free(buffer);
     close(client);
 }
 
@@ -4497,6 +4573,35 @@ static int web_worker_accept(nl_web_server_t* server) {
     return c;
 }
 
+/* worker 扩容互斥：与 nl_web_stop 的 running 置 0 配对——stop 在锁内置 0，
+ * grow 在锁内查 running 后创建，保证不漏 join（无锁则存在 create 于 join
+ * 结束后落地的窗口 → 线程泄漏）。 */
+static pthread_mutex_t g_worker_grow_mu = PTHREAD_MUTEX_INITIALIZER;
+static void* nl_worker_thread(void* arg);   /* worker_maybe_grow 前向引用 */
+
+/* listen 积压且有空余槽位时补建 worker：keep-alive 连接会持续占用 worker
+ * （阻塞 recv 等下一请求），固定槽下高并发 ka 连接会令多余连接排队饿死。
+ * 仅在 nl_worker_thread（正常路径）调用；回退单线程分支不扩（无人 join）。 */
+static void worker_maybe_grow(nl_web_server_t* server) {
+    if (server->worker_count >= server->worker_capacity) return;
+    if (__atomic_load_n(&server->active_workers, __ATOMIC_RELAXED) <
+        server->worker_count)
+        return;                                  /* 有空闲 worker：不扩 */
+    struct pollfd p;
+    p.fd = server->sock;
+    p.events = POLLIN;
+    if (poll(&p, 1, 0) <= 0) return;          /* 无积压：不扩 */
+    pthread_mutex_lock(&g_worker_grow_mu);
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) &&
+        server->worker_count < server->worker_capacity) {
+        int slot = server->worker_count;
+        if (pthread_create(&server->workers[slot], NULL, nl_worker_thread, server) == 0) {
+            server->worker_count++;
+        }
+    }
+    pthread_mutex_unlock(&g_worker_grow_mu);
+}
+
 static void* nl_worker_thread(void* arg) {
     nl_web_server_t* server = (nl_web_server_t*)arg;
     while (server->running) {
@@ -4506,7 +4611,10 @@ static void* nl_worker_thread(void* arg) {
             usleep(10000);
             continue;
         }
+        worker_maybe_grow(server);
+        __atomic_add_fetch(&server->active_workers, 1, __ATOMIC_RELAXED);
         nl_handle_client(server, client);
+        __atomic_sub_fetch(&server->active_workers, 1, __ATOMIC_RELAXED);
     }
     return NULL;
 }
@@ -5035,15 +5143,17 @@ int nl_web_start(nl_web_server_t* server) {
     }
     server->running = 1;
 
-    // 全动态化：worker 池容量按需分配
+    // 全动态化：worker 池容量按需分配。未显式设置时用 WEB_WORKER_DEFAULT。
+    // 槽位按上限 64 预留（count 仍为 target）：keep-alive 连接占住 worker 时
+    // 由 worker_maybe_grow 按 listen 积压扩容到 64，h1load 类高并发不排队饿死。
     int target = server->worker_count > 0 ? server->worker_count : WEB_WORKER_DEFAULT;
     if (target > 64) target = 64;
-    if (server->worker_capacity < target) {
+    if (server->worker_capacity < 64) {
         pthread_t* new_workers = (pthread_t*)realloc(server->workers,
-                                                     (size_t)target * sizeof(pthread_t));
+                                                     (size_t)64 * sizeof(pthread_t));
         if (!new_workers) { close(server->sock); server->sock = -1; server->running = 0; return -1; }
         server->workers = new_workers;
-        server->worker_capacity = target;
+        server->worker_capacity = 64;
     }
     server->worker_count = target;
     pthread_create(&server->thread, NULL, web_server_thread, server);
@@ -5104,8 +5214,14 @@ int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
 }
 
 void nl_web_stop(nl_web_server_t* server) {
-    if (!server || !server->running) return;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
+
+    /* running 置 0 与 worker_maybe_grow 互斥（g_worker_grow_mu）：
+     * 保证 grow 的 create/count++ 落在 join 读 count 之前，不漏 join */
+    pthread_mutex_lock(&g_worker_grow_mu);
     __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_worker_grow_mu);
+
     // 第188轮：先 join 伸缩监督线程（它会做最后一轮 reap），再 join 引擎线程
     if (server->scaler_alive) {
         pthread_join(server->scaler_thread, NULL);
