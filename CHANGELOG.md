@@ -33,7 +33,7 @@
 
 **验证**：`test_rest` 扩至 **43/43**（NUL 契约/未知方法 405/404/ANY 不命中/qecho 精确值）、`test_access` 49/49；专项 raw socket 实测 **4/4**（无头 HTTP/1.0 立即 200——修复前死等、`BREW` path→405、无 path→404、正常 GET 回归）；综合实测 26/26 回归；ctest **14/14**；bench engine1 14408（噪声带内）。
 
-### legacy worker 池 keep-alive（h1load ka 模式 err=64 修复）
+### legacy worker 池 keep-alive（h1load ka 模式 err=64 修复，但是legacy模式下的keep-alive还是有问题，能不用就不用）
 
 **问题**：`force_legacy_pool=1` 的 legacy worker 池为"每请求一连接"设计——响应固定 `Connection: close` 并立即关闭；h1load ka 模式（每线程单连接循环发请求）第 1 请求成功、第 2 请求读到 EOF → err=64（64 线程 × 1 次），keep-alive 压测完全不可用。
 
