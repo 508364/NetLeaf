@@ -5519,7 +5519,13 @@ static int web_worker_accept(nl_web_server_t* server) {
     int rc = poll(&pfd, 1, 200);
     if (rc <= 0) return -1;              /* 超时/出错：回循环头检查 running */
     int c = accept(server->sock, NULL, NULL);
-    if (c >= 0) set_blocking(c);         /* 非阻塞 listen 上 accept 的新 fd 显式恢复阻塞 */
+    if (c >= 0) {
+        set_blocking(c);       /* 非阻塞 listen 上 accept 的新 fd 显式恢复阻塞 */
+        /* 与 nl_server 路径（第205轮）/engine（第211轮）对齐：web worker 池
+         * 此前漏关 Nagle，keep-alive 连接上响应分段发送时第二段被扣住等
+         * 对端 delayed-ACK（约 40ms/请求），小响应 QPS 断崖。 */
+        set_tcp_nodelay(c, 1);
+    }
     return c;
 }
 

@@ -33,7 +33,7 @@
 
 **验证**：`test_rest` 扩至 **43/43**（NUL 契约/未知方法 405/404/ANY 不命中/qecho 精确值）、`test_access` 49/49；专项 raw socket 实测 **4/4**（无头 HTTP/1.0 立即 200——修复前死等、`BREW` path→405、无 path→404、正常 GET 回归）；综合实测 26/26 回归；ctest **14/14**；bench engine1 14408（噪声带内）。
 
-### legacy worker 池 keep-alive（h1load ka 模式 err=64 修复，但是legacy模式下的keep-alive还是有问题，能不用就不用）
+### legacy worker 池 keep-alive（h1load ka 模式 err=64 修复与小响应吞吐断崖修复）
 
 **问题**：`force_legacy_pool=1` 的 legacy worker 池为"每请求一连接"设计——响应固定 `Connection: close` 并立即关闭；h1load ka 模式（每线程单连接循环发请求）第 1 请求成功、第 2 请求读到 EOF → err=64（64 线程 × 1 次），keep-alive 压测完全不可用。
 
@@ -47,9 +47,11 @@
 
 **worker 动态扩容**：keep-alive 连接会持续占用 worker（阻塞等下一请求），固定 16 槽下 64 并发 ka 连接会令 48 个排队饿死（比 err=64 更糟）。start 时 workers 槽位按上限 64 预留（count 仍为 16）；`worker_maybe_grow` **仅在全部 worker 忙碌（active_workers ≥ worker_count，一次原子读即判）且 listen 有积压时**才进入 poll+锁+创建——未全忙时零额外开销（早期版本每 accept 都 poll+抢锁并可能一路建到 64 线程，短连接高 QPS 下 QPS 腰斩，已按基准定位修正）；互斥锁与 `nl_web_stop` 的 running 置 0 配对（stop 在锁内置 0，保证不漏 join）。回退单线程分支不扩容（无人 join）。
 
+**小响应吞吐断崖修复（40ms Nagle 延迟）**：外部复现 h1load ka 长连接场景吞吐异常（4 线程 qps=97、64 线程 qps=397，且 40s 压测时限内跑不完全部请求，被误判为"死挂"）。根因：web 引擎 worker 池 accept（`web_worker_accept`）**漏关 Nagle**——nl_server 双路径与引擎 accept 均已在各自 accept 处关闭，唯独 web worker 池遗漏；keep-alive 连接上响应分段发送（头、body 两次 send）时第二段被 Nagle 扣住，等对端 delayed-ACK（约 40ms/请求）才发出。修复：`web_worker_accept` 补 `set_tcp_nodelay`（Linux 修复 + macOS 同构同步；Windows web worker 池已废弃，AcceptEx 完成处已关闭）。实测同场景：4 线程 qps 97→18698、64 线程 397→18541，单连接 500 请求耗时 20.5s→0.02s；"死挂"实为 40ms×4000=160s 超过压测时限的慢速假象，非死锁（插桩证实全部请求走完响应发送路径）。
+
 **性能基准**（同机同参 `bench_web legacy A 8 4`，全量构建）：旧"每请求一连接" 18514 → 新 keep-alive **15297**。差值来自短连接客户端场景的协议固有代价：服务端响应 `Connection: keep-alive` 后须等客户端 FIN（+1 个往返）才回收连接——与 nginx 等对短连接客户端的行为一致；**keep-alive 复用客户端（h1load ka 模式）无此往返且省去每请求 connect 开销**（该场景修复前 err=64 完全不可用）。引擎主路径不受影响（engine1 13-14k 噪声带内）。
 
-**验证**（Linux 实测；macOS/Windows 同构同步，无本机 SDK 按惯例源码自查）：专项脚本 **7/7 PASS**——req1 响应声明 `Connection: keep-alive`（修复前 close）、req2 同连接再响应（修复前 EOF）、**h1load 式 64 线程 × 单连接 × 10 请求 err=0 / ok=640**（修复前 err=64）、显式 `Connection: close` 请求仍被尊重（响应 close 且服务端关闭）；ctest **14/14** 回归通过。
+**验证**（Linux 实测；macOS/Windows 同构同步，无本机 SDK 按惯例源码自查）：专项脚本 **7/7 PASS**——req1 响应声明 `Connection: keep-alive`（修复前 close）、req2 同连接再响应（修复前 EOF）、**h1load 式 64 线程 × 单连接 × 10 请求 err=0 / ok=640**（修复前 err=64）、显式 `Connection: close` 请求仍被尊重（响应 close 且服务端关闭）；ctest **14/14** 回归通过。Nagle 修复后复测：4 线程 × 4000 请求 **16000/16000 err=0（0.8s）**、64 线程 × 1000 请求 **64000/64000 err=0（3.3s）**、REST 路径 ka 8000/8000、HTTP/1.0 与显式 close 仍正确关连接；短连接 bench legacy 14694 / engine1 13983（基线带内无回退）。
 
 
 

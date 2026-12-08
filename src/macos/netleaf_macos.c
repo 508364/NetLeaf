@@ -4569,7 +4569,13 @@ static int web_worker_accept(nl_web_server_t* server) {
     if (rc <= 0) return -1;
     int c = accept(server->sock, NULL, NULL);
     /* BSD/macOS：accept 的新 fd 继承 listener 非阻塞位，须恢复阻塞 */
-    if (c >= 0) set_blocking(c);
+    if (c >= 0) {
+        set_blocking(c);
+        /* 与 Linux web_worker_accept 同步：web worker 池补关 Nagle，
+         * keep-alive 连接上响应分段发送时第二段被扣住等对端 delayed-ACK
+         * （约 40ms/请求），小响应 QPS 断崖。 */
+        set_tcp_nodelay(c, 1);
+    }
     return c;
 }
 
