@@ -17,6 +17,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+/* legacy 请求解析收敛需要 nl_http_method_t（netleaf.h 仅依赖标准库头，
+ * 相对路径 include 与平台文件同款，任何 TU 均可解析） */
+#include "../include/netleaf.h"
 
 /* Windows 共享库导出（与 nl_uri.h 同机制）：核心库以 NL_EXPORTS 编译，
  * 直接消费本头的测试/扩展按 dllimport 引用。第195轮新增的公共 API
@@ -133,6 +136,32 @@ int nl_px_parse_request_line(const char* line, size_t len,
                              char* method, size_t mcap,
                              char* path, size_t pcap,
                              char* proto, size_t vcap);
+
+/* ---------------- legacy 请求解析与连接复用判定（三平台收敛） ----------------
+ * 原为三平台各自一份 static 副本（parse_http_request / legacy_req_keepalive_buf
+ * / legacy_resp_declares_close），逐字 diff 确认语义一致（差异仅注释措辞与
+ * Windows 缺 memmem 的手写扫描），统一定居于此；Windows 扫描差异由内部
+ * 手写匹配消除，三平台共用同一实现。 */
+
+/* 解析返回码：0=完整可处理；1=头未收齐（继续等）；2=头已齐但 body 未收齐
+ *（继续等）；-1=非法（dup-CL 冲突/非法 CL/chunked/坏首行，调用方 400）。 */
+#define NL_PARSE_INCOMPLETE_HDR  1
+#define NL_PARSE_INCOMPLETE_BODY 2
+#define NL_PARSE_BAD            (-1)
+
+/* 解析完整请求：提取 method/path + 定位 body 切片（不复制、不修改入参，
+ * path NUL 结尾）。栈缓冲优先，仅超长首行才 malloc。 */
+int nl_px_parse_request_full(const char* data, size_t len,
+                             char* path, size_t path_size,
+                             nl_http_method_t* method,
+                             const char** body, size_t* body_size);
+
+/* 请求侧 keep-alive 判定：请求行为 HTTP/1.1 且头区 Connection 不含 close
+ * → 持久（HTTP/1.0 与未知版本不复用）。粗扫描，忽略大小写。 */
+int nl_px_legacy_req_keepalive_buf(const char* d, size_t dl);
+
+/* 响应头前 512 字节是否声明 Connection: close（忽略大小写）。 */
+int nl_px_legacy_resp_declares_close(const char* r, size_t n);
 
 /* ---------------- 每上游连接的 framing 状态 ----------------
  * 平台层旧实现用 6 个并行数组承载同一份状态；统一为一个结构体数组，

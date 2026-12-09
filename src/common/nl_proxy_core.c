@@ -112,6 +112,152 @@ int nl_px_parse_request_line(const char* line, size_t len,
     return 0;
 }
 
+/* ---------------- legacy 请求解析与连接复用判定（三平台收敛） ---------------- */
+
+/* 子串扫描（Windows 无 memmem，三平台统一走此实现，语义与 memmem 一致） */
+static const char* nlpx_memmem(const char* h, size_t hn,
+                               const char* n, size_t nn) {
+    if (nn == 0) return h;
+    if (!h || hn < nn) return NULL;
+    for (size_t i = 0; i + nn <= hn; i++)
+        if (memcmp(h + i, n, nn) == 0) return h + i;
+    return NULL;
+}
+
+int nl_px_parse_request_full(const char* data, size_t len,
+                             char* path, size_t path_size,
+                             nl_http_method_t* method,
+                             const char** body, size_t* body_size) {
+    if (!data || len == 0) return NL_PARSE_INCOMPLETE_HDR;
+
+    // Find end of headers (double CRLF)
+    const char* header_end = nlpx_memmem(data, len, "\r\n\r\n", 4);
+    size_t sep = 4;
+    if (!header_end) {
+        header_end = nlpx_memmem(data, len, "\n\n", 2);
+        sep = 2;
+    }
+    /* 半截头不再当完整请求处理（原实现找不到分隔符时以 data+len 兜底，
+     * 静默/半截连接会立即被误解析并响应，A4 的根源之一）。 */
+    if (!header_end) return NL_PARSE_INCOMPLETE_HDR;
+
+    // Parse first line: METHOD PATH VERSION
+    // 只复制首行而非整个头部，且优先用栈缓冲：消除每请求一次 malloc + 全头部 memcpy
+    size_t header_len = (size_t)(header_end - data);
+    size_t line_len = 0;
+    while (line_len < header_len && data[line_len] != '\n') line_len++;
+    if (line_len > 0 && data[line_len - 1] == '\r') line_len--;
+    char stack_line[256];
+    char* line;
+    if (line_len < sizeof(stack_line)) {
+        line = stack_line;
+    } else {
+        line = (char*)malloc(line_len + 1);
+        if (!line) return NL_PARSE_BAD;
+    }
+    memcpy(line, data, line_len);
+    line[line_len] = '\0';
+
+    char* space1 = strchr(line, ' ');
+    char* space2 = space1 ? strchr(space1 + 1, ' ') : NULL;
+
+    int rc = NL_PARSE_INCOMPLETE_BODY;
+    if (space1 && space2) {
+        *space1 = '\0';
+        *space2 = '\0';
+
+        // Parse method（公共层统一映射：PATCH/HEAD/OPTIONS/TRACE/CONNECT
+        // 不再回退 GET——REST 方法分发依赖完整方法集）
+        *method = (nl_http_method_t)nl_px_parse_method(line);
+
+        // Parse path
+        strncpy(path, space1 + 1, path_size - 1);
+        path[path_size - 1] = '\0';
+
+        /* Content-Length / chunked 判定复用公共层（A7 dup-CL 冲突、A8 chunked、
+         * A9 非法 CL 在此统一返回 NL_PARSE_BAD → 调用方 400，而非照常 200）。 */
+        const char* line_nl = memchr(data, '\n', header_len);   /* 头区 = 首行之后到空行 */
+        const char* hdrs = line_nl ? line_nl + 1 : (const char*)header_end;
+        size_t hdrs_len = (size_t)(header_end - hdrs);
+        long long cl = nl_px_req_content_length(hdrs, hdrs_len);
+        if (cl < 0) {
+            rc = NL_PARSE_BAD;
+        } else {
+            // Body starts after headers
+            size_t body_start = (size_t)(header_end - data) + sep; // skip \r\n\r\n
+            if (len - body_start < (size_t)cl) {
+                rc = NL_PARSE_INCOMPLETE_BODY;   // body 未收齐：继续等（不再提前响应）
+            } else {
+                *body_size = (size_t)cl;         // 只取 CL 长度（多余字节按管道化丢弃，与既有一致）
+                *body = cl > 0 ? data + body_start : NULL;
+                rc = 0;
+            }
+        }
+    } else {
+        /* 头已收齐但请求行无两个空格 → 非法（原实现静默按 GET 空 body 处理） */
+        *method = NL_METHOD_GET;
+        *body_size = 0;
+        *body = NULL;
+        rc = NL_PARSE_BAD;
+    }
+
+    if (line != stack_line) free(line);
+    return rc;
+}
+
+int nl_px_legacy_req_keepalive_buf(const char* d, size_t dl) {
+    if (!d || dl < 12) return 0;
+    const char* nl = memchr(d, '\n', dl);
+    if (!nl) return 0;
+    int v11 = 0;
+    for (const char* p = d; p + 8 <= nl + 1; p++)
+        if (memcmp(p, "HTTP/1.1", 8) == 0) { v11 = 1; break; }
+    if (!v11) return 0;
+    const char* he = nlpx_memmem(d, dl, "\r\n\r\n", 4);
+    size_t hend = he ? (size_t)(he - d) : dl;
+    for (size_t i = 0; i + 10 < hend; i++) {
+        int m = 1;
+        for (int k = 0; k < 10; k++) {
+            char c = d[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection"[k]) { m = 0; break; }
+        }
+        if (!m) continue;
+        size_t j = i + 10;
+        while (j < hend && d[j] != '\n' && d[j] != ':') j++;
+        if (j < hend && d[j] == ':') {
+            j++;
+            size_t eol = j;
+            while (eol < hend && d[eol] != '\n') eol++;
+            for (size_t t = j; t + 5 <= eol; t++) {
+                int cm = 1;
+                for (int k = 0; k < 5; k++) {
+                    char c = d[t + k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                    if (c != "close"[k]) { cm = 0; break; }
+                }
+                if (cm) return 0;
+            }
+        }
+        i = (j > i) ? j : i + 1;
+    }
+    return 1;
+}
+
+int nl_px_legacy_resp_declares_close(const char* r, size_t n) {
+    size_t lim = n < 512 ? n : 512;
+    for (size_t i = 0; i + 19 <= lim; i++) {
+        int m = 1;
+        for (int k = 0; k < 19; k++) {
+            char c = r[i + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != "connection: close"[k]) { m = 0; break; }
+        }
+        if (m) return 1;
+    }
+    return 0;
+}
+
 /* ---------------- 请求重组 ---------------- */
 
 int nl_px_passthrough(char* out, size_t out_cap, const char* raw, size_t raw_len) {

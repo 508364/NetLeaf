@@ -203,96 +203,12 @@ static int set_broadcast(SOCKET fd, int enable) {
     return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char*)&opt, sizeof(opt));
 }
 
-/* legacy 请求解析返回码（与 src/linux 同构）：0=完整可处理；1=头未收齐；
- * 2=body 未收齐；-1=非法（dup-CL 冲突/非法 CL/chunked/坏首行）。 */
-#define NL_PARSE_INCOMPLETE_HDR  1
-#define NL_PARSE_INCOMPLETE_BODY 2
-#define NL_PARSE_BAD            (-1)
-
-static int parse_http_request(const char* data, size_t len,
-                              char* path, size_t path_size,
-                              nl_http_method_t* method,
-                              const char** body, size_t* body_size) {
-    if (!data || len == 0) return NL_PARSE_INCOMPLETE_HDR;
-
-    const char* header_end = NULL;
-    size_t sep = 4;
-    for (size_t i = 0; i + 3 < len; i++) {
-        if (data[i] == '\r' && data[i+1] == '\n' && data[i+2] == '\r' && data[i+3] == '\n') {
-            header_end = data + i;
-            break;
-        }
-        if (data[i] == '\n' && data[i+1] == '\n') {
-            header_end = data + i;
-            sep = 2;
-            break;
-        }
-    }
-    /* 半截头不再当完整请求处理（原实现找不到分隔符时以 data+len 兜底，
-     * 静默/半截连接会立即被误解析并响应）。 */
-    if (!header_end) return NL_PARSE_INCOMPLETE_HDR;
-
-    size_t header_len = (size_t)(header_end - data);
-    // 仅需解析首行(METHOD PATH VERSION)：只复制首行而非整个头部，且优先用栈缓冲，
-    // 消除每个请求一次的 malloc + 全头部 memcpy
-    size_t line_len = 0;
-    while (line_len < header_len && data[line_len] != '\n') line_len++;
-    if (line_len > 0 && data[line_len - 1] == '\r') line_len--;
-    char stack_line[256];
-    char* line;
-    if (line_len < sizeof(stack_line)) {
-        line = stack_line;
-    } else {
-        line = (char*)malloc(line_len + 1);
-        if (!line) return NL_PARSE_BAD;
-    }
-    memcpy(line, data, line_len);
-    line[line_len] = '\0';
-
-    char* space1 = strchr(line, ' ');
-    char* space2 = space1 ? strchr(space1 + 1, ' ') : NULL;
-
-    int rc = NL_PARSE_INCOMPLETE_BODY;
-    if (space1 && space2) {
-        *space1 = '\0';
-        *space2 = '\0';
-
-        /* 公共层统一映射：PATCH/HEAD/OPTIONS/TRACE/CONNECT 不再回退 GET
-         * ——REST 方法分发依赖完整方法集 */
-        *method = (nl_http_method_t)nl_px_parse_method(line);
-
-        strncpy(path, space1 + 1, path_size - 1);
-        path[path_size - 1] = '\0';
-
-        /* Content-Length / chunked 判定复用公共层（A7 dup-CL 冲突、A8 chunked、
-         * A9 非法 CL 统一 NL_PARSE_BAD → 调用方 400，而非照常 200）。 */
-        const char* line_nl = memchr(data, '\n', header_len);
-        const char* hdrs = line_nl ? line_nl + 1 : (const char*)header_end;
-        size_t hdrs_len = (size_t)(header_end - hdrs);
-        long long cl = nl_px_req_content_length(hdrs, hdrs_len);
-        if (cl < 0) {
-            rc = NL_PARSE_BAD;
-        } else {
-            size_t body_start = (size_t)(header_end - data) + sep;
-            if (len - body_start < (size_t)cl) {
-                rc = NL_PARSE_INCOMPLETE_BODY;   // body 未收齐：继续等（不再提前响应）
-            } else {
-                *body_size = (size_t)cl;
-                *body = cl > 0 ? data + body_start : NULL;
-                rc = 0;
-            }
-        }
-    } else {
-        /* 头已收齐但请求行无两个空格 → 非法（原实现静默按 GET 空 body 处理） */
-        *method = NL_METHOD_GET;
-        *body_size = 0;
-        *body = NULL;
-        rc = NL_PARSE_BAD;
-    }
-
-    if (line != stack_line) free(line);
-    return rc;
-}
+/* legacy 请求解析与 keep-alive 判定已收敛 src/common/nl_proxy_core（三平台
+ * 一份实现，含 Windows 手写扫描差异的统一；返回码 NL_PARSE_* 宏由该头提供），
+ * 本地副本删除，调用点经别名零改动接回。 */
+#define parse_http_request         nl_px_parse_request_full
+#define legacy_req_keepalive_buf   nl_px_legacy_req_keepalive_buf
+#define legacy_resp_declares_close nl_px_legacy_resp_declares_close
 
 // ---- TCP/HTTP/WEBSOCKET 全 IOCP 完成处理段（取代旧 worker_dispatch）----
 #ifndef SO_UPDATE_ACCEPT_CONTEXT
@@ -5033,72 +4949,16 @@ static SOCKET nl_proxy_connect_upstream(const nl_web_route_t* route) {
 }
 
 #ifdef NETLEAF_LEGACY_WORKER_POOL
-/* legacy keep-alive 判定：请求行为 HTTP/1.1 且头区 Connection 不含 close → 持久
- * （HTTP/1.0 与未知版本不复用，与原固定关闭语义一致）。粗扫描，忽略大小写。 */
-static int legacy_req_keepalive_buf(const char* d, size_t dl) {
-    if (!d || dl < 12) return 0;
-    const char* nl = memchr(d, '\n', dl);
-    if (!nl) return 0;
-    int v11 = 0;
-    for (const char* p = d; p + 8 <= nl + 1; p++)
-        if (memcmp(p, "HTTP/1.1", 8) == 0) { v11 = 1; break; }
-    if (!v11) return 0;
-    /* Windows 无 memmem：手动扫描头终止符 \r\n\r\n */
-    const char* he = NULL;
-    for (size_t i = 0; i + 4 <= dl; i++)
-        if (memcmp(d + i, "\r\n\r\n", 4) == 0) { he = d + i; break; }
-    size_t hend = he ? (size_t)(he - d) : dl;
-    for (size_t i = 0; i + 10 < hend; i++) {
-        int m = 1;
-        for (int k = 0; k < 10; k++) {
-            char c = d[i + k];
-            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            if (c != "connection"[k]) { m = 0; break; }
-        }
-        if (!m) continue;
-        size_t j = i + 10;
-        while (j < hend && d[j] != '\n' && d[j] != ':') j++;
-        if (j < hend && d[j] == ':') {
-            j++;
-            size_t eol = j;
-            while (eol < hend && d[eol] != '\n') eol++;
-            for (size_t t = j; t + 5 <= eol; t++) {
-                int cm = 1;
-                for (int k = 0; k < 5; k++) {
-                    char c = d[t + k];
-                    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                    if (c != "close"[k]) { cm = 0; break; }
-                }
-                if (cm) return 0;
-            }
-        }
-        i = (j > i) ? j : i + 1;
-    }
-    return 1;
-}
-
-static int legacy_req_keepalive(nl_buffer_t* req) {
-    return legacy_req_keepalive_buf(req->data, nl_buffer_size(req));
-}
-
-/* 响应头前 512 字节是否声明 Connection: close（忽略大小写） */
-static int legacy_resp_declares_close(const char* r, size_t n) {
-    size_t lim = n < 512 ? n : 512;
-    for (size_t i = 0; i + 19 <= lim; i++) {
-        int m = 1;
-        for (int k = 0; k < 19; k++) {
-            char c = r[i + k];
-            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            if (c != "connection: close"[k]) { m = 0; break; }
-        }
-        if (m) return 1;
-    }
-    return 0;
-}
-
 /* 单次请求处理（keep-alive 循环体，仅 legacy worker 池/单线程回退使用）：
  * 返回 1 = 连接可复用（fd 未关，继续收下一请求）、0 = 调用方负责关闭、
  * -1 = fd 已由内部关闭，外层不得再关。 */
+/* 代理双向透传缓冲：线程局部复用。原先每次代理请求 malloc/free 64KB，
+ * 分配释放本身有 arena 锁与簿记开销（反代热路径每请求一次）；worker
+ * 线程数有界，线程退出后由进程统一回收，不产生累积泄漏。 */
+static NL_WIN_TLS char* g_legacy_proxy_buf = NULL;
+/* 归还线程局部缓冲（不真正释放，下次代理请求直接复用） */
+static void nl_legacy_proxy_buf_release(char* p) { (void)p; }
+
 static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                                   char* buffer, size_t cap, size_t* plen) {
     size_t received = *plen;
@@ -5337,8 +5197,13 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                     return 0;
                 }
 
-                // 高压优化：代理双向透传缓冲堆分配一次复用，避免 16KB 栈占用。
-                char* proxy_buf = (char*)malloc(65536);
+                // 高压优化：代理双向透传缓冲线程局部复用（见 g_legacy_proxy_buf），
+                // 避免 16KB 栈占用且不再每请求 malloc/free。
+                char* proxy_buf = g_legacy_proxy_buf;
+                if (!proxy_buf) {
+                    proxy_buf = (char*)malloc(65536);
+                    if (proxy_buf) g_legacy_proxy_buf = proxy_buf;
+                }
                 if (!proxy_buf) {
                     closesocket(up_sock);
                     send_http_error(client, 500, "Memory Error");
@@ -5358,7 +5223,7 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                      * TCP 流无长度信息），其后字节原样转发（与 Linux/macOS 一致）。 */
                     int sent = send(up_sock, buffer, (int)received, 0);
                     if (sent <= 0) {
-                        free(proxy_buf);
+                        nl_legacy_proxy_buf_release(proxy_buf);
                         closesocket(up_sock);
                         send_http_error(client, 502, "Bad Gateway");
                         return 0;
@@ -5373,7 +5238,7 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                         }
                         if (send(client, proxy_buf, n, 0) <= 0) break;
                     }
-                    free(proxy_buf);
+                    nl_legacy_proxy_buf_release(proxy_buf);
                     closesocket(up_sock);
                     return 0;   /* 透传结束：不复用客户端连接 */
                 }
@@ -5475,7 +5340,7 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 }
                 int sent2 = send(up_sock, upstream_req_full, total, 0);
                 if (sent2 <= 0) {
-                    free(proxy_buf);
+                    nl_legacy_proxy_buf_release(proxy_buf);
                     closesocket(up_sock);
                     send_http_error(client, 502, "Bad Gateway");
                     return 0;
@@ -5485,7 +5350,7 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 while ((n = recv(up_sock, proxy_buf, 65536, 0)) > 0) {
                     if (send(client, proxy_buf, n, 0) <= 0) break;
                 }
-                free(proxy_buf);
+                nl_legacy_proxy_buf_release(proxy_buf);
                 closesocket(up_sock);
                 return 0;   /* 透传结束：不复用客户端连接 */
             }

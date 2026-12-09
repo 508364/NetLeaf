@@ -25,10 +25,65 @@
     #define NLFS_SOCK(fd) ((SOCKET)(uintptr_t)(fd))
 #else
     #include <sys/socket.h>
+    #include <sys/uio.h>      /* writev */
     #include <netinet/in.h>
     #include <arpa/inet.h>
+    #include <errno.h>
     #define NLFS_SOCK(fd) ((int)(fd))
 #endif
+
+/* 头+body 多段一次性发出（POSIX writev / Windows WSASend）：替代旧的两次
+ * send——每请求少 1 次系统调用；同时修复旧实现不处理 partial write 的
+ * 截断缺陷（头或 body 只发出一半即返回，客户端按 CL 截读挂死）。
+ * 循环续写直至发完；对端断开等发送错误按旧契约静默返回 0（调用方不
+ * 使用返回值）。 */
+static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
+                           const char* b, size_t blen) {
+#if defined(_WIN32)
+    WSABUF bufs[2];
+    u_long n = 0;
+    if (alen) { bufs[n].buf = (CHAR*)a;    bufs[n].len = (ULONG)alen; n++; }
+    if (blen) { bufs[n].buf = (CHAR*)b;    bufs[n].len = (ULONG)blen; n++; }
+    if (n == 0) return 0;
+    u_long idx = 0, off = 0;
+    while (idx < n) {
+        WSABUF cur;
+        cur.buf = bufs[idx].buf + off;
+        cur.len = bufs[idx].len - off;
+        DWORD sent = 0, flags = 0;
+        int r = WSASend(NLFS_SOCK(fd), &cur, n - idx, &sent, flags, NULL, NULL);
+        if (r == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return 0;
+        }
+        if (sent == 0) return 0;               /* 对端关闭：不再重试 */
+        off += sent;
+        if (off >= bufs[idx].len) { idx++; off = 0; }
+    }
+#else
+    struct iovec iov[2];
+    int n = 0;
+    if (alen) { iov[n].iov_base = (void*)a; iov[n].iov_len = alen; n++; }
+    if (blen) { iov[n].iov_base = (void*)b; iov[n].iov_len = blen; n++; }
+    if (n == 0) return 0;
+    int idx = 0;
+    size_t off = 0;
+    while (idx < n) {
+        struct iovec cur;
+        cur.iov_base = (char*)iov[idx].iov_base + off;
+        cur.iov_len = iov[idx].iov_len - off;
+        ssize_t w = writev(NLFS_SOCK(fd), &cur, n - idx);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (w == 0) return 0;
+        off += (size_t)w;
+        if (off >= iov[idx].iov_len) { idx++; off = 0; }
+    }
+#endif
+    return 0;
+}
 
 /* 对端地址格式化 "ip:port"（日志上下文用）。
  * 失败（对端已断开/非法 fd）写 "?"，绝不返回 NULL。
@@ -193,11 +248,8 @@ int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
                               keepalive ? "keep-alive" : "close");
     if (header_len < 0 || (size_t)header_len >= sizeof(header)) return 0;
 
-    send(NLFS_SOCK(fd), header, (size_t)header_len, 0);
-    if (len > 0) {
-        send(NLFS_SOCK(fd), content, len, 0);
-    }
-    return 0;
+    return nlfs_write_full(fd, header, (size_t)header_len,
+                           len > 0 ? content : "", len);
 }
 
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
@@ -227,9 +279,7 @@ int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
                               status_code, message, body_len);
     if (header_len < 0 || (size_t)header_len >= sizeof(header)) return 0;
 
-    send(NLFS_SOCK(fd), header, (size_t)header_len, 0);
-    send(NLFS_SOCK(fd), body, (size_t)body_len, 0);
-    return 0;
+    return nlfs_write_full(fd, header, (size_t)header_len, body, (size_t)body_len);
 }
 
 int nl_filesrv_send_teapot(intptr_t fd) {
