@@ -87,6 +87,14 @@
 
 **验证**：构建 0 警告 0 错误；ctest **14/14**；同配置 stash 对照（bench 存在双档现象：~15-18k 为常态档、~53-67k 为偶发高峰档，与代码无关——7×2 轮连续复测全部落在常态档，对照须在同档窗口内进行）：engine1 **A 53014 → 54930-55291（+4%）、B 6472 → 7114（+10%）、C 762 → 789（+3.5%）、D 26673 → 27783（+4.2%）**，legacy A 同代码噪声对照 -2% 带内。macOS/Windows 共用 `nl_px_local.c`（自动生效），`pr_lookup_route` 为 Linux 引擎实现，另两平台引擎同构处源码自查。
 
+### 引擎多线程扩展性（全局锁改读写锁分离）
+
+**背景实测**：引擎多实例为 SO_REUSEPORT 架构（每引擎独占 ring、内核四元组分派、无 accept 串行瓶颈，per-engine 槽位与 `__thread` 路由预查缓存均无跨线程共享），但 `struct nl_web_server.mutex` 为单一互斥锁且每请求热路径持锁（`pr_lookup_route` 路由查找、`pr_build_upstream_http` 上游字段复制、CONNECT 名单检查——**三处全是纯读**），4/8 引擎线程在热路径被串行化。另实测确认 bench 默认 8 客户端线程是历史 15-17k 数字的天花板（client32 下 engine1 实达 54526），多实例缩放评估必须加大客户端并发并做同窗口对照。
+
+**改造**：`mutex` 字段 `pthread_mutex_t` → `pthread_rwlock_t`。热路径 3 个纯读点改 `rdlock`（引擎线程并发读，竞争消除）；路由增删与全部生命周期/控制面 API 改 `wrlock`（保持与原互斥锁完全一致的排他语义，非热路径行为零变化）；`unlock` 与 `init/destroy` 同步改名。死锁核查：`pr_lookup_route`/`pr_build_upstream_http` 的全部调用点位于最早 wrlock 区间之前，wrlock 区间内无 rdlock 嵌套。结构为 Linux 局部定义，macOS/Windows 各自实现不受影响。
+
+**验证**：构建 0 警告 0 错误；ctest **14/14**（含 REST/keep-alive/access 专项，锁类型改动未破坏任何路径）；同窗口交错对照（A、client32、3 轮）：e1 中位 17326 / e4 中位 17114 / e8 17509 持平无回退——低档窗口下 e1 单线程已饱和（环境限流），锁竞争收益须在高档窗口或更高并发下显现，本次改造为多线程扩展扫清了结构障碍。
+
 ## v3.1.0-12/06-6a（2026-12-06）
 
 ### REST 路由能力（两条服务路径接入 + 请求/响应辅助）

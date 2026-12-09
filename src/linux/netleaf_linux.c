@@ -2274,7 +2274,8 @@ struct nl_web_server {
     pthread_t thread;
     volatile int running;
     nl_web_route_t* routes;
-    pthread_mutex_t mutex;
+    pthread_rwlock_t mutex;   /* 读写锁：热路径（路由查找/字段复制）读锁并发，
+                               * 路由增删与生命周期 API 写锁排他（第94轮） */
     char encoding[32];
     struct nl_web_server* next;
     int auto_encoding_enabled;
@@ -2961,7 +2962,7 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
     nl_web_route_t* dir_r = NULL;
     nl_web_route_t* best_r = NULL;
     if (out_r) *out_r = NULL;
-    pthread_mutex_lock(&s->mutex);
+    pthread_rwlock_rdlock(&s->mutex);
 
     /* hash 前置（与 legacy 路径 nl_route_hash_lookup_simple 同款）：与遍历①
      * 的字面精确判定（strcmp(r->path, lit)==0）完全等价，O(1) 命中。命中后
@@ -2975,7 +2976,7 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
         for (nl_web_route_t* it = s->routes; it; it = it->next, hcur++) {
             if (it == hr) {
                 if (out_r) *out_r = hr;
-                pthread_mutex_unlock(&s->mutex);
+                pthread_rwlock_unlock(&s->mutex);
                 return hcur;
             }
         }
@@ -2984,7 +2985,7 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
     for (nl_web_route_t* r = s->routes; r; r = r->next, idx++) {
         if (strcmp(r->path, lit) == 0) {          // ① 字面精确
             if (out_r) *out_r = r;
-            pthread_mutex_unlock(&s->mutex);
+            pthread_rwlock_unlock(&s->mutex);
             return idx;
         }
         if (r->type == NL_ROUTE_TYPE_DIR) {       // ② DIR 字面前缀
@@ -3003,7 +3004,7 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
         if (r->type == NL_ROUTE_TYPE_DIR) continue;       // ③ 排除 DIR（边界由②负责）
         if (nl_px_path_match(r->path, path)) {
             if (out_r) *out_r = r;
-            pthread_mutex_unlock(&s->mutex);
+            pthread_rwlock_unlock(&s->mutex);
             return idx;
         }
         if (r->is_prefix && nl_px_path_match_prefix(r->path, path)) {
@@ -3015,7 +3016,7 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
             }
         }
     }
-    pthread_mutex_unlock(&s->mutex);
+    pthread_rwlock_unlock(&s->mutex);
     if (dir_idx >= 0) {                         // DIR 端点优先于其它前缀
         if (out_r) *out_r = dir_r;
         return dir_idx;
@@ -3443,13 +3444,13 @@ static int pr_build_upstream_http(nl_web_engine_t* eng, int idx,
     nl_web_server_t* s = eng->server;
     // 持锁解析路由并复制上游地址：解锁后不再解引用共享路由对象（避免并发删路由的悬垂读）
     nl_web_route_t* r = NULL;
-    pthread_mutex_lock(&s->mutex);
+    pthread_rwlock_rdlock(&s->mutex);
     int rd = eng->pr_route_idx[idx];
     int cur = 0;
     for (nl_web_route_t* it = s->routes; it; it = it->next, cur++) {
         if (cur == rd) { r = it; break; }
     }
-    if (rd < 0 || !r) { pthread_mutex_unlock(&s->mutex); return -1; }
+    if (rd < 0 || !r) { pthread_rwlock_unlock(&s->mutex); return -1; }
     int is_tcp = (r->protocol == NL_PROXY_TCP);
     char upstream[512];
     snprintf(upstream, sizeof(upstream), "%s", r->upstream);
@@ -3458,7 +3459,7 @@ static int pr_build_upstream_http(nl_web_engine_t* eng, int idx,
     char match_path[256], up_uri[256];
     snprintf(match_path, sizeof(match_path), "%s", r->path);
     snprintf(up_uri, sizeof(up_uri), "%s", r->up_uri);
-    pthread_mutex_unlock(&s->mutex);
+    pthread_rwlock_unlock(&s->mutex);
 
     if (is_tcp) return nl_px_passthrough(out, out_cap, raw_hdrs, raw_hdrs_len);
 
@@ -3842,12 +3843,12 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             int tport = 443;
             int allowed = 0;
             if (nl_px_split_hostport(path, thost, sizeof(thost), &tport, 443)) {
-                pthread_mutex_lock(&s->mutex);
+                pthread_rwlock_rdlock(&s->mutex);
                 /* 第206轮去重：白名单匹配统一走 nl_px_connect_allowed（三平台同一份） */
                 allowed = nl_px_connect_allowed(s->connect_allow_host,
                                                 s->connect_allow_port,
                                                 s->connect_allow_cnt, thost, tport);
-                pthread_mutex_unlock(&s->mutex);
+                pthread_rwlock_unlock(&s->mutex);
             }
             if (!allowed) {
                 send_http_error(eng->pr_fd_client[idx], 403, "Forbidden");
@@ -5040,7 +5041,7 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
         /* NL_REST_NOMATCH：继续静态路由查找 */
     }
 
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     // 使用 hash 表 O(1) 查找路由；若 hash 未初始化则回退到线性链表
     nl_web_route_t* route = nl_route_hash_lookup_simple(server, norm_path);
     if (!route) {
@@ -5082,7 +5083,7 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
     if (!norm_ok && (!route || route->type != NL_ROUTE_TYPE_DIR)) {
         /* 非法端点只有目录端点可 clamp 放行；未命中也按 400（与引擎 plan_build 同规则） */
         int esc = (norm_uri_rc == NL_URI_ESCAPES);
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         send_http_error(client, esc ? 403 : 400,
                         esc ? "Forbidden" : "Bad Request");
         return 0;
@@ -5091,7 +5092,7 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
         if (route->type == NL_ROUTE_TYPE_REDIRECT) {
                 // Send redirect（类型由 redirect_type 决定，默认 302）
                 int rcode = (server->redirect_type == NL_REDIRECT_PERMANENT) ? 301 : 302;
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
                 char redirect_response[1024];
                 /* 第205轮：keepalive 按请求传入（持久连接请求不再被 close 头打断） */
                 int rn = nl_px_build_redirect_head(redirect_response, sizeof(redirect_response),
@@ -5114,23 +5115,23 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                 long long fsz = 0;
                 int have_key = nl_file_cache_stat(fpath, &key, &fsz);
                 if (!have_key) {
-                    pthread_mutex_unlock(&server->mutex);
+                    pthread_rwlock_unlock(&server->mutex);
                     send_http_error(client, 404, "File Not Found");
                     return 0;
                 }
                 if (fsz <= 0 || fsz > 10 * 1024 * 1024) {  // Max 10MB
-                    pthread_mutex_unlock(&server->mutex);
+                    pthread_rwlock_unlock(&server->mutex);
                     send_http_error(client, 500, "File Too Large");
                     return 0;
                 }
                 nl_file_cache_t* fc = route->fcache;
                 if (nl_file_cache_hit(fc, key)) {
-                    pthread_mutex_unlock(&server->mutex);
+                    pthread_rwlock_unlock(&server->mutex);
                     nl_filesrv_send_response_ka(client, fct, fc->buf, fc->len, req_ka);
                     nl_file_cache_release(fc);
                     return req_ka;
                 }
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
 
                 /* 未命中：锁外读盘（磁盘 IO 不占全服锁；失败按旧语义 404） */
                 size_t rlen = 0;
@@ -5141,12 +5142,12 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                 }
 
                 /* 回锁安装（route 期间可能已被移除：重查命中才挂缓存） */
-                pthread_mutex_lock(&server->mutex);
+                pthread_rwlock_wrlock(&server->mutex);
                 nl_web_route_t* r2 = nl_route_hash_lookup_simple(server, norm_path);
                 nl_file_cache_t* neu = NULL;
                 if (r2 && r2->type == NL_ROUTE_TYPE_FILE)
                     neu = nl_file_cache_install(&r2->fcache, rbuf, rlen, key, fsz);
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
 
                 if (neu) {
                     nl_filesrv_send_response_ka(client, fct, neu->buf, neu->len, req_ka);
@@ -5162,7 +5163,7 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                 // 第203轮：目录/文件端点 —— 复用公共层 plan（端点即根、../ clamp、
                 // MIME 猜测、错误码映射均与引擎路径同一份实现）；
                 // keepalive 按请求传入：持久连接的响应头与连接行为一致
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
                 int is_head = (strcmp(method, "HEAD") == 0);
                 nl_px_local_plan plan;
                 if (nl_px_local_plan_build(server, &g_pr_local_ops_linux, path,
@@ -5198,7 +5199,7 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
             }
             else if (route->type == NL_ROUTE_TYPE_PROXY) {
                 // 反向代理：连接上游并双向透传
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
 
                 int up_sock = nl_proxy_connect_upstream(route);
                 if (up_sock < 0) {
@@ -5375,18 +5376,18 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                  * WS 路由统一回 404 —— 其 content 为 NULL，走默认分支只会
                  * 静默空响应（nl_filesrv_send_response 对 NULL 直接返回）。 */
                 if (route->type == NL_ROUTE_TYPE_WS) {
-                    pthread_mutex_unlock(&server->mutex);
+                    pthread_rwlock_unlock(&server->mutex);
                     send_http_error(client, 404, "Not Found");
                     return 0;
                 }
                 // Static content（Connection 头按请求 keepalive 生成）
-                pthread_mutex_unlock(&server->mutex);
+                pthread_rwlock_unlock(&server->mutex);
                 nl_filesrv_send_response_ka(client, route->content_type,
                                             route->content, route->content_size, req_ka);
                 return req_ka;
             }
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
     send_http_error(client, 404, "Not Found");
     return 0;
@@ -5569,7 +5570,7 @@ nl_web_server_t* nl_web_create(int port) {
     server->idle_timeout_ms = 0;      // 0 = 默认 30s
     server->force_legacy_pool = 0;    // 0 = 引擎模式（默认）
     server->redirect_type = NL_REDIRECT_TEMPORARY; // 默认 302
-    pthread_mutex_init(&server->mutex, NULL);
+    pthread_rwlock_init(&server->mutex, NULL);
     nl_route_hash_init(server);
     strncpy(server->encoding, "UTF-8", sizeof(server->encoding) - 1);
     server->next = g_web_servers;
@@ -5603,7 +5604,7 @@ void nl_web_destroy(nl_web_server_t* server) {
         nl_web_stop(server);
     }
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = server->routes;
     while (route) {
         nl_web_route_t* next = route->next;
@@ -5612,9 +5613,9 @@ void nl_web_destroy(nl_web_server_t* server) {
         free(route);
         route = next;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
-    pthread_mutex_destroy(&server->mutex);
+    pthread_rwlock_destroy(&server->mutex);
     pthread_mutex_destroy(&server->engine_lock);   // 第188轮
     free(server->route_hash);
     free(server->workers);
@@ -6172,7 +6173,7 @@ static void add_web_route(nl_web_server_t* server, const char* path, const char*
     // content_type 为空时给出默认类型，避免后续 strncpy 解引用空指针
     const char* ctype = content_type ? content_type : "application/octet-stream";
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (route) {
         strncpy(route->path, path, sizeof(route->path) - 1);
@@ -6191,7 +6192,7 @@ static void add_web_route(nl_web_server_t* server, const char* path, const char*
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
 }
 
 void nl_web_add_html(nl_web_server_t* server, const char* path, const char* html) {
@@ -6378,10 +6379,10 @@ int nl_web_add_html_file(nl_web_server_t* server, const char* path, const char* 
     }
     fclose(fp);
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (!route) {
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_ENOMEM;
     }
     
@@ -6397,7 +6398,7 @@ int nl_web_add_html_file(nl_web_server_t* server, const char* path, const char* 
     route->next = server->routes;
     server->routes = route;
     nl_route_hash_insert_simple(server, route);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
     printf("Added HTML file route: %s -> %s (hot reload)\n", path, abs_path);
     return NL_OK;
@@ -6420,10 +6421,10 @@ int nl_web_add_vue_file(nl_web_server_t* server, const char* path, const char* f
     }
     fclose(fp);
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (!route) {
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_ENOMEM;
     }
     
@@ -6439,7 +6440,7 @@ int nl_web_add_vue_file(nl_web_server_t* server, const char* path, const char* f
     route->next = server->routes;
     server->routes = route;
     nl_route_hash_insert_simple(server, route);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
     printf("Added Vue file route: %s -> %s (hot reload)\n", path, abs_path);
     return NL_OK;
@@ -6462,10 +6463,10 @@ int nl_web_add_json_file(nl_web_server_t* server, const char* path, const char* 
     }
     fclose(fp);
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (!route) {
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_ENOMEM;
     }
     
@@ -6481,7 +6482,7 @@ int nl_web_add_json_file(nl_web_server_t* server, const char* path, const char* 
     route->next = server->routes;
     server->routes = route;
     nl_route_hash_insert_simple(server, route);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
     printf("Added JSON file route: %s -> %s (hot reload)\n", path, abs_path);
     return NL_OK;
@@ -6495,7 +6496,7 @@ void nl_web_add_redirect(nl_web_server_t* server, const char* path, const char* 
 void nl_web_add_redirect_302(nl_web_server_t* server, const char* path, const char* target_url) {
     if (!server || !path || !target_url) return;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (route) {
         strncpy(route->path, path, sizeof(route->path) - 1);
@@ -6511,7 +6512,7 @@ void nl_web_add_redirect_302(nl_web_server_t* server, const char* path, const ch
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     
     printf("Added redirect: %s -> %s (302)\n", path, target_url);
 }
@@ -6523,10 +6524,10 @@ int nl_web_add_ws(nl_web_server_t* server, const char* path,
                   void* user_data) {
     if (!server || !path || !path[0]) return NL_EINVAL;
 
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (!route) {
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_ENOMEM;
     }
     strncpy(route->path, path, sizeof(route->path) - 1);
@@ -6541,7 +6542,7 @@ int nl_web_add_ws(nl_web_server_t* server, const char* path,
     route->next = server->routes;
     server->routes = route;
     nl_route_hash_insert_simple(server, route);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return NL_OK;
 }
 
@@ -6552,16 +6553,16 @@ void nl_web_set_redirect_type(nl_web_server_t* server, nl_redirect_type_t type) 
                (int)type, (int)server->redirect_type);
         return;
     }
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     server->redirect_type = type;
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
 }
 
 nl_redirect_type_t nl_web_get_redirect_type(nl_web_server_t* server) {
     if (!server) return NL_REDIRECT_TEMPORARY;
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_redirect_type_t t = server->redirect_type;
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return t;
 }
 
@@ -6635,7 +6636,7 @@ static int nl_web_add_proxy_common(nl_web_server_t* server, const char* path,
         return NL_EINVAL;
     }
 
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (route) {
         strncpy(route->path, path, sizeof(route->path) - 1);
@@ -6660,12 +6661,12 @@ static int nl_web_add_proxy_common(nl_web_server_t* server, const char* path,
         route->next = server->routes;
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         printf("Added proxy route: %s -> %s%s%s (%d)\n", path, route->upstream,
                up_uri[0] ? " " : "", up_uri[0] ? up_uri : "", port);
         return NL_OK;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return NL_ENOMEM;
 }
 
@@ -6679,11 +6680,11 @@ int nl_web_connect_allow(nl_web_server_t* server, const char* host, int port) {
     if (!server || !host || !host[0]) return -1;
     /* 第206轮去重：登记主体统一走 nl_px_connect_allow_add（三平台同一份），锁留平台层 */
     int rc;
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     rc = nl_px_connect_allow_add(server->connect_allow_host, server->connect_allow_port,
                                  &server->connect_allow_cnt, NL_CONNECT_ALLOW_MAX,
                                  host, port);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return rc;
 }
 
@@ -6705,10 +6706,10 @@ int nl_web_add_dir(nl_web_server_t* server, const char* prefix, const char* targ
     if (!server || !prefix || !target || !target[0]) return NL_EINVAL;
     if (prefix[0] != '/') return NL_EINVAL;               // 端点前缀必须是绝对路径
 
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (!route) {
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_ENOMEM;
     }
     // 前缀规范化：去尾部 '/'（"/web/" → "/web"），保证字面前缀匹配与
@@ -6718,7 +6719,7 @@ int nl_web_add_dir(nl_web_server_t* server, const char* prefix, const char* targ
     while (pl > 1 && route->path[pl - 1] == '/') route->path[--pl] = '\0';
     if (route->path[1] == '\0') {
         free(route);
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         return NL_EINVAL;
     }
     snprintf(route->file_path, sizeof(route->file_path), "%s", target);  // 端点根（目录或文件）
@@ -6727,7 +6728,7 @@ int nl_web_add_dir(nl_web_server_t* server, const char* prefix, const char* targ
     route->next = server->routes;
     server->routes = route;
     nl_route_hash_insert_simple(server, route);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     nl_log(NL_LOG_INFO, "Added dir endpoint: %s -> %s", route->path, route->file_path);
     return NL_OK;
 }
@@ -6737,7 +6738,7 @@ int nl_web_add_dir(nl_web_server_t* server, const char* prefix, const char* targ
 int nl_web_add_route(nl_web_server_t* server, const char* path, const char* content, const char* content_type) {
     if (!server || !path || !content) return NL_EINVAL;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = (nl_web_route_t*)calloc(1, sizeof(nl_web_route_t));
     if (route) {
         strncpy(route->path, path, sizeof(route->path) - 1);
@@ -6746,7 +6747,7 @@ int nl_web_add_route(nl_web_server_t* server, const char* path, const char* cont
         route->content = (char*)malloc(route->content_size + 1);
         if (!route->content) {
             free(route);
-            pthread_mutex_unlock(&server->mutex);
+            pthread_rwlock_unlock(&server->mutex);
             return NL_ENOMEM;
         }
         strcpy(route->content, content);
@@ -6758,11 +6759,11 @@ int nl_web_add_route(nl_web_server_t* server, const char* path, const char* cont
         route->next = server->routes;
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         printf("Added route: %s\n", path);
         return NL_OK;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return NL_ENOMEM;
 }
 
@@ -6771,16 +6772,16 @@ nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
                                      nl_rest_handler_t handler,
                                      void* userdata) {
     if (!server || !pattern || !handler) return NL_EINVAL;
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     if (!server->rest) {
         server->rest = nl_rest_router_create();
         if (!server->rest) {
-            pthread_mutex_unlock(&server->mutex);
+            pthread_rwlock_unlock(&server->mutex);
             return NL_ENOMEM;
         }
     }
     nl_status_t rc = nl_rest_add(server->rest, method, pattern, handler, userdata);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     if (rc == NL_OK) nl_log(NL_LOG_INFO, "Web: REST route %s %s added",
                             method == NL_REST_ANY ? "ANY" : nl_px_method_name(method),
                             pattern);
@@ -6789,16 +6790,16 @@ nl_status_t nl_web_add_route_handler(nl_web_server_t* server, int method,
 
 void nl_web_set_access(nl_web_server_t* server, nl_access_t* acc) {
     if (!server) return;
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     if (!server->rest) server->rest = nl_rest_router_create();
     if (server->rest) nl_rest_set_access(server->rest, acc);
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
 }
 
 int nl_web_remove_route(nl_web_server_t* server, const char* path) {
     if (!server || !path) return NL_EINVAL;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t** pp = &server->routes;
     while (*pp) {
         if (strcmp((*pp)->path, path) == 0) {
@@ -6809,34 +6810,34 @@ int nl_web_remove_route(nl_web_server_t* server, const char* path) {
             free(target);
             // 路由已删除，重建 hash 表以剔除指向已释放 route 的指针
             nl_route_hash_rebuild(server);
-            pthread_mutex_unlock(&server->mutex);
+            pthread_rwlock_unlock(&server->mutex);
             printf("Removed route: %s\n", path);
             return NL_OK;
         }
         pp = &(*pp)->next;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return NL_ENOENT;
 }
 
 int nl_web_get_route_count(nl_web_server_t* server) {
     if (!server) return 0;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     int count = 0;
     nl_web_route_t* route = server->routes;
     while (route) {
         count++;
         route = route->next;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return count;
 }
 
 int nl_web_list_routes(nl_web_server_t* server, char** paths, int max_paths) {
     if (!server || !paths) return NL_EINVAL;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     int count = 0;
     nl_web_route_t* route = server->routes;
     while (route) {
@@ -6847,14 +6848,14 @@ int nl_web_list_routes(nl_web_server_t* server, char** paths, int max_paths) {
         count++;
         route = route->next;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return count;
 }
 
 int nl_web_update_route(nl_web_server_t* server, const char* path, const char* content, const char* content_type) {
     if (!server || !path || !content) return NL_EINVAL;
     
-    pthread_mutex_lock(&server->mutex);
+    pthread_rwlock_wrlock(&server->mutex);
     nl_web_route_t* route = server->routes;
     while (route) {
         if (strcmp(route->path, path) == 0) {
@@ -6863,7 +6864,7 @@ int nl_web_update_route(nl_web_server_t* server, const char* path, const char* c
                 route->content_size = strlen(content);
                 route->content = (char*)malloc(route->content_size + 1);
                 if (!route->content) {
-                    pthread_mutex_unlock(&server->mutex);
+                    pthread_rwlock_unlock(&server->mutex);
                     return NL_ERROR;
                 }
                 strcpy(route->content, content);
@@ -6872,13 +6873,13 @@ int nl_web_update_route(nl_web_server_t* server, const char* path, const char* c
                     route->content_type[sizeof(route->content_type) - 1] = '\0';
                 }
             }
-            pthread_mutex_unlock(&server->mutex);
+            pthread_rwlock_unlock(&server->mutex);
             printf("Updated route: %s\n", path);
             return NL_OK;
         }
         route = route->next;
     }
-    pthread_mutex_unlock(&server->mutex);
+    pthread_rwlock_unlock(&server->mutex);
     return NL_ENOENT;
 }
 
@@ -6908,7 +6909,7 @@ static void cleanup_all_web_servers(void) {
             nl_web_stop(server);
         }
         
-        pthread_mutex_lock(&server->mutex);
+        pthread_rwlock_wrlock(&server->mutex);
         nl_web_route_t* route = server->routes;
         while (route) {
             nl_web_route_t* next = route->next;
@@ -6917,9 +6918,9 @@ static void cleanup_all_web_servers(void) {
             free(route);
             route = next;
         }
-        pthread_mutex_unlock(&server->mutex);
+        pthread_rwlock_unlock(&server->mutex);
         
-        pthread_mutex_destroy(&server->mutex);
+        pthread_rwlock_destroy(&server->mutex);
         free(server->route_hash);
         free(server->workers);
         if (server->engines) { free(server->engines); server->engines = NULL; }
