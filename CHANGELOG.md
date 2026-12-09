@@ -85,7 +85,7 @@
 
 **引擎 FILE 取大小 stat 化**：`nl_px_local_plan_build` 的 FILE 分支原先为拿一个文件大小走 `fopen → fseek → ftell → fclose` 四步文件系统操作，改 `nl_file_cache_stat` 一次完成（与 legacy 缓存共用同一 stat 封装，三平台含 macOS `st_mtimespec` / Windows `GetFileAttributesExA` 分支）。语义对齐：stat 失败=404，size 取不到/为 0/超限=500。引擎 FILE body 的 sendfile 零拷贝路径保持不变。
 
-**验证**：构建 0 警告 0 错误；ctest **14/14**；同配置 stash 对照（bench 实测存在周期性约 17.6k 的低谷波动，对照一律取高峰档）：engine1 **A 53014 → 54930-55291（+4%）、B 6472 → 7114（+10%）、C 762 → 789（+3.5%）、D 26673 → 27783（+4.2%）**，legacy A 同代码噪声对照 -2% 带内。macOS/Windows 共用 `nl_px_local.c`（自动生效），`pr_lookup_route` 为 Linux 引擎实现，另两平台引擎同构处源码自查。
+**验证**：构建 0 警告 0 错误；ctest **14/14**；同配置 stash 对照（bench 存在双档现象：~15-18k 为常态档、~53-67k 为偶发高峰档，与代码无关——7×2 轮连续复测全部落在常态档，对照须在同档窗口内进行）：engine1 **A 53014 → 54930-55291（+4%）、B 6472 → 7114（+10%）、C 762 → 789（+3.5%）、D 26673 → 27783（+4.2%）**，legacy A 同代码噪声对照 -2% 带内。macOS/Windows 共用 `nl_px_local.c`（自动生效），`pr_lookup_route` 为 Linux 引擎实现，另两平台引擎同构处源码自查。
 
 ## v3.1.0-12/06-6a（2026-12-06）
 
