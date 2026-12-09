@@ -2962,6 +2962,25 @@ static int pr_lookup_route(nl_web_server_t* s, const char* path, nl_web_route_t*
     nl_web_route_t* best_r = NULL;
     if (out_r) *out_r = NULL;
     pthread_mutex_lock(&s->mutex);
+
+    /* hash 前置（与 legacy 路径 nl_route_hash_lookup_simple 同款）：与遍历①
+     * 的字面精确判定（strcmp(r->path, lit)==0）完全等价，O(1) 命中。命中后
+     * 仍需链表下标（pr_route_idx 消费点按下标反查），做纯指针计数遍历——
+     * 无 strcmp、无模式匹配，较原两遍遍历省去全部字符串比较。hash miss
+     * （模式/prefix/DIR 字面不等）回退原两遍遍历。同 path 重复注册时 hash
+     * 保留最后注册者（与 add 的替换语义一致）。 */
+    nl_web_route_t* hr = nl_route_hash_lookup_simple(s, lit);
+    if (hr) {
+        int hcur = 0;
+        for (nl_web_route_t* it = s->routes; it; it = it->next, hcur++) {
+            if (it == hr) {
+                if (out_r) *out_r = hr;
+                pthread_mutex_unlock(&s->mutex);
+                return hcur;
+            }
+        }
+    }
+
     for (nl_web_route_t* r = s->routes; r; r = r->next, idx++) {
         if (strcmp(r->path, lit) == 0) {          // ① 字面精确
             if (out_r) *out_r = r;

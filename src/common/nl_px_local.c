@@ -928,15 +928,14 @@ int nl_px_local_plan_build(void* ctx, const nl_px_local_ops* ops,
             pl_plan_status(out, 500, PL_PLAN_500);
             return 1;
         }
-        FILE* f = fopen(fpath, "rb");
-        if (!f) { pl_plan_status(out, 404, PL_PLAN_404); return 1; }
+        /* 取大小改 stat：原先 fopen+fseek+ftell+fclose 为拿一个 size 走
+         * 4 步文件系统操作，stat 一次完成。语义对齐：stat 失败=404，
+         * size 取不到/为 0/超限=500。 */
+        uint64_t mkey = 0;
         long long sz = -1;
-        if (fseek(f, 0, SEEK_END) == 0) {
-            long v = ftell(f);
-            if (v >= 0) sz = (long long)v;
+        if (!nl_file_cache_stat(fpath, &mkey, &sz)) {
+            pl_plan_status(out, 404, PL_PLAN_404); return 1;
         }
-        fclose(f);
-        if (sz < 0) { pl_plan_status(out, 404, PL_PLAN_404); return 1; }
         if (sz <= 0 || sz > (long long)NL_PX_LOCAL_FILE_MAX) {
             pl_plan_status(out, 500, PL_PLAN_500);
             return 1;

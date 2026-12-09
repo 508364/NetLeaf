@@ -79,6 +79,14 @@
 
 **验证**：构建 0 警告 0 错误；ctest **14/14**（期间定位并修复 writev 跨段推进缺陷——一次 writev 跨越两个段时后续段已发字节被丢弃导致整段重发，404 响应发两遍被测试"错误响应后真关闭"断言捕获）；bench（改前基线 → 改后）：legacy **B 2011 → 2684（+33%）、C 180 → 297（+65%）、D 9773 → 10616（+8.6%）**、A 15053 → 15080 持平；FILE 热 reload 专项 PASS（初始内容、改写即生效、8 线程并发读 + 60 轮反复改写零撕裂零崩溃）；keep-alive 回归 4 线程 16000/16000（qps 21950）、64 线程 64000/64000（qps 20025）、REST 路径 2000/2000。engine1 的 A/D 场景经 stash 回退对照确认无回退（回退态实测 14992-15099，与改后 15300-15497 同环境差为测量噪声）。macOS/Windows 同构同步，无本机工具链，源码自查（含 `st_mtimespec`/`NL_WIN_TLS`/`LeaveCriticalSection` 与 legacy 宏边界核对）。
 
+### 引擎热路径提速（路由查找接 hash / FILE 取大小 stat 化）
+
+**引擎路由查找接 hash 前置**：`pr_lookup_route`（引擎每请求分发，持 `s->mutex` 全局锁）原为锁内两遍链表遍历——第一遍 strcmp 字面精确 + DIR 前缀，第二遍模式匹配 + 最长前缀，每请求对每条路由做字符串比较。与 legacy 路径同款的 `nl_route_hash_lookup_simple` O(1) 前置：hash 命中（与第一遍字面精确判定完全等价）后做纯指针计数遍历取链表下标（`pr_route_idx` 消费点按下标反查的契约不变，零语义风险），锁内省去全部 strcmp 与模式匹配；hash miss（模式/prefix/DIR 字面不等）回退原两遍遍历。引擎多实例（engineN）下锁竞争是吞吐下降主因，缩短持锁时间的收益随实例数放大。
+
+**引擎 FILE 取大小 stat 化**：`nl_px_local_plan_build` 的 FILE 分支原先为拿一个文件大小走 `fopen → fseek → ftell → fclose` 四步文件系统操作，改 `nl_file_cache_stat` 一次完成（与 legacy 缓存共用同一 stat 封装，三平台含 macOS `st_mtimespec` / Windows `GetFileAttributesExA` 分支）。语义对齐：stat 失败=404，size 取不到/为 0/超限=500。引擎 FILE body 的 sendfile 零拷贝路径保持不变。
+
+**验证**：构建 0 警告 0 错误；ctest **14/14**；同配置 stash 对照（bench 实测存在周期性约 17.6k 的低谷波动，对照一律取高峰档）：engine1 **A 53014 → 54930-55291（+4%）、B 6472 → 7114（+10%）、C 762 → 789（+3.5%）、D 26673 → 27783（+4.2%）**，legacy A 同代码噪声对照 -2% 带内。macOS/Windows 共用 `nl_px_local.c`（自动生效），`pr_lookup_route` 为 Linux 引擎实现，另两平台引擎同构处源码自查。
+
 ## v3.1.0-12/06-6a（2026-12-06）
 
 ### REST 路由能力（两条服务路径接入 + 请求/响应辅助）
