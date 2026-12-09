@@ -22,10 +22,12 @@
 #if defined(_WIN32)
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <windows.h>      /* GetFileAttributesExA（FILE 缓存 mtime 键） */
     #define NLFS_SOCK(fd) ((SOCKET)(uintptr_t)(fd))
 #else
     #include <sys/socket.h>
     #include <sys/uio.h>      /* writev */
+    #include <sys/stat.h>     /* stat（FILE 缓存 mtime 键） */
     #include <netinet/in.h>
     #include <arpa/inet.h>
     #include <errno.h>
@@ -57,8 +59,14 @@ static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
             return 0;
         }
         if (sent == 0) return 0;               /* 对端关闭：不再重试 */
-        off += sent;
-        if (off >= bufs[idx].len) { idx++; off = 0; }
+        /* 跨段推进：sent 可能一次跨越多个 iov，须逐段扣减（否则后续段
+         * 已发字节被丢弃 → 整段重发，客户端收到重复响应） */
+        u_long rem = sent;
+        while (idx < n && rem > 0) {
+            u_long cur_len = bufs[idx].len - off;
+            if (rem < cur_len) { off += rem; rem = 0; }
+            else { rem -= cur_len; idx++; off = 0; }
+        }
     }
 #else
     struct iovec iov[2];
@@ -78,8 +86,14 @@ static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
             return 0;
         }
         if (w == 0) return 0;
-        off += (size_t)w;
-        if (off >= iov[idx].iov_len) { idx++; off = 0; }
+        /* 跨段推进：w 可能一次跨越多个 iov，须逐段扣减（否则后续段
+         * 已发字节被丢弃 → 整段重发，客户端收到重复响应） */
+        size_t rem = (size_t)w;
+        while (idx < n && rem > 0) {
+            size_t cur_len = iov[idx].iov_len - off;
+            if (rem < cur_len) { off += rem; rem = 0; }
+            else { rem -= cur_len; idx++; off = 0; }
+        }
     }
 #endif
     return 0;
@@ -225,6 +239,78 @@ char* nl_filesrv_read(const char* path, size_t* out_size) {
     buffer[bytes_read] = '\0';
     if (out_size) *out_size = bytes_read;
     return buffer;
+}
+
+/* ---------------- FILE 路由内容缓存（见 nl_filesrv.h 契约） ---------------- */
+
+int nl_file_cache_stat(const char* path, uint64_t* key_out, long long* size_out) {
+    if (!path || !key_out || !size_out) return 0;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return 0;
+    /* FILETIME 100ns 粒度：同秒改写不漏检 */
+    uint64_t ft = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                  (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    uint64_t sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    *key_out = ft ^ (sz * 0x9e3779b97f4a7c15ull);   /* 键复合 mtime+size */
+    *size_out = (long long)sz;
+    return 1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+#if defined(__APPLE__)
+    uint64_t ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull +
+                  (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+    uint64_t ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ull +
+                  (uint64_t)st.st_mtim.tv_nsec;
+#endif
+    *key_out = ns ^ ((uint64_t)st.st_size * 0x9e3779b97f4a7c15ull);  /* 键复合 mtime+size */
+    *size_out = (long long)st.st_size;
+    return 1;
+#endif
+}
+
+int nl_file_cache_hit(nl_file_cache_t* c, uint64_t key) {
+    if (!c || !c->buf) return 0;
+    if (__atomic_load_n(&c->retired, __ATOMIC_ACQUIRE)) return 0;
+    if (c->mtime_key != key) return 0;
+    __atomic_add_fetch(&c->rc, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+nl_file_cache_t* nl_file_cache_install(nl_file_cache_t** slot,
+                                       char* buf, size_t len,
+                                       uint64_t key, long long size) {
+    nl_file_cache_t* c = (nl_file_cache_t*)malloc(sizeof(*c));
+    if (!c) return NULL;    /* 失败时 buf 所有权未转移，退回调用方释放 */
+    c->buf = buf;
+    c->len = len;
+    c->mtime_key = key;
+    c->size = size;
+    c->rc = 1;              /* 归安装调用方（随后发送，release 归还） */
+    c->retired = 0;
+    if (*slot) nl_file_cache_retire(*slot);
+    *slot = c;
+    return c;
+}
+
+void nl_file_cache_release(nl_file_cache_t* c) {
+    if (!c) return;
+    if (__atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) == 0 &&
+        __atomic_load_n(&c->retired, __ATOMIC_ACQUIRE)) {
+        free(c->buf);
+        free(c);
+    }
+}
+
+void nl_file_cache_retire(nl_file_cache_t* c) {
+    if (!c) return;
+    __atomic_store_n(&c->retired, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == 0) {
+        free(c->buf);
+        free(c);
+    }
 }
 
 int nl_filesrv_send_response(intptr_t fd, const char* content_type,

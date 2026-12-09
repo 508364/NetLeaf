@@ -67,6 +67,18 @@
 
 **验证**：构建 0 警告 0 错误；`test_rest` 43/43、`test_access` 49/49（去重重构后行为逐字回归）；综合实测 26/26；专项实测 4/4；ctest **14/14**；bench engine1 噪声带内（见下方各轮基线）。
 
+### 运行效率与结构优化（三平台解析去重 / 响应 writev 合并 / FILE 路由缓存 / 代理缓冲复用）
+
+**解析与 keep-alive 判定去重**：`parse_http_request`（127 行）与 `legacy_req_keepalive_buf` / `legacy_resp_declares_close` 此前在 Linux/macOS/Windows 各有一份副本（合计约 570 行）——逐字 diff 确认语义一致（差异仅注释措辞与 Windows 缺 `memmem` 的手写扫描），统一下沉 `src/common/nl_proxy_core`：返回码 `NL_PARSE_*` 宏随实现移入头文件，Windows 扫描差异由内部手写匹配消除，三平台调用点经别名宏零改动接回。后续解析类缺陷修复只落一处。三平台 `nl_handle_request_once`（约 400 行 × 3）因依赖各平台结构与 API，本轮不收敛。
+
+**响应发送 writev 合并**：`nl_filesrv_send_response_ka` / `nl_filesrv_send_error` 原先头、body **两次 send**——每请求多一次系统调用，且两次发送都不处理 partial write（只发出一半即返回，客户端按 Content-Length 截读挂死）。合并为单次多段发送（POSIX `writev` / Windows `WSASend` 循环续写，含跨段推进），每请求省 1 次系统调用并修复截断缺陷。
+
+**FILE 路由内容缓存**（三平台）：原实现每请求 `fopen → fseek×2 → ftell → malloc(file_size+1) → fread → fclose → free`——7 步磁盘操作加最大 10MB 的瞬时堆分配（多 worker 并发读同文件时各占一份）。改为 `nl_file_cache`：内容常驻一份（与 CONTENT 路由同理），每请求仅 1 次 `stat` 判定 mtime（纳秒级）+ size 复合键——键变即重读，**热 reload 语义完整保留**（实测改写后 5ms 内新内容生效）。并发安全：槽位指针由路由锁保护，对象内原子引用计数——读者锁内借引用后锁外发送，替换者将旧对象标 `retired`、引用归零才释放；路由销毁与移除路径全部经 `retire` 收口。锁内拷贝路径与类型，顺带修复旧实现解锁后仍使用 `route` 指针的固有风险。
+
+**代理缓冲线程局部复用**（三平台）：反代双向透传缓冲原先每请求 `malloc(65536)` / `free`（分配释放本身的 arena 锁与簿记开销落在热路径上）——改为线程局部静态缓冲懒分配复用，worker 线程数有界、进程退出统一回收。
+
+**验证**：构建 0 警告 0 错误；ctest **14/14**（期间定位并修复 writev 跨段推进缺陷——一次 writev 跨越两个段时后续段已发字节被丢弃导致整段重发，404 响应发两遍被测试"错误响应后真关闭"断言捕获）；bench（改前基线 → 改后）：legacy **B 2011 → 2684（+33%）、C 180 → 297（+65%）、D 9773 → 10616（+8.6%）**、A 15053 → 15080 持平；FILE 热 reload 专项 PASS（初始内容、改写即生效、8 线程并发读 + 60 轮反复改写零撕裂零崩溃）；keep-alive 回归 4 线程 16000/16000（qps 21950）、64 线程 64000/64000（qps 20025）、REST 路径 2000/2000。engine1 的 A/D 场景经 stash 回退对照确认无回退（回退态实测 14992-15099，与改后 15300-15497 同环境差为测量噪声）。macOS/Windows 同构同步，无本机工具链，源码自查（含 `st_mtimespec`/`NL_WIN_TLS`/`LeaveCriticalSection` 与 legacy 宏边界核对）。
+
 ## v3.1.0-12/06-6a（2026-12-06）
 
 ### REST 路由能力（两条服务路径接入 + 请求/响应辅助）

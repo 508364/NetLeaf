@@ -56,6 +56,43 @@ const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap);
 /* 418 彩蛋页。恒返回 0。 */
 int nl_filesrv_send_teapot(intptr_t fd);
 
+/* ---------------- FILE 路由内容缓存（mtime 判定 + 引用计数） ----------------
+ * 原实现每请求 fopen+lseek+整文件读入 malloc 缓冲再发送（最大 10MB 瞬时
+ * 分配 + 7 步磁盘操作），且发送期间随时可能 free。改为：内容常驻一份
+ * （与 CONTENT 路由同理），每请求仅 1 次 stat 判定 mtime/size——文件被
+ * 修改（mtime 变化）即重新读取，热 reload 语义完整保留。
+ * 并发模型：槽位（route->fcache）指针由调用方互斥锁保护；对象内部 rc
+ * 为原子引用计数——读者锁内 hit（rc++）后锁外发送，发送期间对象不会
+ * 被替换者释放；替换（install）将旧对象标 retired，rc 归零才真正 free。 */
+typedef struct nl_file_cache {
+    char*    buf;        /* 文件内容（末尾含 NUL，非拥有方按 len 用） */
+    size_t   len;
+    uint64_t mtime_key;  /* 读取前 stat 的 mtime（ns 精度）复合键 */
+    long long size;
+    int      rc;         /* 原子：正在发送的读者数 */
+    int      retired;    /* 原子：已被新缓存替换，rc 归零即释放 */
+} nl_file_cache_t;
+
+/* stat 文件取判定键（mtime 纳秒 + size）与大小；失败返回 0。 */
+int nl_file_cache_stat(const char* path, uint64_t* key_out, long long* size_out);
+
+/* 缓存键与当前 stat 一致则借出引用（rc++）返回 1；否则 0。
+ * 调用方须持有槽位互斥锁。 */
+int nl_file_cache_hit(nl_file_cache_t* c, uint64_t key);
+
+/* 安装新缓存（buf 所有权转移给对象）：旧缓存标 retired（rc 归零即释放），
+ * 新对象 rc=1 归调用方，随后发送完须 release。调用方须持有槽位互斥锁。 */
+nl_file_cache_t* nl_file_cache_install(nl_file_cache_t** slot,
+                                       char* buf, size_t len,
+                                       uint64_t key, long long size);
+
+/* 归还引用：rc--；归零且已被替换（retired）则释放对象。 */
+void nl_file_cache_release(nl_file_cache_t* c);
+
+/* 路由销毁路径：标替换（retired），无读者立即释放，有读者由最后一位
+ * release 释放。slot 置 NULL 由调用方负责。 */
+void nl_file_cache_retire(nl_file_cache_t* c);
+
 /* 4 月 1 日（本地时区）返回 1，否则 0 */
 int nl_filesrv_is_teapot_day(void);
 

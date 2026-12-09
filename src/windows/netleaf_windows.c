@@ -2058,6 +2058,9 @@ typedef struct nl_web_route {
     char content_type[64];
     nl_route_type_t type;         // Route type
     char file_path[512];          // File path for hot reload
+    /* FILE 路由内容缓存（mtime 判定 + 引用计数，契约见 nl_filesrv.h；
+     * 仅 type==NL_ROUTE_TYPE_FILE 使用，其余类型恒 NULL） */
+    struct nl_file_cache* fcache;
     char redirect_url[512];       // Redirect URL for 302
     char upstream[512];           // 反代上游地址 host:port（不带 scheme）
     nl_proxy_protocol_t protocol; // 反代上游协议
@@ -5113,40 +5116,61 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 return req_ka;
             }
             else if (route->type == NL_ROUTE_TYPE_FILE) {
-                // Hot reload: read file content on each request
-                LeaveCriticalSection(&server->mutex);
-                
-                FILE* fp = fopen(route->file_path, "rb");
-                if (!fp) {
+                // Hot reload: read file content on each request（已改缓存，见下）
+                /* FILE 路由内容缓存（nl_file_cache，契约见 nl_filesrv.h）：
+                 * 锁内 stat 判定 mtime/size——命中借引用锁外发送（每请求仅
+                 * 1 次 stat，免 fopen/读盘/临时分配）；未命中锁外读盘后回锁
+                 * 安装。热 reload 语义保留（mtime 变即重读）。路径与类型锁内
+                 * 拷贝：修复旧实现解锁后仍用 route 指针的固有风险。 */
+                char fpath[512], fct[64];
+                snprintf(fpath, sizeof(fpath), "%s", route->file_path);
+                snprintf(fct, sizeof(fct), "%s", route->content_type);
+                uint64_t key = 0;
+                long long fsz = 0;
+                int have_key = nl_file_cache_stat(fpath, &key, &fsz);
+                if (!have_key) {
+                    LeaveCriticalSection(&server->mutex);
                     send_http_error(client, 404, "File Not Found");
                     return 0;
                 }
-                
-                fseek(fp, 0, SEEK_END);
-                long file_size = ftell(fp);
-                fseek(fp, 0, SEEK_SET);
-                
-                if (file_size <= 0 || file_size > 10 * 1024 * 1024) {
-                    fclose(fp);
+                if (fsz <= 0 || fsz > 10 * 1024 * 1024) {  // Max 10MB
+                    LeaveCriticalSection(&server->mutex);
                     send_http_error(client, 500, "File Too Large");
                     return 0;
                 }
-                
-                char* file_content = (char*)malloc(file_size + 1);
-                if (!file_content) {
-                    fclose(fp);
-                    send_http_error(client, 500, "Memory Error");
+                nl_file_cache_t* fc = route->fcache;
+                if (nl_file_cache_hit(fc, key)) {
+                    LeaveCriticalSection(&server->mutex);
+                    nl_filesrv_send_response_ka(client, fct, fc->buf, fc->len, req_ka);
+                    nl_file_cache_release(fc);
+                    return req_ka;
+                }
+                LeaveCriticalSection(&server->mutex);
+
+                /* 未命中：锁外读盘（磁盘 IO 不占全服锁；失败按旧语义 404） */
+                size_t rlen = 0;
+                char* rbuf = nl_filesrv_read(fpath, &rlen);
+                if (!rbuf) {
+                    send_http_error(client, 404, "File Not Found");
                     return 0;
                 }
-                
-                size_t read_size = fread(file_content, 1, file_size, fp);
-                fclose(fp);
-                file_content[read_size] = '\0';
-                
-                // Send response（Connection 头按请求 keepalive 生成）
-                nl_filesrv_send_response_ka(client, route->content_type,
-                                            file_content, read_size, req_ka);
-                free(file_content);
+
+                /* 回锁安装（route 期间可能已被移除：重查命中才挂缓存） */
+                EnterCriticalSection(&server->mutex);
+                nl_web_route_t* r2 = nl_route_hash_lookup_simple(server, norm_path);
+                nl_file_cache_t* neu = NULL;
+                if (r2 && r2->type == NL_ROUTE_TYPE_FILE)
+                    neu = nl_file_cache_install(&r2->fcache, rbuf, rlen, key, fsz);
+                LeaveCriticalSection(&server->mutex);
+
+                if (neu) {
+                    nl_filesrv_send_response_ka(client, fct, neu->buf, neu->len, req_ka);
+                    nl_file_cache_release(neu);
+                } else {
+                    /* 路由已移除或缓存对象分配失败：直接发送并释放，不缓存 */
+                    nl_filesrv_send_response_ka(client, fct, rbuf, rlen, req_ka);
+                    free(rbuf);
+                }
                 return req_ka;
             }
             else if (route->type == NL_ROUTE_TYPE_DIR) {
@@ -5541,6 +5565,7 @@ void nl_web_destroy(nl_web_server_t* server) {
     while (route) {
         nl_web_route_t* next = route->next;
         if (route->content) free(route->content);
+        nl_file_cache_retire(route->fcache);
         free(route);
         route = next;
     }
@@ -5807,6 +5832,7 @@ static void cleanup_all_web_servers(void) {
         while (route) {
             nl_web_route_t* next = route->next;
             if (route->content) free(route->content);
+            nl_file_cache_retire(route->fcache);
             free(route);
             route = next;
         }
@@ -6264,6 +6290,7 @@ int nl_web_remove_route(nl_web_server_t* server, const char* path) {
             nl_web_route_t* target = *pp;
             *pp = target->next;
             if (target->content) free(target->content);
+            nl_file_cache_retire(target->fcache);
             free(target);
             // 路由已删除，重建 hash 表以剔除指向已释放 route 的指针
             nl_route_hash_rebuild(server);
