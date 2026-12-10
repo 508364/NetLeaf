@@ -998,6 +998,39 @@ NL_API int nl_web_set_idle_timeout(nl_web_server_t* server, int ms);
  */
 NL_API int nl_web_force_legacy_pool(nl_web_server_t* server, int enable);
 
+/* ---------------- 宿主响应回调（端点 / 设置的头 / 数据 / 来自哪里） ---------------- */
+
+/**
+ * @brief 宿主（上游/本地路由）响应快照，回调参数。
+ * @details 指针仅在回调返回前有效；需要保留请自行拷贝。
+ *          流式发送的 body（如 FILE sendfile）data 为 NULL、data_len 为总长度。
+ */
+typedef struct nl_host_response {
+    const char* endpoint;   /**< 端点：请求路径（含 query） */
+    const char* headers;    /**< 设置的头：按白名单过滤后的 "Name: Value\r\n" 连续块 */
+    size_t headers_len;     /**< headers 字节长（上限 8192，超出截断） */
+    const char* data;       /**< 数据：body（内存可得时；流式发送时为 NULL） */
+    size_t data_len;        /**< 数据长度（流式时为总长度，未知为 0） */
+    const char* origin;     /**< 来自哪里①：上游地址（host:port）或 "local" */
+    const char* route;      /**< 来自哪里②：路由信息（"路径 类型"，如 "/api PROXY"） */
+} nl_host_response_t;
+
+typedef void (*nl_host_response_cb)(const nl_host_response_t* resp, void* user);
+
+/**
+ * @brief 注册宿主响应回调：每次响应完成时推送一次（所有响应，含本地路由与代理转发）。
+ * @details cb=NULL 注销。线程安全由调用方保证（建议在 nl_web_start 前设置）。
+ */
+NL_API int nl_web_set_host_response_cb(nl_web_server_t* server, nl_host_response_cb cb, void* user);
+
+/**
+ * @brief 设置"只看哪些头"白名单（响应头过滤，大小写不敏感）。
+ * @details names=NULL 或 count<=0 清除白名单（返回全部头）。每元素如 "Content-Type"。
+ *          仅影响回调的 headers 字段，不改变实际发送的响应。
+ */
+NL_API int nl_web_set_response_header_filter(nl_web_server_t* server, const char* const* names, int count);
+
+
 /**
  * @brief 监听地址族模式（IPv4 / IPv6 / 双栈）
  */

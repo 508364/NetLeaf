@@ -2276,6 +2276,11 @@ struct nl_web_server {
     nl_web_route_t* routes;
     pthread_rwlock_t mutex;   /* 读写锁：热路径（路由查找/字段复制）读锁并发，
                                * 路由增删与生命周期 API 写锁排他（第94轮） */
+    /* 第95轮：宿主响应回调 + 响应头白名单（仅影响回调内容，不改发送） */
+    nl_host_response_cb host_resp_cb;
+    void* host_resp_user;
+    char* hdr_filter[32];                /* 白名单头名（小写存储），hdr_filter_n=0 时不过滤 */
+    int hdr_filter_n;
     char encoding[32];
     struct nl_web_server* next;
     int auto_encoding_enabled;
@@ -3055,6 +3060,103 @@ static void pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
 // redirect 路由：直接构造 302 到 outbuf；
 // content 路由：header + 全部 body 塞进 outbuf（P2 阶段内存整块）；
 // file 路由：header 塞进 outbuf，body 走 fread 分块（PR_BODY_FILE）。
+// ---------------- 第95轮：宿主响应回调（端点/设置的头/数据/来自哪里） ----------------
+
+static const char* pr_local_type_name(int t) {
+    switch (t) {
+    case NL_PX_LOCAL_CONTENT: return "CONTENT";
+    case NL_PX_LOCAL_FILE:    return "FILE";
+    case NL_PX_LOCAL_REDIRECT:return "REDIRECT";
+    default:                  return "LOCAL";
+    }
+}
+
+/* 按白名单过滤响应头块 → out（无白名单且不超限则零拷贝直用原始块）。
+ * 逐行取 ':' 前头名小写比对，命中拷整行（含 \r\n）。返回所用块与长度。 */
+static const char* pr_filter_hdr_block(nl_web_server_t* s, const char* headers,
+                                       size_t headers_len, char* out, size_t cap,
+                                       size_t* out_len) {
+    if (headers_len == 0) { *out_len = 0; return headers; }
+    if (s->hdr_filter_n <= 0) {
+        *out_len = headers_len < cap ? headers_len : cap - 1;   /* 超上限截断（防回调持栈溢出） */
+        return headers;
+    }
+    size_t o = 0;
+    const char* p = headers, *end = headers + headers_len;
+    while (p < end && o + 1 < cap) {
+        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+        const char* line_end = nl ? nl + 1 : end;
+        const char* colon = (const char*)memchr(p, ':', (size_t)(line_end - p));
+        if (colon && colon > p) {
+            char name[128];
+            size_t nlen = (size_t)(colon - p);
+            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
+            for (size_t i = 0; i < nlen; i++)
+                name[i] = (char)tolower((unsigned char)p[i]);
+            name[nlen] = 0;
+            for (int i = 0; i < s->hdr_filter_n; i++) {
+                if (strcmp(name, s->hdr_filter[i]) == 0) {
+                    size_t ll = (size_t)(line_end - p);
+                    if (o + ll >= cap) ll = cap - o - 1;
+                    memcpy(out + o, p, ll);
+                    o += ll;
+                    break;
+                }
+            }
+        }
+        p = line_end;
+    }
+    *out_len = o;
+    return out;
+}
+
+/* 推送宿主响应回调（所有响应统一入口）。headers=原始头块；body 可 NULL
+ * （流式，data_len 传总长度）。指针仅回调期间有效。 */
+static void pr_notify_host_response(nl_web_server_t* s, const char* endpoint,
+                                    const char* headers, size_t headers_len,
+                                    const char* body, size_t body_len,
+                                    const char* origin, const char* route_info) {
+    if (!s || !s->host_resp_cb || !headers || headers_len == 0) return;
+    char hbuf[8192];
+    size_t hlen = 0;
+    const char* h = pr_filter_hdr_block(s, headers, headers_len, hbuf, sizeof(hbuf), &hlen);
+    nl_host_response_t resp;
+    resp.endpoint     = endpoint ? endpoint : "";
+    resp.headers      = h;
+    resp.headers_len  = hlen;
+    resp.data         = body;
+    resp.data_len     = body_len;
+    resp.origin       = origin ? origin : "local";
+    resp.route        = route_info ? route_info : "";
+    s->host_resp_cb(&resp, s->host_resp_user);
+}
+
+int nl_web_set_host_response_cb(nl_web_server_t* s, nl_host_response_cb cb, void* user) {
+    if (!s) return -1;
+    s->host_resp_cb = cb;
+    s->host_resp_user = user;
+    return 0;
+}
+
+int nl_web_set_response_header_filter(nl_web_server_t* s, const char* const* names, int count) {
+    if (!s) return -1;
+    for (int i = 0; i < s->hdr_filter_n; i++) { free(s->hdr_filter[i]); s->hdr_filter[i] = NULL; }
+    s->hdr_filter_n = 0;
+    if (!names || count <= 0) return 0;
+    if (count > 32) count = 32;
+    for (int i = 0; i < count; i++) {
+        if (!names[i]) continue;
+        char tmp[128];
+        size_t n = strlen(names[i]);
+        if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+        for (size_t k = 0; k < n; k++) tmp[k] = (char)tolower((unsigned char)names[i][k]);
+        tmp[n] = 0;
+        s->hdr_filter[s->hdr_filter_n] = strdup(tmp);
+        if (s->hdr_filter[s->hdr_filter_n]) s->hdr_filter_n++;
+    }
+    return 0;
+}
+
 static int pr_build_local_response(nl_web_engine_t* eng, int idx,
                                    const nl_web_route_t* r,
                                    const char* method, const char* path,
@@ -3083,7 +3185,7 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
         return 0;
     }
 
-    // P10: file 路由先打开 fd（sendfile 零拷贝），失败回 404 后关闭。
+// P10: file 路由先打开 fd（sendfile 零拷贝），失败回 404 后关闭。
     int ffd = -1;
     if (plan.type == NL_PX_LOCAL_FILE) {
         ffd = open(plan.file_path, O_RDONLY);
@@ -3123,6 +3225,21 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
         eng->pr_body_src[idx]    = (void*)plan.body;
         eng->pr_body_remain[idx] = is_head ? 0 : (int64_t)plan.body_len;
         eng->pr_body_kind[idx]   = plan.body_len ? PR_BODY_MEM : PR_BODY_NONE;
+    }
+    /* 第95轮：宿主响应回调——local 响应完成（FILE 流式 data=NULL，data_len=总大小） */
+    {
+        char rinfo[640];
+        snprintf(rinfo, sizeof(rinfo), "%s %s", path, pr_local_type_name(plan.type));
+        const char* bptr = NULL;
+        size_t blen = 0;
+        if (plan.type == NL_PX_LOCAL_CONTENT && plan.body && plan.body_len > 0) {
+            bptr = plan.body;
+            blen = (size_t)plan.body_len;
+        } else if (plan.type == NL_PX_LOCAL_FILE) {
+            blen = (size_t)plan.file_size;
+        }
+        pr_notify_host_response(eng->server, path, plan.head, plan.head_len,
+                                bptr, blen, "local", rinfo);
     }
     return 1;
 }
@@ -5170,6 +5287,21 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                                            is_head, req_ka, &plan) != 1 || plan.head_len == 0) {
                     send_http_error(client, 404, "Not Found");
                     return 0;
+                }
+                /* 第95轮：宿主响应回调——legacy local 响应完成 */
+                {
+                    char rinfo[640];
+                    snprintf(rinfo, sizeof(rinfo), "%s %s", path, pr_local_type_name(plan.type));
+                    const char* bptr = NULL;
+                    size_t blen = 0;
+                    if (plan.type == NL_PX_LOCAL_CONTENT && plan.body && plan.body_len > 0) {
+                        bptr = plan.body;
+                        blen = (size_t)plan.body_len;
+                    } else if (plan.type == NL_PX_LOCAL_FILE) {
+                        blen = (size_t)plan.file_size;
+                    }
+                    pr_notify_host_response(server, path, plan.head, plan.head_len,
+                                            bptr, blen, "local", rinfo);
                 }
                 if (write(client, plan.head, plan.head_len) < 0) {
                     return 0;
