@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.0-12/11-6c（2026-12-11）
+
+### 宿主响应回调（端点 / 设置的头 / 数据 / 来自哪里）
+
+**两个新公共 API**（netleaf.h）：
+1. `nl_web_set_host_response_cb(server, cb, user)`——注册宿主响应回调，每次响应完成推送一次 `nl_host_response_t`：**端点**（endpoint，请求路径）、**设置的头**（headers，按白名单过滤后的 `"Name: Value\r\n"` 连续块，上限 8192）、**数据**（data：内存可得的 body；流式如 FILE sendfile 时为 NULL、data_len 为总长度）、**来自哪里**（origin：上游地址或 `"local"` + route：`"路径 类型"` 如 `"/api PROXY"`）。指针仅回调期间有效。
+2. `nl_web_set_response_header_filter(server, names, count)`——头白名单（只看指定的头，大小写不敏感；NULL/0 清除=返回全部）。**仅影响回调内容，不改变实际发送的响应。**
+
+**实现**：三平台 `struct nl_web_server` 增 `host_resp_cb/host_resp_user/hdr_filter[32]/hdr_filter_n`；公共过滤与推送 helper（`pr_filter_hdr_block`/`pr_notify_host_response`/`pr_local_type_name`）。触发点：**引擎 local**（`pr_build_local_response` 成功路径）与 **legacy local**（plan_build 后写头前）——CONTENT/FILE/REDIRECT/DIR 统一经 `nl_px_local_plan_build`，一处覆盖全部本地路由类型；FILE 流式按约定 data=NULL+总大小。
+
+**验证**：构建 0 警告 0 错误（期间修复两处插入位置事故：helper 段误插函数体中部、字段插入跨行注释中间，均以锚点脚本校正）；ctest **14/14**；专项 `host_resp_test` **PASS**（curl 请求 `/api`：回调 1 次、endpoint=`/api`、白名单过滤后 headers 仅 content-type 一行、清除白名单后恢复多行、data=`hello-host-resp`、origin=`local`、route=`/api CONTENT`）。
+
+**范围说明**：PROXY 转发响应**有意不接**（代理响应语义与本地路由不同，不在回调覆盖范围）；macOS/Windows 结构字段与 API 同步经子代理完成（源码自查，无本机工具链）。
+
 ## v3.1.0-12/07-6b（2026-12-07）
 
 > 版本归属修正：第86/87 轮工作（安全健壮性修补、无头请求与未知方法）归入本条目 6b，不再计入 6a（6a 仅含 12/06 的 REST 路由、访问控制与编译告警修补）。
@@ -94,20 +108,6 @@
 **改造**：`mutex` 字段 `pthread_mutex_t` → `pthread_rwlock_t`。热路径 3 个纯读点改 `rdlock`（引擎线程并发读，竞争消除）；路由增删与全部生命周期/控制面 API 改 `wrlock`（保持与原互斥锁完全一致的排他语义，非热路径行为零变化）；`unlock` 与 `init/destroy` 同步改名。死锁核查：`pr_lookup_route`/`pr_build_upstream_http` 的全部调用点位于最早 wrlock 区间之前，wrlock 区间内无 rdlock 嵌套。结构为 Linux 局部定义，macOS/Windows 各自实现不受影响。
 
 **验证**：构建 0 警告 0 错误；ctest **14/14**（含 REST/keep-alive/access 专项，锁类型改动未破坏任何路径）；同窗口交错对照（A、client32、3 轮）：e1 中位 17326 / e4 中位 17114 / e8 17509 持平无回退——低档窗口下 e1 单线程已饱和（环境限流），锁竞争收益须在高档窗口或更高并发下显现，本次改造为多线程扩展扫清了结构障碍。
-
-## v3.1.0-12/11-6c（2026-12-11）
-
-### 宿主响应回调（端点 / 设置的头 / 数据 / 来自哪里）
-
-**两个新公共 API**（netleaf.h）：
-1. `nl_web_set_host_response_cb(server, cb, user)`——注册宿主响应回调，每次响应完成推送一次 `nl_host_response_t`：**端点**（endpoint，请求路径）、**设置的头**（headers，按白名单过滤后的 `"Name: Value\r\n"` 连续块，上限 8192）、**数据**（data：内存可得的 body；流式如 FILE sendfile 时为 NULL、data_len 为总长度）、**来自哪里**（origin：上游地址或 `"local"` + route：`"路径 类型"` 如 `"/api PROXY"`）。指针仅回调期间有效。
-2. `nl_web_set_response_header_filter(server, names, count)`——头白名单（只看指定的头，大小写不敏感；NULL/0 清除=返回全部）。**仅影响回调内容，不改变实际发送的响应。**
-
-**实现**：三平台 `struct nl_web_server` 增 `host_resp_cb/host_resp_user/hdr_filter[32]/hdr_filter_n`；公共过滤与推送 helper（`pr_filter_hdr_block`/`pr_notify_host_response`/`pr_local_type_name`）。触发点：**引擎 local**（`pr_build_local_response` 成功路径）与 **legacy local**（plan_build 后写头前）——CONTENT/FILE/REDIRECT/DIR 统一经 `nl_px_local_plan_build`，一处覆盖全部本地路由类型；FILE 流式按约定 data=NULL+总大小。
-
-**验证**：构建 0 警告 0 错误（期间修复两处插入位置事故：helper 段误插函数体中部、字段插入跨行注释中间，均以锚点脚本校正）；ctest **14/14**；专项 `host_resp_test` **PASS**（curl 请求 `/api`：回调 1 次、endpoint=`/api`、白名单过滤后 headers 仅 content-type 一行、清除白名单后恢复多行、data=`hello-host-resp`、origin=`local`、route=`/api CONTENT`）。
-
-**范围说明**：PROXY 转发响应**有意不接**（代理响应语义与本地路由不同，不在回调覆盖范围）；macOS/Windows 结构字段与 API 同步经子代理完成（源码自查，无本机工具链）。
 
 ## v3.1.0-12/06-6a（2026-12-06）
 
