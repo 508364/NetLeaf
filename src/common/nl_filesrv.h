@@ -112,7 +112,8 @@ void nl_filesrv_log_half_open(intptr_t fd, size_t bytes);
 /* 空连接 WARN：连上即断（未收到任何请求） */
 void nl_filesrv_log_empty(intptr_t fd);
 
-/* 引擎路由分发 INFO：方法 路径 <- 对端 (route N)（method 为请求行原文字符串） */
+/* 引擎路由分发 DEBUG：方法 路径 <- 对端 (route N)（method 为请求行原文字符串）。
+ * 默认级别(INFO)下入口即返回零开销；访问日志需 nl_log_set_level(DEBUG) 开启。 */
 void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
                              int route_type);
 

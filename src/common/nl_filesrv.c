@@ -462,8 +462,14 @@ void nl_filesrv_log_empty(intptr_t fd) {
 
 void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
                              int route_type) {
+    /* 引擎每请求热路径：默认级别(INFO)下必须零开销——先判级别再取对端。
+     * peer_str 内含 getpeername 系统调用，若作为 nl_log 参数先求值，
+     * 即使日志被级别过滤也会每请求白付一次 syscall（压测实证约占引擎
+     * 单请求 CPU 的三成）。降为 DEBUG：nl_log_set_level(NL_LOG_DEBUG)
+     * 可完整恢复访问日志。 */
+    if (nl_log_get_level() > NL_LOG_DEBUG) return;
     char peer[64];
-    nl_log(NL_LOG_INFO, "%s %s <- %s (route %d)",
+    nl_log(NL_LOG_DEBUG, "%s %s <- %s (route %d)",
            method ? method : "?", path ? path : "?",
            nl_filesrv_peer_str(fd, peer, sizeof(peer)), route_type);
 }

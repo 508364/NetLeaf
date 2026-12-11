@@ -14,6 +14,27 @@
 
 **范围说明**：PROXY 转发响应**有意不接**（代理响应语义与本地路由不同，不在回调覆盖范围）；macOS/Windows 结构字段与 API 同步经子代理完成（源码自查，无本机工具链）。
 
+### 引擎热路径每请求访问日志降级（CPU/请求、吞吐、上下文切换修复）
+
+**问题**（strace 实证）：引擎分发路径 `nl_filesrv_log_dispatch` 默认以 INFO 级每请求打访问日志，单请求 5 个 syscall 中 4 个由此产生（`getpeername` 取对端 + `gettid` 取线程 + 2 次 `write` 写行与换行）；legacy worker 池与 nlh 均无对应日志，引擎独背此税。压测（服务进程独立采样 /proc）：引擎 ka 单请求 CPU 4.95µs / 142k qps，关日志后 3.39µs / 182k——日志占引擎单请求 CPU 三成；且即使把级别调到 WARN 过滤掉输出，`peer_str` 作为 `nl_log` 参数仍先求值，`getpeername` 照付。
+
+**修复**（`src/common/nl_filesrv.c` `nl_filesrv_log_dispatch`，三平台共用）：日志降为 **DEBUG** 级，且在函数入口先判 `nl_log_get_level() > NL_LOG_DEBUG` 再取对端——默认级别下整条路径零开销（一次全局整数比较）。`nl_log_set_level(NL_LOG_DEBUG)` 可完整恢复访问日志（实测 DEBUG 级 106079 条输出、默认级 0 条）。调用点（Linux/macOS/Windows 引擎分发处）与文案不变。
+
+**修复后实测**（同机同窗口，服务端 CPU 口径）：
+
+```
+                修复前              修复后（默认级）
+engine1 ka      4.95µs/req 142k    2.91µs/req 189k（legacy 同窗 3.65µs/238k）
+auto    ka      5.03µs/req 140k    3.05µs/req 217k
+engine1 close   12.34µs/req         9.63µs/req（legacy 10.16µs，引擎反超）
+128连接 ka      89k qps（崩溃档）   169k qps（auto 194k，legacy 243k）
+ctxt/请求       engine 0.27~0.46，legacy 1.00~1.08（引擎低 2~4 倍）
+```
+
+**验证**：构建 0 警告 0 错误；ctest **14/14**；ka/close × legacy/engine1/auto × 32/128 连接全矩阵回归，错误数与改前一致。
+
+**遗留观察**（未修，需更多核数环境定位）：引擎单实例高连接（≥128）下吞吐仍比 legacy 低约 30%——CPU/请求已持平，差距在响应批量化的唤醒延迟链（单事件线程批量回包 → 客户端集体唤醒），多实例（auto）可部分回收；多实例扩展效率需在多于 2 核的环境复测。
+
 ## v3.1.0-12/07-6b（2026-12-07）
 
 > 版本归属修正：第86/87 轮工作（安全健壮性修补、无头请求与未知方法）归入本条目 6b，不再计入 6a（6a 仅含 12/06 的 REST 路由、访问控制与编译告警修补）。
