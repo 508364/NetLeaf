@@ -17,7 +17,9 @@
 
 **不能合并的（记档）**：recv/send 方向分离；日志 write 与响应 send 跨 fd（writev 要求同 fd，内核无跨 fd 合并接口）；accept 循环尾 EAGAIN 试探（退出判定）；TCP_NODELAY 每 fd 必需（不从 listen 继承）；新建上游连接的 RCV/SNDTIMEO（超时保护，池化自动省）；close 上游的每请求 connect（连接不可复用，池对 keep-alive 上游生效——探测 poll 换掉 socket+connect+close+setsockopt×2 等约 9 个调用）；epoll_ctl ADD 与 close（内核语义，close 摘 epoll 已在第211轮省显式 DEL）；plan_build 内部 stat（公共层三平台+legacy 共用，改动影响面大于收益）。
 
-**验证**：构建 0 警告 0 错误、ctest 14/14；curl 实测 /small、/proxy/index.html（上游 python http.server）、FILE 均 200 内容一致；压测 ka/file err=0、proxy 6835×200。
+**验证**：构建 0 警告 0 错误、ctest 14/14；curl 实测 /small、/proxy/index.html（上游 python http.server）、FILE 均 200 内容一致；压测 ka/file err=0、proxy 6835×200；FILE 热 reload（改文件即生效）、HEAD 不带 body、大文件 sendfile 回退均实测通过。
+
+**范围说明**：本轮改动仅 Linux 平台文件（`src/linux/netleaf_linux.c`）。macOS/Windows 镜像尚未进行（三项改动的平台差异：accept 地址两平台调用本身带地址零成本、Windows 非阻塞为 ioctlsocket FIONBIO 语义、FILE 路径按各平台实际发送结构落地），留待后续轮次。
 
 ### 访问日志两档化（INFO 紧凑结果行 / DEBUG 原始分发日志）+ 启动端口 INFO + 日志时间戳去时区换算
 
