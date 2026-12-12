@@ -19,7 +19,7 @@
 
 **验证**：构建 0 警告 0 错误、ctest 14/14；curl 实测 /small、/proxy/index.html（上游 python http.server）、FILE 均 200 内容一致；压测 ka/file err=0、proxy 6835×200；FILE 热 reload（改文件即生效）、HEAD 不带 body、大文件 sendfile 回退均实测通过。
 
-**范围说明**：本轮改动仅 Linux 平台文件（`src/linux/netleaf_linux.c`）。macOS/Windows 镜像尚未进行（三项改动的平台差异：accept 地址两平台调用本身带地址零成本、Windows 非阻塞为 ioctlsocket FIONBIO 语义、FILE 路径按各平台实际发送结构落地），留待后续轮次。
+**范围说明**：macOS/Windows 平台文件已同步镜像（本机无 Apple 工具链，macOS 源码自查）。平台等价落地差异：accept 地址两平台调用本身带出参零额外调用（Windows 走 AcceptEx 地址缓冲直接取 remote 区，免 GetAcceptExSockaddrs，ring 满暂存连接的对端 IP 随 `pr_pending_peer` 同存入槽）；首包发送 Windows 按 WSAEWOULDBLOCK/ioctlsocket FIONBIO 语义降级补发；FILE 单发两平台无 outbuf 状态机，等价为 `writev`/两段 `WSASend` 一次系统调用发完（同 8KB 命中界，大文件仍走 sendfile/TransmitFile 零拷贝）；Windows 另解除 `nl_route_hash_lookup_simple` 的 legacy-only 守卫（引擎 FILE 缓存按 path 查路由需要）。验证：mingw 交叉语法 error 0（含 legacy 宏两态）、三平台括号平衡、`pr_peer_ip` 六类链路齐全、引擎 XFF getpeername 零残留（legacy `nl_handle_request_once` 保留，与 Linux 同类）。
 
 ### 访问日志两档化（INFO 紧凑结果行 / DEBUG 原始分发日志）+ 启动端口 INFO + 日志时间戳去时区换算
 
