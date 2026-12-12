@@ -113,9 +113,25 @@ void nl_filesrv_log_half_open(intptr_t fd, size_t bytes);
 void nl_filesrv_log_empty(intptr_t fd);
 
 /* 引擎路由分发 DEBUG：方法 路径 <- 对端 (route N)（method 为请求行原文字符串）。
- * 默认级别(INFO)下入口即返回零开销；访问日志需 nl_log_set_level(DEBUG) 开启。 */
+ * 访问日志两档语义（第97轮）：INFO 档输出紧凑结果行（见 acc_flush），
+ * DEBUG 档输出本函数的原始分发日志（带对端与路由类型），两档互斥；
+ * nl_log_set_level(DEBUG) 切到 DEBUG 档，WARN 及以上两档都不输出。 */
 void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
                              int route_type);
+
+/* ---- INFO 档访问日志（第97轮）----
+ * 输出格式："/端点 方法 状态码"（如 "/small GET 200"）。
+ * 存储按引擎槽位走（事件循环交错处理多个在途请求，线程局部会被后到请求
+ * 覆盖），平台侧助手 pr_acc_begin/pr_acc_status/pr_acc_flush 管理：
+ *   请求行解析成功 → pr_acc_begin 登记 "路径 方法"；
+ *   状态码产生     → pr_acc_status 写入槽位；
+ *   响应完成/关闭  → pr_acc_flush 输出并清除（每请求至多一条）。
+ * 例外：错误响应状态码经线程局部桥接 —— nl_filesrv_send_error 只有 fd、
+ * 拿不到槽位，但其调用点全部同栈直至关槽，flush 时用 acc_take_status
+ * 取走（无论是否用到都取走清零，保证不残留到下一请求）。
+ * 非 INFO 级 pr_acc_begin 不登记，与 DEBUG 档分发日志天然互斥。 */
+void nl_filesrv_acc_emit(const char* line, int status);   /* INFO 级输出一行（level 再判） */
+int  nl_filesrv_acc_take_status(void);                    /* 取走并清零错误状态桥（无则0） */
 
 #ifdef __cplusplus
 }

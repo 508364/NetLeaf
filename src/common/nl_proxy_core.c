@@ -77,6 +77,7 @@ void nl_px_ctx_reset(nl_px_ctx* c) {
     c->up_cl = 0;
     c->chunk_rem = 0;
     c->up_hlen = 0;
+    c->resp_status = 0;
 }
 
 /* ---------------- 请求行解析 ---------------- */
@@ -491,7 +492,15 @@ int nl_px_feed_response(nl_px_ctx* c, const char* data, size_t len) {
                 if (c->up_hlen >= 4 && hb[c->up_hlen - 4] == '\r' && hb[c->up_hlen - 3] == '\n' &&
                     hb[c->up_hlen - 2] == '\r' && hb[c->up_hlen - 1] == '\n') { found = 1; break; }
             }
-            if (found) { px_parse_headers(c, hb, c->up_hlen); c->up_hlen = 0; }
+            if (found) {
+                /* 上游响应状态行（首行 "HTTP/1.x NNN"）：每响应只在头收齐时
+                 * 解析一次，供 INFO 档访问日志输出结果码（0=非 HTTP/未解析）。 */
+                if (c->resp_status == 0 && c->up_hlen >= 12 &&
+                    memcmp(hb, "HTTP/", 5) == 0)
+                    c->resp_status = atoi(hb + 9);
+                px_parse_headers(c, hb, c->up_hlen);
+                c->up_hlen = 0;
+            }
             continue;
         }
         if (st == NL_PX_UP_CL) {
@@ -634,6 +643,7 @@ void nl_px_upstate_reset(nl_px_upstate* st) {
     st->up_cl = 0;
     st->chunk_rem = 0;
     st->up_hlen = 0;
+    st->resp_status = 0;
 }
 
 int nl_px_upstate_feed(nl_px_upstate* st, char* linebuf, size_t linecap,
@@ -647,6 +657,8 @@ int nl_px_upstate_feed(nl_px_upstate* st, char* linebuf, size_t linecap,
     c.up_cl       = st->up_cl;
     c.chunk_rem   = st->chunk_rem;
     c.up_hlen     = st->up_hlen;
+    c.resp_status = st->resp_status;   /* 必须拷入：漏拷会读栈垃圾，
+                                        * 污染"==0 才解析状态行"的判断 */
     c.linebuf     = linebuf;
     c.linecap     = linecap < 64 ? 64 : linecap;
     nl_px_feed_response(&c, data, len);
@@ -655,6 +667,7 @@ int nl_px_upstate_feed(nl_px_upstate* st, char* linebuf, size_t linecap,
     st->up_cl       = c.up_cl;
     st->chunk_rem   = c.chunk_rem;
     st->up_hlen     = c.up_hlen;
+    st->resp_status = c.resp_status;
     return (int)st->up_parse;
 }
 

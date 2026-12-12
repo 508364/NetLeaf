@@ -2156,6 +2156,8 @@ struct nl_web_server {
     int    *pr_route_idx;     // [idx] -> route 在 routes 链表下标
     uint8_t *pr_state;         // [idx] -> 无状态状态位（bit0 方向 / bit1 EOF / bit7 活跃）
     char  **pr_hbuf;          // [idx] -> 每连接 8KB 首包缓冲（malloc/free）
+    char  **pr_acc;           // [idx] -> INFO 档访问日志行 "路径 方法"（活跃请求 malloc，flush 即 free）
+    int    *pr_acc_st;        // [idx] -> 该请求状态码（0=未产生；错误码经 send_error TLS 桥）
     char  **pr_hbuf_out;      // [idx] -> 每连接 8KB 上游请求构造缓冲
     int    *pr_hdr_len;       // [idx] -> 已收请求头累计字节数
     int    *pr_remain;        // [idx] -> 该方向已收待发剩余字节数
@@ -2388,8 +2390,45 @@ static int pr_alloc_slot(nl_web_server_t* s) {
 /* 第206轮：WS 关闭通知（pr_free_slot 统一收口调用，定义在后方帧阶段块） */
 static void pr_ws_notify_close(nl_web_server_t* s, int idx);
 
+/* ---- INFO 档访问日志（第97轮，按槽位存储）----
+ * 引擎事件循环会交错处理多个在途请求（等上游、等客户端可写），日志记录
+ * 必须随槽位走 —— 线程局部会被后到请求覆盖。错误响应状态码例外：
+ * send_error 只有 fd，经线程局部桥由 flush 取走（同栈关槽，见 nl_filesrv.h）。 */
+static void pr_acc_begin(nl_web_server_t* s, int idx, const char* method, const char* path) {
+    if (nl_log_get_level() != NL_LOG_INFO) return;   /* 非 INFO 档不登记，与 DEBUG 档互斥 */
+    if (!s->pr_acc) return;
+    free(s->pr_acc[idx]);
+    s->pr_acc[idx] = NULL;
+    size_t pl = path ? strlen(path) : 1;
+    size_t ml = method ? strlen(method) : 1;
+    char* line = (char*)malloc(pl + ml + 2);
+    if (!line) return;
+    memcpy(line, path ? path : "?", pl);
+    line[pl] = ' ';
+    memcpy(line + pl + 1, method ? method : "?", ml);
+    line[pl + 1 + ml] = '\0';
+    s->pr_acc[idx] = line;
+    if (s->pr_acc_st) s->pr_acc_st[idx] = 0;
+}
+
+static void pr_acc_status(nl_web_server_t* s, int idx, int status) {
+    if (s->pr_acc && s->pr_acc[idx] && s->pr_acc_st)
+        s->pr_acc_st[idx] = status;
+}
+
+static void pr_acc_flush(nl_web_server_t* s, int idx) {
+    int tls = nl_filesrv_acc_take_status();   /* 每次必取走清零，不残留到下一请求 */
+    if (!s->pr_acc || !s->pr_acc[idx]) return;
+    int st = (s->pr_acc_st ? s->pr_acc_st[idx] : 0);
+    nl_filesrv_acc_emit(s->pr_acc[idx], st ? st : tls);
+    free(s->pr_acc[idx]);
+    s->pr_acc[idx] = NULL;
+    if (s->pr_acc_st) s->pr_acc_st[idx] = 0;
+}
+
 static void pr_free_slot(nl_web_server_t* s, int idx) {
     if (idx < 0 || idx >= s->pr_cap) return;
+    pr_acc_flush(s, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
      * PR_ST_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
      * 必须在清 pr_route_idx/pr_state 之前执行（回调要按 ridx 反查路由）。 */
@@ -2419,6 +2458,11 @@ static void pr_free_slot(nl_web_server_t* s, int idx) {
 /* 第204轮：keep-alive 复用 —— 清 per-请求状态、切回非阻塞并重新挂起客户端
  * 接收。调用前提：响应已发完、请求 body 已收齐、hbuf 无管道化残留。 */
 static void pr_conn_keep_win(nl_web_server_t* s, int idx) {
+    /* INFO 档访问日志：keep-alive 复用前统一输出一次（Windows 无 pr_conn_finish
+     * 统一收口，完成点内联在各分发处）—— close 路径随后的 pr_free_slot 因登记
+     * 已清除不会重复输出。proxy 结果码在上游状态行解析处已写入
+     * （见 pr_parse_upstream_bytes）。 */
+    pr_acc_flush(s, idx);
     SOCKET cfd = s->pr_fd_client[idx];
     char*  hbuf = s->pr_hbuf[idx];
     s->pr_state[idx]       = PR_ST_ACTIVE;   // 清 DIR_W / KA / DRAIN / UP_EOF
@@ -2477,6 +2521,10 @@ static void pr_post_drain_recv(nl_web_server_t* s, int idx) {
 static void pr_parse_upstream_bytes(nl_web_server_t* s, int idx, const char* data, size_t len) {
     if (!s || !s->pr_up || !s->pr_hbuf_out || !s->pr_hbuf_out[idx]) return;
     (void)nl_px_upstate_feed(&s->pr_up[idx], s->pr_hbuf_out[idx], 8192, data, len);
+    /* INFO 档访问日志：上游状态行一解析出来就写入 —— 上游 Connection: close
+     * 的响应走"EOF 直接关槽"路径（不经过完成点），在完成点读会漏。 */
+    if (s->pr_up[idx].resp_status)
+        pr_acc_status(s, idx, s->pr_up[idx].resp_status);
 }
 
 // 第203轮：路径匹配三阶段（path 可能含 query，来自引擎请求行）：
@@ -2745,6 +2793,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_route_idx   = (int*)calloc((size_t)cap, sizeof(int));
     s->pr_state       = (uint8_t*)calloc((size_t)cap, 1);
     s->pr_hbuf        = (char**)calloc((size_t)cap, sizeof(char*));
+    s->pr_acc         = (char**)calloc((size_t)cap, sizeof(char*));
+    s->pr_acc_st      = (int*)calloc((size_t)cap, sizeof(int));
     s->pr_hbuf_out    = (char**)calloc((size_t)cap, sizeof(char*));
     s->pr_hdr_len     = (int*)calloc((size_t)cap, sizeof(int));
     s->pr_remain      = (int*)calloc((size_t)cap, sizeof(int));
@@ -2769,7 +2819,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_free_top = cap - 1;
     s->pr_count = 0;
     if (!s->pr_fd_client || !s->pr_fd_upstream || !s->pr_route_idx ||
-        !s->pr_state || !s->pr_hbuf || !s->pr_hbuf_out ||
+        !s->pr_state || !s->pr_hbuf || !s->pr_acc || !s->pr_acc_st ||
+        !s->pr_hbuf_out ||
         !s->pr_hdr_len || !s->pr_remain || !s->pr_free ||
         !s->pr_up || !s->pr_up_key ||
         !s->pr_up_pend || !s->pr_up_pend_len || !s->pr_up_req_len ||
@@ -2915,6 +2966,8 @@ cleanup_fail:
     free(s->pr_route_idx);   s->pr_route_idx   = NULL;
     free(s->pr_state);       s->pr_state       = NULL;
     free(s->pr_hbuf);        s->pr_hbuf        = NULL;
+    free(s->pr_acc);         s->pr_acc         = NULL;
+    free(s->pr_acc_st);      s->pr_acc_st      = NULL;
     free(s->pr_hbuf_out);    s->pr_hbuf_out    = NULL;
     free(s->pr_hdr_len);     s->pr_hdr_len     = NULL;
     free(s->pr_remain);      s->pr_remain      = NULL;
@@ -3680,6 +3733,9 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                     pr_free_slot(s, idx);
                     return;
                 }
+                /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
+                 * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
+                pr_acc_begin(s, idx, method, path);
                 /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
                  * path 是 authority（host:port，无 '/'），查路由表必 404 —— 必须
                  * 在 pr_lookup_route_idx 之前分发。空名单 = 拒绝所有 CONNECT
@@ -3757,6 +3813,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         pr_free_slot(s, idx);
                         return;
                     }
+                    pr_acc_status(s, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
                     /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
                     int hdr_total = (int)(che + 4 - hbuf);
                     int leftn = *hlen - hdr_total;
@@ -3870,6 +3927,10 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         u_long r_nb = 0;
                         ioctlsocket(cfd, FIONBIO, &r_nb);
                         if (r_out && r_outlen > 0) send(cfd, r_out, r_outlen, 0);
+                        /* INFO 档访问日志结果码：REST 响应首行 "HTTP/1.x NNN"
+                         * （r_out 随即 free，必须在释放前取状态码） */
+                        if (r_out && r_outlen >= 12 && memcmp(r_out, "HTTP/", 5) == 0)
+                            pr_acc_status(s, idx, atoi(r_out + 9));
                         free(r_out);
                         int r_tail = *hlen - r_boff - (int)(r_cl > 0 ? r_cl : 0);
                         if (r_tail > 0) memmove(hbuf, hbuf + r_boff + (int)(r_cl > 0 ? r_cl : 0),
@@ -3877,6 +3938,10 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         *hlen = r_tail > 0 ? r_tail : 0;
                         if (s->pr_req_drain) s->pr_req_drain[idx] = 0;
                         hbuf[*hlen] = '\0';
+                        /* INFO 档访问日志：响应完成即输出（drain 判断之前，
+                         * 对应 Linux pr_conn_finish 入口；后续 keep/close 收口
+                         * 因登记已清除不会重复输出） */
+                        pr_acc_flush(s, idx);
                         int r_has_drain = (s->pr_req_drain && s->pr_req_drain[idx] > 0);
                         if (r_has_drain) {
                             s->pr_state[idx] |= PR_ST_DRAIN;
@@ -3982,8 +4047,10 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                  * 升级头不合法 → 继续按普通路由处理（plan 查 WS 类型未命中回 404，
                  * 与现状一致）。TRACE/CONNECT 等既有行为不变。 */
                 if (r->type == NL_ROUTE_TYPE_WS &&
-                    pr_ws_try_upgrade(s, idx, hbuf, hdr_end, line_end, ridx))
+                    pr_ws_try_upgrade(s, idx, hbuf, hdr_end, line_end, ridx)) {
+                    pr_acc_status(s, idx, 101);   /* WS 升级成功：INFO 档结果码 */
                     return;
+                }
 
                 /* 第205轮：TRACE 回显（RFC 9110 §9.3.1）—— 200 + message/http，
                  * body = 原始请求（行+头）。必须在下方 body 剥离前取字节
@@ -4018,7 +4085,8 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 if (!is_tcp_proxy && hdr_end &&
                     nl_px_h2_upgrade_check(line_end + 1,
                         (size_t)(hdr_end - (line_end + 1))) == 1) {
-                    (void)pr_h2_start_bridge(s, idx, cfd, hbuf, *hlen, 1);
+                    int h2_ok = pr_h2_start_bridge(s, idx, cfd, hbuf, *hlen, 1);
+                    if (h2_ok) pr_acc_status(s, idx, 101);   /* h2c 升级成功 */
                     return;
                 }
 
@@ -4074,7 +4142,11 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         u_long nb_off_t = 0;
                         ioctlsocket(cfd, FIONBIO, &nb_off_t);   /* 临时切阻塞发完 */
                         send(cfd, trace_buf, trace_len, 0);
+                        pr_acc_status(s, idx, 200);   /* TRACE 回显恒 200 */
                         free(trace_buf);
+                        /* INFO 档访问日志：响应完成即输出（drain 判断之前，
+                         * 对应 Linux pr_conn_finish 入口） */
+                        pr_acc_flush(s, idx);
                         int has_drain_t = (s->pr_req_drain && s->pr_req_drain[idx] > 0);
                         if (has_drain_t) {
                             s->pr_state[idx] |= PR_ST_DRAIN;
@@ -4129,6 +4201,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         d->fd = cfd;
                         d->plan = plan;
                         d->has_plan = 1;
+                        pr_acc_status(s, idx, plan.status);   /* INFO 档访问日志结果码 */
                         pr_free_slot(s, idx);
                         return;
                     }
@@ -4148,14 +4221,19 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                                 CloseHandle(hFile);
                             }
                         }
+                        pr_acc_status(s, idx, plan.status);   /* INFO 档访问日志结果码（200/3xx/4xx） */
                     } else {
                         send_http_error(cfd, 404, "Not Found");
+                        pr_acc_status(s, idx, 404);   /* INFO 档访问日志结果码 */
                     }
                     /* 第204轮：状态机收口 —— 响应已发完，不再无条件关闭：
                      * ① body 未收齐 → 异步 DRAIN，收完再按 KA 位定去向；
                      * ② ka=1 且无管道化残留 → 复用连接（修复缺陷5 的长连接用例）；
                      * ③ 其余（ka=0 / 错误响应固定 close / 有残留）→ 延迟关闭。 */
                     if (built == 1 && plan.status < 400) {
+                        /* INFO 档访问日志：响应完成即输出（drain 判断之前，
+                         * 对应 Linux pr_conn_finish 入口） */
+                        pr_acc_flush(s, idx);
                         if (has_drain) {
                             s->pr_state[idx] |= PR_ST_DRAIN;
                             pr_post_drain_recv(s, idx);
@@ -4455,6 +4533,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                  * keep-alive，连接必须真的复用（修复缺陷1 头与行为不一致）。
                  * 客户端侧 WSARecv 仍在挂起（分发/body 转发时 post），无需再 post。 */
                 if (s->pr_state[idx] & PR_ST_KA) {
+                    pr_acc_flush(s, idx);   /* INFO 档访问日志：proxy 响应完成 keep 复用前输出 */
                     s->pr_state[idx]    = PR_ST_ACTIVE;   // 清 DIR_W / KA / UP_EOF
                     s->pr_route_idx[idx] = -1;
                     s->pr_remain[idx]   = 0;
@@ -4531,6 +4610,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 s->pr_fd_upstream[idx] = 0;
                 /* 第204轮：复用判定同上游读完成分支（见上） */
                 if (s->pr_state[idx] & PR_ST_KA) {
+                    pr_acc_flush(s, idx);   /* INFO 档访问日志：proxy 响应完成 keep 复用前输出 */
                     s->pr_state[idx]    = PR_ST_ACTIVE;
                     s->pr_route_idx[idx] = -1;
                     s->pr_remain[idx]   = 0;

@@ -338,7 +338,35 @@ int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
                            len > 0 ? content : "", len);
 }
 
+/* ---- INFO 档访问日志：错误状态线程局部桥（第97轮）----
+ * 存储主体在引擎槽位（平台侧 pr_acc_* 助手），此处只保留 send_error 的
+ * 桥：nl_filesrv_send_error 只有 fd 拿不到槽位，但其引擎调用点全部
+ * "send_error → close → pr_free_slot" 同栈直至关槽，flush 经
+ * acc_take_status 取走即清零 —— 非零窗口不跨请求，无串扰。
+ * legacy/worker/nl_server 线程写入后从不取走，线程局部互不影响。 */
+#if defined(_WIN32)
+static __declspec(thread) int g_acc_status;
+#else
+static __thread int g_acc_status;
+#endif
+
+/* 请求行解析后由平台侧助手按槽位保存 "路径 方法"（见 nl_filesrv.h）。 */
+
+/* 状态码输出（INFO 级一行；line 由槽位提供）。 */
+void nl_filesrv_acc_emit(const char* line, int status) {
+    if (line && nl_log_get_level() == NL_LOG_INFO)
+        nl_log(NL_LOG_INFO, "%s %d", line, status);
+}
+
+/* 取走并清零错误状态桥（flush 每次必调，保证不残留到下一请求）。 */
+int nl_filesrv_acc_take_status(void) {
+    int s = g_acc_status;
+    g_acc_status = 0;
+    return s;
+}
+
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
+    g_acc_status = status_code;   /* 错误状态桥（引擎同栈关槽，flush 取走） */
     /* 异常请求统一警报（一处覆盖三平台 × nl_server/引擎全部错误响应路径）：
      * 状态码 + 原因 + 对端地址，正常响应不打（访问日志另行 INFO）。 */
     char peer[64];
@@ -462,11 +490,12 @@ void nl_filesrv_log_empty(intptr_t fd) {
 
 void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
                              int route_type) {
-    /* 引擎每请求热路径：默认级别(INFO)下必须零开销——先判级别再取对端。
-     * peer_str 内含 getpeername 系统调用，若作为 nl_log 参数先求值，
-     * 即使日志被级别过滤也会每请求白付一次 syscall（压测实证约占引擎
-     * 单请求 CPU 的三成）。降为 DEBUG：nl_log_set_level(NL_LOG_DEBUG)
-     * 可完整恢复访问日志。 */
+    /* 两档访问日志的 DEBUG 档（第97轮）：INFO 档由 acc_flush 输出紧凑结果行
+     * （"/端点 方法 状态码"），本函数只在 DEBUG 级输出原始分发日志（带对端
+     * 与路由类型），两档互斥。先判级别再取对端：peer_str 内含 getpeername
+     * 系统调用，若作为 nl_log 参数先求值，即使被级别过滤也会每请求白付
+     * 一次 syscall（第96轮压测实证约占引擎单请求 CPU 的三成）。
+     * nl_log_set_level(NL_LOG_DEBUG) 切到本档。 */
     if (nl_log_get_level() > NL_LOG_DEBUG) return;
     char peer[64];
     nl_log(NL_LOG_DEBUG, "%s %s <- %s (route %d)",

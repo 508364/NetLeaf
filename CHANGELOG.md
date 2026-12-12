@@ -2,6 +2,26 @@
 
 ## v3.1.0-12/11-6c（2026-12-11）
 
+### 访问日志两档化（INFO 紧凑结果行 / DEBUG 原始分发日志）+ 启动端口 INFO + 日志时间戳去时区换算
+
+**两档访问日志**（引擎路径，语义互斥）：
+- **INFO 档**（默认）：每请求一行 `"/端点 方法 状态码"`（如 `/small GET 200`、`/nope GET 404`），无对端无字节数。
+- **DEBUG 档**：恢复原始分发日志 `方法 路径 <- 对端 (route N)`（带对端与路由类型），**不输出** INFO 紧凑行。
+- **WARN 及以上**：两档都不输出。`nl_log_set_level()` 切档。
+
+**生命周期**（存储**按引擎槽位**，`pr_acc/pr_acc_st` 数组随引擎分配；平台侧三助手 `pr_acc_begin/pr_acc_status/pr_acc_flush`，声明与输出格式见 `nl_filesrv.h`）：请求行解析成功 → `pr_acc_begin` 登记 `"路径 方法"`（仅 INFO 级登记，非 malloc 失败路径按需 malloc、flush 即 free）；状态码产生 → `pr_acc_status` 写入槽位；响应完成（`pr_conn_finish`，keep 复用前）或连接关闭（`pr_free_slot` 兜底）→ `pr_acc_flush` 输出并清除，每请求至多一条。**设计教训**：初版用线程局部存储，评审发现引擎事件循环会交错处理多个在途请求（等上游、等客户端可写），后到请求的 begin 会覆盖先到请求的路径——改为按槽位后经 40 路并发 proxy 混合压测（20×200+20×404）验证**零错配**。状态码挂接点：本地路由 build 四分支（404/plan.status）、TRACE 200、REST 响应首行、WS/h2 升级 101、CONNECT 200、**proxy 上游状态行**（`nl_px_upstate` 新增 `resp_status` 字段，`nl_px_feed_response` 头收齐时从首行 `atoi`，随 feed 拷入拷出、reset 清零；写入点在上游字节解析处——上游 `Connection: close` 的响应走"EOF 直接关槽"路径不经完成点，实测 404 场景踩中）。错误响应状态码为唯一例外走线程局部桥：`nl_filesrv_send_error` 只有 fd 拿不到槽位，但其引擎调用点全部同栈直至关槽，`pr_acc_flush` 经 `acc_take_status` 必取走清零（非零窗口不跨请求，legacy/worker 线程写而不读互不影响），错误调用点零改动。
+
+**启动端口 INFO**：Linux/macOS `nl_web_start` 成功路径补 `Web server started on port %d`（引擎与 legacy 两分支；Windows 原有）；nlh `nl_http_server_start`/`nl_http2_server_start` 成功路径补 `HTTP server started on port %d` / `HTTP/2 server started on port %d`（三平台）。nl_server 创建时已有 `Server created on port %d`。
+
+**日志时间戳去时区换算**（`nl_logsys.c`，POSIX）：原每行 `gettimeofday + localtime_r`（时区查询、glibc 内部有锁）改为**启动时记录墙钟基准 + 单调钟基准，每行只读单调钟做加法**：`当前 = 启动时间 + (单调钟 now − 启动时单调钟)`；年月日与"当日零点/次日零点"缓存为整数算术，跨天才调一次 `localtime_r/mktime`。同批热路径削减：`nl__tid()` 线程局部缓存（去掉每行 `syscall(SYS_gettid)`）、换行并入缓冲**单次 write**（去掉每行第二次 write）。代价：NTP 调墙钟不跟随（重启对齐）、DST 切换日时间戳可偏 1 小时（目标环境无 DST，注释注明）；Windows 保持 `GetLocalTime`（无时区库查询的轻量调用，逐行同量级，注释注明取舍）。
+
+**验证**（Linux，构建 0 警告 0 错误，ctest **14/14**）：
+- 三档行为实测：INFO = 启动端口 + `/small GET 200` + `/nope GET 404`，无分发行；DEBUG = `Debug mode enabled` + 原始分发行，无紧凑行；WARN = 全静默。同一 keep-alive 连接连续3 请求 → 3 行独立输出。
+- proxy 状态链：`/proxy/index.html → 200`、`/proxy/missing.txt → 404`（上游状态，非引擎 404——经 WARN 有无区分）、复用再 200；**40 路并发混合（20×200+20×404）零错配**（按槽位存储的验收用例）。
+- 性能（默认 INFO 档=每请求一条紧凑日志，服务端 CPU 口径，th=32）：engine1 ka **3.19µs/req、200k qps**（第96轮无访问日志 2.91µs；第96轮修复前 4.95µs）；legacy ka 2.77µs（无访问日志，不受影响）；engine1 close 10.38µs；ctxt/req 引擎 0.20~0.63 仍低于 legacy 1.01。紧凑行单条成本 ≈0.3µs（时间戳纯算术 + 无 getpeername + 单次 write + tid 缓存）。
+
+**范围说明**：两档语义只作用于引擎访问日志；nl_server 路径沿用 `log_request`（其 INFO 本就含状态码）；legacy worker 池与 nlh 无每请求访问日志，保持不变。macOS/Windows 平台文件镜像经子代理两轮完成（第一轮接两档日志与启动端口，第二轮随按槽位重构转换调用点与槽位数组，`nl_filesrv_acc_*` 三平台零残留）；本机无 Apple 工具链，macOS 源码自查，Windows 过 mingw 交叉语法检查。
+
 ### 宿主响应回调（端点 / 设置的头 / 数据 / 来自哪里）
 
 **两个新公共 API**（netleaf.h）：

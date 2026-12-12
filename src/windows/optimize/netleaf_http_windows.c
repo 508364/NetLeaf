@@ -45,6 +45,8 @@
 #include "netleaf_optimize.h"
 #include "http/netleaf_http_internal.h"
 
+void nl_log_info(const char* format, ...);   /* netleaf core（src/common/nl_logsys.c） */
+
 /* 仅本文件内可见（public 头只用 opaque 句柄） */
 struct nl_http_server {
     NL_HTTPS_SOCK fd;
@@ -390,6 +392,8 @@ int nl_http_server_start(nl_http_server_t* server) {
     if (!server || server->running) return -1;
     server->running = 1;
     server->thread = CreateThread(NULL, 0, server_thread, server, 0, NULL);
+    /* 启动时 INFO 打印监听端口（网络服务端口号展示）；线程创建成功才打 */
+    if (server->thread) nl_log_info("HTTP server started on port %d", server->port);
     return server->thread ? 0 : -1;
 }
 
@@ -458,6 +462,8 @@ int nl_http2_server_start(nl_http2_server_t* server) {
     if (!server || server->running) return -1;
     server->running = 1;
     server->thread = CreateThread(NULL, 0, http2_server_thread, server, 0, NULL);
+    /* 启动时 INFO 打印监听端口（网络服务端口号展示）；线程创建成功才打 */
+    if (server->thread) nl_log_info("HTTP/2 server started on port %d", server->port);
     return server->thread ? 0 : -1;
 }
 

@@ -1868,6 +1868,8 @@ typedef struct {
     int*     pr_route_idx;      // [idx] -> 该连接对应 route 在 server->routes 链表的下标
     uint8_t* pr_state;          // [idx] -> 无状态状态位（bit0 方向 / bit1 EOF / bit7 活跃）
     char**   pr_hbuf;           // [idx] -> 每连接 8KB 首包缓冲（活跃时 malloc，归还即 free）
+    char**   pr_acc;            // [idx] -> INFO 档访问日志行 "路径 方法"（活跃请求 malloc，flush 即 free）
+    int*     pr_acc_st;         // [idx] -> 该请求状态码（0=未产生；错误码经 send_error TLS 桥）
     char**   pr_hbuf_out;       // [idx] -> 每连接 8KB 上游请求构造缓冲
     char**   pr_up_buf;         // [idx] -> 每连接 64KB 上游响应→客户端方向缓冲
     int*     pr_hdr_len;        // [idx] -> 当前连接已收到的请求头累计字节数
@@ -2088,8 +2090,45 @@ static int pr_alloc_slot(nl_web_macos_engine_t* eng) {
 /* 第206轮：WS 关闭通知（pr_free_slot 统一收口调用，定义在后方帧阶段块） */
 static void pr_ws_notify_close(nl_web_macos_engine_t* eng, int idx);
 
+/* ---- INFO 档访问日志（第97轮，按槽位存储）----
+ * 引擎事件循环会交错处理多个在途请求（等上游、等客户端可写），日志记录
+ * 必须随槽位走 —— 线程局部会被后到请求覆盖。错误响应状态码例外：
+ * send_error 只有 fd，经线程局部桥由 flush 取走（同栈关槽，见 nl_filesrv.h）。 */
+static void pr_acc_begin(nl_web_macos_engine_t* eng, int idx, const char* method, const char* path) {
+    if (nl_log_get_level() != NL_LOG_INFO) return;   /* 非 INFO 档不登记，与 DEBUG 档互斥 */
+    if (!eng->pr_acc) return;
+    free(eng->pr_acc[idx]);
+    eng->pr_acc[idx] = NULL;
+    size_t pl = path ? strlen(path) : 1;
+    size_t ml = method ? strlen(method) : 1;
+    char* line = (char*)malloc(pl + ml + 2);
+    if (!line) return;
+    memcpy(line, path ? path : "?", pl);
+    line[pl] = ' ';
+    memcpy(line + pl + 1, method ? method : "?", ml);
+    line[pl + 1 + ml] = '\0';
+    eng->pr_acc[idx] = line;
+    if (eng->pr_acc_st) eng->pr_acc_st[idx] = 0;
+}
+
+static void pr_acc_status(nl_web_macos_engine_t* eng, int idx, int status) {
+    if (eng->pr_acc && eng->pr_acc[idx] && eng->pr_acc_st)
+        eng->pr_acc_st[idx] = status;
+}
+
+static void pr_acc_flush(nl_web_macos_engine_t* eng, int idx) {
+    int tls = nl_filesrv_acc_take_status();   /* 每次必取走清零，不残留到下一请求 */
+    if (!eng->pr_acc || !eng->pr_acc[idx]) return;
+    int st = (eng->pr_acc_st ? eng->pr_acc_st[idx] : 0);
+    nl_filesrv_acc_emit(eng->pr_acc[idx], st ? st : tls);
+    free(eng->pr_acc[idx]);
+    eng->pr_acc[idx] = NULL;
+    if (eng->pr_acc_st) eng->pr_acc_st[idx] = 0;
+}
+
 static void pr_free_slot(nl_web_macos_engine_t* eng, int idx) {
     if (idx < 0 || idx >= eng->cap) return;
+    pr_acc_flush(eng, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
      * PR_ST_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
      * 必须在清 pr_route_idx/pr_state 之前执行（回调要按 ridx 反查路由）。 */
@@ -2187,6 +2226,10 @@ static void pr_mac_conn_keep(nl_web_macos_engine_t* eng, int idx) {
  * macOS 解析内联在事件循环无法低成本重入，故 hbuf 有管道化残留时
  * 按 RFC 允许拒绝管道化 —— 关闭（顺序请求不受影响）。 */
 static int pr_mac_conn_finish(nl_web_macos_engine_t* eng, int idx) {
+    /* INFO 档访问日志：统一在此输出一次 —— keep 复用前输出，close 路径随后的
+     * pr_free_slot 因登记已清除不会重复输出。proxy 结果码在上游状态行解析处
+     * 已写入（见 pr_parse_upstream_bytes）。 */
+    pr_acc_flush(eng, idx);
     if (eng->pr_req_drain && eng->pr_req_drain[idx] > 0) {
         eng->pr_state[idx] |= PR_ST_DRAIN;   // 进入 DRAIN（ka=0 也先收完再关，防 RST）
         if (eng->pr_fd_client[idx] >= 0) {
@@ -2225,6 +2268,10 @@ static const char* pr_memfind(const char* s, size_t n, const char* needle, size_
 static void pr_parse_upstream_bytes(nl_web_macos_engine_t* eng, int idx, const char* data, size_t len) {
     if (!eng || !eng->pr_up || !eng->pr_hbuf_out || !eng->pr_hbuf_out[idx]) return;
     (void)nl_px_upstate_feed(&eng->pr_up[idx], eng->pr_hbuf_out[idx], 8192, data, len);
+    /* INFO 档访问日志：上游状态行一解析出来就写入 —— 上游 Connection: close
+     * 的响应走"EOF 直接关槽"路径（不经过 pr_mac_conn_finish），在完成点读会漏。 */
+    if (eng->pr_up[idx].resp_status)
+        pr_acc_status(eng, idx, eng->pr_up[idx].resp_status);
 }
 
 static int pr_lookup_route_idx(nl_web_server_t* s, const char* path) {
@@ -3070,6 +3117,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->pr_route_idx   = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_state       = (uint8_t*)calloc((size_t)cap, 1);
     eng->pr_hbuf        = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_acc         = (char**)calloc((size_t)cap, sizeof(char*));
+    eng->pr_acc_st      = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_hbuf_out    = (char**)calloc((size_t)cap, sizeof(char*));
     eng->pr_up_buf      = (char**)calloc((size_t)cap, sizeof(char*));
     eng->pr_hdr_len     = (int*)calloc((size_t)cap, sizeof(int));
@@ -3088,7 +3137,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->free_top = cap - 1;
     eng->count = 0;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
-        !eng->pr_state || !eng->pr_hbuf || !eng->pr_hbuf_out || !eng->pr_up_buf ||
+        !eng->pr_state || !eng->pr_hbuf || !eng->pr_acc || !eng->pr_acc_st ||
+        !eng->pr_hbuf_out || !eng->pr_up_buf ||
         !eng->pr_hdr_len || !eng->pr_remain || !eng->free ||
         !eng->pr_up || !eng->pr_up_key || !eng->pr_last_active_ms ||
         !eng->pr_req_drain || !eng->pr_seen) {
@@ -3351,6 +3401,9 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         pr_mac_conn_close(eng, idx);   // 第204轮：错误响应固定 close
                         continue;
                     }
+                    /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
+                     * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
+                    pr_acc_begin(eng, idx, method, path);
                     /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
                      * path 是 authority（host:port，无 '/'），查路由表必 404 ——
                      * 必须在 pr_lookup_route_idx 之前分发。空名单 = 拒绝所有
@@ -3408,6 +3461,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                             close(nfdu);
                             continue;
                         }
+                        pr_acc_status(eng, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
                         /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
                         int hdr_total = (int)(che + 4 - hbuf);
                         int leftn = *hlen - hdr_total;
@@ -3474,6 +3528,10 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         else      eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
                         if (r_rrc == NL_REST_DONE) {
                             if (r_out && r_outlen > 0) send(cfd, r_out, r_outlen, 0);
+                            /* INFO 档访问日志结果码：REST 响应首行 "HTTP/1.x NNN"
+                             * （r_out 随即 free，必须在释放前取状态码） */
+                            if (r_out && r_outlen >= 12 && memcmp(r_out, "HTTP/", 5) == 0)
+                                pr_acc_status(eng, idx, atoi(r_out + 9));
                             free(r_out);
                             /* body 剻离（同下方本地路由逻辑）：管道化残留保留 */
                             int r_tail = *hlen - r_boff - (int)(r_cl > 0 ? r_cl : 0);
@@ -3535,7 +3593,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     if (!is_tcp_proxy && hdr_end &&
                         nl_px_h2_upgrade_check(line_end + 1,
                             (size_t)(hdr_end - (line_end + 1))) == 1) {
-                        (void)pr_h2_start_bridge_macos(eng, idx, cfd, hbuf, *hlen, 1);
+                        int h2_ok = pr_h2_start_bridge_macos(eng, idx, cfd, hbuf, *hlen, 1);
+                        if (h2_ok) pr_acc_status(eng, idx, 101);   /* h2c 升级成功 */
                         continue;
                     }
 
@@ -3573,8 +3632,10 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                      * 升级头不合法 → 继续按普通路由处理（plan 查 WS 类型未命中回 404，
                      * 与现状一致）。TRACE/CONNECT 等既有行为不变。 */
                     if (r->type == NL_ROUTE_TYPE_WS &&
-                        pr_ws_try_upgrade(eng, idx, hbuf, hdr_end, line_end, ridx))
+                        pr_ws_try_upgrade(eng, idx, hbuf, hdr_end, line_end, ridx)) {
+                        pr_acc_status(eng, idx, 101);   /* WS 升级成功：INFO 档结果码 */
                         continue;
+                    }
 
                     /* 第205轮：TRACE 回显（RFC 9110 §9.3.1）—— 200 + message/http，
                      * body = 原始请求（行+头）。必须在下方 body 剥离前取字节
@@ -3643,6 +3704,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         // 第205轮：TRACE 回显已构造 —— 同步发送后按状态机收口
                         if (trace_buf) {
                             (void)send(cfd, trace_buf, (size_t)trace_len, 0);
+                            pr_acc_status(eng, idx, 200);   /* TRACE 回显恒 200 */
                             free(trace_buf);
                             (void)pr_mac_conn_finish(eng, idx);   /* DRAIN/复用/关按状态机 */
                             continue;
@@ -3698,8 +3760,10 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                                     close(ffd);
                                 }
                             }
+                            pr_acc_status(eng, idx, plan.status);   /* INFO 档访问日志结果码（200/3xx/4xx） */
                         } else {
                             send_http_error(cfd, 404, "Not Found");
+                            pr_acc_status(eng, idx, 404);   /* INFO 档访问日志结果码 */
                         }
                         fcntl(cfd, F_SETFL, fl_tmp);   // 第204轮：恢复非阻塞（复用/DRAIN 需要）
                         /* 第204轮缺陷1/2：响应完成统一收口 —— ① body 未收齐 →
@@ -3894,6 +3958,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->kqfd = -1;
     free(eng->pr_fd_client);   free(eng->pr_fd_upstream);   free(eng->pr_route_idx);
     free(eng->pr_state);       free(eng->pr_hbuf);          free(eng->pr_hbuf_out);
+    free(eng->pr_acc);         free(eng->pr_acc_st);
     free(eng->pr_up_buf);
     free(eng->pr_hdr_len);     free(eng->pr_remain);        free(eng->free);
     free(eng->pr_up);
@@ -3907,6 +3972,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->pr_route_idx = NULL;
     eng->pr_state = NULL;
     eng->pr_hbuf = NULL;
+    eng->pr_acc = NULL;
+    eng->pr_acc_st = NULL;
     eng->pr_hbuf_out = NULL;
     eng->pr_up_buf = NULL;
     eng->pr_hdr_len = NULL;
@@ -5163,6 +5230,7 @@ int nl_web_start(nl_web_server_t* server) {
                                  server->engine_threads_ready);
             }
         }
+        nl_log(NL_LOG_INFO, "Web server started on port %d", server->port);
         return 0;
     }
 
@@ -5192,6 +5260,7 @@ int nl_web_start(nl_web_server_t* server) {
     }
     server->worker_count = target;
     pthread_create(&server->thread, NULL, web_server_thread, server);
+    nl_log(NL_LOG_INFO, "Web server started on port %d", server->port);
     return 0;
 }
 

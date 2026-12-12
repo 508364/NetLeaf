@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <time.h>
 
 #if defined(_WIN32)
@@ -98,16 +99,70 @@ static void nl__unlock(void) { pthread_mutex_unlock(&g_lock); }
  * 平台差异：线程 ID / 毫秒时间戳
  * ============================================================ */
 static unsigned long nl__tid(void) {
+    /* 第97轮：线程 ID 线程局部缓存 —— 原实现每行一次 syscall(SYS_gettid)，
+     * 访问日志每请求一行的热路径下是纯浪费（活线程 tid 恒非 0，0=未缓存）。 */
+    static __thread unsigned long cached = 0;
+    if (cached) return cached;
 #if defined(_WIN32)
-    return (unsigned long)GetCurrentThreadId();
+    cached = (unsigned long)GetCurrentThreadId();
 #elif defined(__APPLE__)
     unsigned long long tid = 0;
     pthread_threadid_np(NULL, &tid);
-    return (unsigned long)tid;
+    cached = (unsigned long)tid;
 #else
-    return (unsigned long)syscall(SYS_gettid);
+    cached = (unsigned long)syscall(SYS_gettid);
 #endif
+    return cached;
 }
+
+/* ---- 时间戳（第97轮）：启动时间 + 单调计时器（ms 级）----
+ * 原实现每行 gettimeofday + localtime_r：localtime_r 每次做时区换算
+ * （glibc 内部有锁），日志热路径（每请求一条 INFO 访问日志）下开销显著。
+ * 现改为启动时记录一次墙钟基准 + 单调钟基准，每行只读单调钟
+ * （clock_gettime vDSO，纳秒级）做加法得出当前墙钟毫秒：
+ *     当前时间 = 启动时间 + (单调钟当前 - 启动时单调钟)
+ * 年月日与"当日零点/次日零点"缓存为整数算术，跨天才调一次
+ * localtime_r/mktime。代价：NTP 调整墙钟时日志不跟随（单调钟推进），
+ * 重启后重新对齐；DST 切换日（本地日长 ≠24h）重复/缺失时段的时间戳
+ * 可能偏差 1 小时，同样重启自愈 —— 本项目目标环境无 DST。
+ * Windows 分支保持 GetLocalTime：它是无时区库查询的轻量系统调用，
+ * 逐行成本与本方案同量级，不值得为此引入跨日算术的出错面。 */
+#if !defined(_WIN32)
+static pthread_once_t g_ts_once = PTHREAD_ONCE_INIT;
+static int64_t g_start_wall_ms = 0;   /* 启动时墙钟（epoch ms） */
+static int64_t g_start_mono_ms = 0;   /* 启动时单调钟（ms） */
+static time_t  g_day_start = 0;       /* 缓存本地日的零点 epoch 秒 */
+static time_t  g_day_end = 0;         /* 次日零点（缓存有效期上界） */
+static struct tm g_day_tm;            /* 缓存本地日的年月日 */
+
+static int64_t nl__mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 重建当日缓存：localtime_r 取年月日，mktime 算零点（含次日，
+ * mktime 会归一跨月与 DST 偏移）。调用前提：g_ts_once 已完成。 */
+static void nl__day_refresh(time_t sec) {
+    struct tm t;
+    localtime_r(&sec, &t);
+    g_day_tm = t;
+    struct tm s = t;
+    s.tm_hour = 0; s.tm_min = 0; s.tm_sec = 0; s.tm_isdst = -1;
+    g_day_start = mktime(&s);
+    struct tm e = s;
+    e.tm_mday += 1;
+    g_day_end = mktime(&e);
+}
+
+static void nl__ts_init(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    g_start_wall_ms = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    g_start_mono_ms = nl__mono_ms();
+    nl__day_refresh((time_t)(g_start_wall_ms / 1000));
+}
+#endif
 
 static void nl__timestamp(char* buf, size_t cap) {
 #if defined(_WIN32)
@@ -118,14 +173,16 @@ static void nl__timestamp(char* buf, size_t cap) {
              (int)st.wHour, (int)st.wMinute, (int)st.wSecond,
              (int)st.wMilliseconds);
 #else
-    struct timeval tv;
-    struct tm tm_buf;
-    gettimeofday(&tv, NULL);
-    localtime_r(&tv.tv_sec, &tm_buf);
+    pthread_once(&g_ts_once, nl__ts_init);
+    int64_t wall_ms = g_start_wall_ms + (nl__mono_ms() - g_start_mono_ms);
+    time_t sec = (time_t)(wall_ms / 1000);
+    if (sec < g_day_start || sec >= g_day_end) nl__day_refresh(sec);
+    int64_t sod = (int64_t)(sec - g_day_start);   /* 当日已过秒数（整数算术） */
+    if (sod < 0) sod = 0;
     snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d:%02d.%03d",
-             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
-             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
-             (int)(tv.tv_usec / 1000));
+             g_day_tm.tm_year + 1900, g_day_tm.tm_mon + 1, g_day_tm.tm_mday,
+             (int)(sod / 3600), (int)(sod % 3600 / 60), (int)(sod % 60),
+             (int)(wall_ms % 1000));
 #endif
 }
 
@@ -288,8 +345,10 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
         int n = nl__format_line(line, sizeof(line), level, msg, nl__color_enabled());
         if (n > 0) {
             if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
+            /* 第97轮：换行并入缓冲一次写出 —— 原为 fwrite + fputc 两次 write，
+             * 访问日志热路径下每行省一次系统调用（输出字节完全不变）。 */
+            line[n++] = '\n';
             fwrite(line, 1, (size_t)n, stderr);
-            fputc('\n', stderr);
         }
     }
 
@@ -299,20 +358,20 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
         int n = nl__format_line(line, sizeof(line), level, msg, 0);
         if (n < 0) return;
         if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
+        line[n++] = '\n';
 
         nl__lock();
         if (g_file) {
             if (g_max_bytes > 0 &&
                 g_written > 0 &&
-                g_written + (size_t)n + 1 > g_max_bytes) {
+                g_written + (size_t)n > g_max_bytes) {
                 fclose(g_file);
                 g_file = NULL;
                 nl__rotate();
             }
             if (g_file) {
-                if (fwrite(line, 1, (size_t)n, g_file) == (size_t)n &&
-                    fputc('\n', g_file) != EOF) {
-                    g_written += (size_t)n + 1;
+                if (fwrite(line, 1, (size_t)n, g_file) == (size_t)n) {
+                    g_written += (size_t)n;
                 }
                 fflush(g_file);   /* 日志量小，逐条刷盘保证崩溃不丢 */
             }

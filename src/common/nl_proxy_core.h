@@ -65,6 +65,8 @@ typedef struct nl_px_ctx {
     int64_t  up_cl;         /* 剩余 Content-Length */
     int64_t  chunk_rem;     /* 当前 chunk 剩余字节 */
     int      up_hlen;       /* linebuf 已用长度 */
+    int      resp_status;   /* 上游响应状态码（首行 "HTTP/1.x NNN"，0=未解析；
+                             * INFO 档访问日志用，每响应只解析一次） */
     char*    linebuf;       /* 响应头 / chunk 行缓冲（非拥有） */
     size_t   linecap;       /* linebuf 容量 */
 } nl_px_ctx;
@@ -174,6 +176,7 @@ typedef struct nl_px_upstate {
     int64_t up_cl;         /* 剩余 Content-Length */
     int64_t chunk_rem;     /* 当前 chunk 剩余字节 */
     int     up_hlen;       /* linebuf 已用长度 */
+    int     resp_status;   /* 上游响应状态码（0=未解析；INFO 档访问日志用） */
 } nl_px_upstate;
 
 /* 复位为“等待响应头”（req_is_head 一并清零） */

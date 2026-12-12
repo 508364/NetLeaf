@@ -46,6 +46,8 @@
 #include <netdb.h>
 #include <sys/types.h>
 
+void nl_log_info(const char* format, ...);   /* netleaf core（src/common/nl_logsys.c） */
+
 /* 仅本文件内可见（public 头只用 opaque 句柄） */
 struct nl_http_server {
     NL_HTTPS_SOCK fd;
@@ -398,7 +400,10 @@ void nl_http_server_destroy(nl_http_server_t* server) {
 int nl_http_server_start(nl_http_server_t* server) {
     if (!server || server->running) return -1;
     server->running = 1;
-    return pthread_create(&server->thread, NULL, server_thread, server);
+    int rc = pthread_create(&server->thread, NULL, server_thread, server);
+    /* 启动时 INFO 打印监听端口（网络服务端口号展示） */
+    if (rc == 0) nl_log_info("HTTP server started on port %d", server->port);
+    return rc;
 }
 
 void nl_http_server_stop(nl_http_server_t* server) {
@@ -462,7 +467,10 @@ void nl_http2_server_destroy(nl_http2_server_t* server) {
 int nl_http2_server_start(nl_http2_server_t* server) {
     if (!server || server->running) return -1;
     server->running = 1;
-    return pthread_create(&server->thread, NULL, http2_server_thread, server);
+    int rc = pthread_create(&server->thread, NULL, http2_server_thread, server);
+    /* 启动时 INFO 打印监听端口（网络服务端口号展示） */
+    if (rc == 0) nl_log_info("HTTP/2 server started on port %d", server->port);
+    return rc;
 }
 
 void nl_http2_server_stop(nl_http2_server_t* server) {
