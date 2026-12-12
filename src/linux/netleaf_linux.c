@@ -2221,6 +2221,7 @@ typedef struct {
     int*     pr_fd_upstream;   // [idx] -> 上游 fd（0=未连接）
     int*     pr_route_idx;     // [idx] -> 该连接对应 route 在 server->routes 的下标
     void**   pr_route_ptr;     // [idx] -> 该连接命中的 route 指针（P5 热路径锁竞争优化：accept 时缓存，后续不再拿 s->mutex 遍历路由表）
+    char (*pr_peer_ip)[48];    // [idx] -> 客户端 IP 字符串（accept4 顺带取地址格式化，proxy XFF 免每请求 getpeername）
     uint8_t* pr_state;         // [idx] -> 状态位（bit0 方向 / bit3 EOF / bit7 活跃）
     char**   pr_hbuf;          // [idx] -> 每连接 8KB 首包缓冲
     char**   pr_acc;           // [idx] -> INFO 档访问日志行 "路径 方法"（活跃请求 malloc，flush 即 free）
@@ -3230,31 +3231,86 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
         return 0;
     }
 
-// P10: file 路由先打开 fd（sendfile 零拷贝），失败回 404 后关闭。
+    /* 第98轮：FILE 接内容缓存 —— stat（mtime+size 复合键，热 reload 判定保留）
+     * 后命中即用内存 buf：头+body 拼进 outbuf 一次 send 发完，每请求省
+     * open/fstat/close/sendfile 与 EPOLLOUT 挂摘共约 6 个系统调用。
+     * 未命中读盘安装（每文件仅一次）；body 与头 CL 不等（文件并发变更）或
+     * 大于 out_cap 的文件回退 sendfile 零拷贝。HEAD 不带 body，不 open。 */
     int ffd = -1;
+    int merged = 0;   /* 1=头+body 已拼进 outbuf，无需 open/流式 */
     if (plan.type == NL_PX_LOCAL_FILE) {
-        ffd = open(plan.file_path, O_RDONLY);
-        if (ffd < 0) {
-            const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
-            pr_acc_status(eng, idx,404);
-            return 0;
+        uint64_t key = 0;
+        long long fsz = 0;
+        nl_file_cache_t* fc = NULL;
+        if (nl_file_cache_stat(plan.file_path, &key, &fsz)) {
+            pthread_rwlock_rdlock(&eng->server->mutex);
+            nl_web_route_t* fr = nl_route_hash_lookup_simple(eng->server, path);
+            if (fr && fr->type == NL_ROUTE_TYPE_FILE && fr->fcache &&
+                nl_file_cache_hit(fr->fcache, key))
+                fc = fr->fcache;
+            pthread_rwlock_unlock(&eng->server->mutex);
+            if (!fc && !is_head && plan.file_size > 0 && fsz > 0 && fsz <= 10 * 1024 * 1024) {
+                /* 未命中：锁外读盘，回锁安装（route 期间可能被移除：重查命中才挂） */
+                size_t rlen = 0;
+                char* rbuf = nl_filesrv_read(plan.file_path, &rlen);
+                if (rbuf) {
+                    nl_file_cache_t* neu = NULL;
+                    pthread_rwlock_wrlock(&eng->server->mutex);
+                    nl_web_route_t* fr2 = nl_route_hash_lookup_simple(eng->server, path);
+                    if (fr2 && fr2->type == NL_ROUTE_TYPE_FILE)
+                        neu = nl_file_cache_install(&fr2->fcache, rbuf, rlen, key, fsz);
+                    pthread_rwlock_unlock(&eng->server->mutex);
+                    if (neu) fc = neu;   /* rc=1 归本函数，下文 release */
+                    else free(rbuf);     /* 路由移除/分配失败：回退 sendfile */
+                }
+                /* 读盘失败（文件已删）：fc 仍 NULL，回退 open 自然报 404 */
+            }
+        }
+        if (fc && !is_head && plan.file_size > 0 &&
+            fc->len == (size_t)plan.file_size &&
+            (size_t)plan.head_len + fc->len <= (size_t)out_cap) {
+            memcpy(out, plan.head, plan.head_len);
+            memcpy(out + plan.head_len, fc->buf, fc->len);
+            eng->pr_out_len[idx] = (int)((size_t)plan.head_len + fc->len);
+            merged = 1;
+            nl_file_cache_release(fc);
+        } else if (fc) {
+            nl_file_cache_release(fc);   /* CL 不一致/放不下：回退 sendfile，不持引用 */
+        }
+        if (!merged && !is_head) {
+            ffd = open(plan.file_path, O_RDONLY);
+            if (ffd < 0) {
+                const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
+                pr_acc_status(eng, idx,404);
+                return 0;
+            }
         }
     }
 
-    // 头拷进输出缓冲（调用方传入的 out 就是 pr_outbuf[idx]，只拷一次）
-    memcpy(out, plan.head, plan.head_len);
-    eng->pr_out_len[idx]      = (int)plan.head_len;
+    // 头拷进输出缓冲（调用方传入的 out 就是 pr_outbuf[idx]，只拷一次；
+    // merged 路径已在上方连 body 一并拷入，跳过）
+    if (!merged) {
+        memcpy(out, plan.head, plan.head_len);
+        eng->pr_out_len[idx]      = (int)plan.head_len;
+    }
     eng->pr_out_off[idx]      = 0;
     eng->pr_role[idx]         = PR_ROLE_LOCAL;
     eng->pr_phase[idx]        = PR_PHASE_SERVE_OUT;
     eng->pr_use_chunked[idx]  = 0;   // 公共层统一给出 Content-Length
 
     if (plan.type == NL_PX_LOCAL_FILE) {
-        eng->pr_body_src[idx]    = (void*)(intptr_t)ffd;   /* P10: 存 fd */
-        eng->pr_body_remain[idx] = is_head ? 0 : plan.file_size;
-        eng->pr_body_kind[idx]   = PR_BODY_SENDFILE;
-        eng->pr_body_offset[idx] = 0;                      /* sendfile 起始偏移 */
+        if (ffd >= 0) {
+            eng->pr_body_src[idx]    = (void*)(intptr_t)ffd;   /* P10: 存 fd */
+            eng->pr_body_remain[idx] = plan.file_size;
+            eng->pr_body_kind[idx]   = PR_BODY_SENDFILE;
+            eng->pr_body_offset[idx] = 0;                      /* sendfile 起始偏移 */
+        } else {
+            /* HEAD（不带 body）或缓存已拼 outbuf：无流式源 */
+            eng->pr_body_src[idx]    = NULL;
+            eng->pr_body_remain[idx] = 0;
+            eng->pr_body_kind[idx]   = PR_BODY_NONE;
+        }
     } else if (plan.type == NL_PX_LOCAL_CONTENT && plan.body && plan.body_len > 0 &&
                !is_head &&
                (size_t)plan.head_len + plan.body_len <= (size_t)out_cap) {
@@ -3631,14 +3687,11 @@ static int pr_build_upstream_http(nl_web_engine_t* eng, int idx,
 
     if (is_tcp) return nl_px_passthrough(out, out_cap, raw_hdrs, raw_hdrs_len);
 
-    // 真实客户端 IP（旧实现硬编码 X-Forwarded-For: 127.0.0.1）
+    // 真实客户端 IP（第98轮：accept4 已格式化存槽 pr_peer_ip，免每请求 getpeername）
     char peer_ip[48];
     peer_ip[0] = '\0';
-    struct sockaddr_storage pa;
-    socklen_t pa_len = sizeof(pa);
-    memset(&pa, 0, sizeof(pa));
-    if (getpeername(eng->pr_fd_client[idx], (struct sockaddr*)&pa, &pa_len) == 0)
-        (void)nl_px_sockaddr_ip((const struct sockaddr*)&pa, peer_ip, sizeof(peer_ip));
+    if (eng->pr_peer_ip && eng->pr_peer_ip[idx][0])
+        snprintf(peer_ip, sizeof(peer_ip), "%s", eng->pr_peer_ip[idx]);
     /* 第195轮：目录转发路径改写（nginx proxy_pass URI 拼接语义）；
      * up_uri 为空时 nl_px_dir_rewrite 原样拷贝，热路径开销仅为一次 strlen。 */
     char rpath[4096];
@@ -3675,7 +3728,11 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         /* 第211轮：accept4 一次拿到非阻塞 fd（省 accept+2×fcntl 共 3 次
          * 系统调用），并补关 Nagle —— legacy 路径第205轮已关，engine 此前
          * 漏设，小响应包与未发完的请求 ACK 粘连会引入约 40ms 延迟。 */
-        int cfd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK);
+        /* 第98轮：accept4 顺带返回客户端地址（不增加调用数），格式化存槽 ——
+         * proxy 构造 XFF 直接读槽位，免每请求 getpeername。 */
+        struct sockaddr_storage pss;
+        socklen_t psl = sizeof(pss);
+        int cfd = accept4(listen_fd, (struct sockaddr*)&pss, &psl, SOCK_NONBLOCK);
         if (cfd < 0) break;
         set_tcp_nodelay(cfd, 1);
         int idx = pr_alloc_slot(eng);
@@ -3686,6 +3743,10 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
             continue;
         }
         eng->pr_fd_client[idx] = cfd;
+        if (eng->pr_peer_ip) {
+            eng->pr_peer_ip[idx][0] = '\0';
+            (void)nl_px_sockaddr_ip((struct sockaddr*)&pss, eng->pr_peer_ip[idx], 48);
+        }
         eng->pr_state[idx] = PR_ST_ACTIVE;
         // 每连接独立 8KB 首包缓冲 + 8KB 上游请求构造缓冲（pr_up_buf 改为 proxy 路由按需分配，见 P5 内存控制）
         eng->pr_hbuf[idx]     = (char*)malloc(8193);  // +1：hbuf[*hlen]='\0' 终止符
@@ -4430,9 +4491,12 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (up_port <= 0) up_port = (r->protocol == NL_PROXY_HTTPS) ? 443 : 80;
         }
         int ufd = -1;
+        int from_pool = 0;
         // HTTPS 上游带 TLS 会话状态，不能复用裸 socket 池
-        if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS && eng->up_pool)
+        if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS && eng->up_pool) {
             ufd = (int)nl_px_pool_get(eng->up_pool, up_host, up_port, (int)r->protocol);
+            if (ufd >= 0) from_pool = 1;   /* 池取出的 fd 保持非阻塞不变式 */
+        }
         if (ufd < 0) ufd = nl_proxy_connect_upstream(r);
         if (ufd < 0) {
             send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
@@ -4449,8 +4513,12 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             else
                 eng->pr_up_key[idx][0] = '\0';
         }
-        int uf = fcntl(ufd, F_GETFL, 0);
-        fcntl(ufd, F_SETFL, uf | O_NONBLOCK);
+        /* 第98轮：池取出的 fd 本就是非阻塞（归还前设置的不变式），跳过重复
+         * GET+SET —— 每池化请求省 2 次 fcntl。新建 fd 仍需设非阻塞注册 epoll。 */
+        if (!from_pool) {
+            int uf = fcntl(ufd, F_GETFL, 0);
+            fcntl(ufd, F_SETFL, uf | O_NONBLOCK);
+        }
         eng->pr_route_idx[idx] = ridx;
         // 构造上游请求：TCP 透传 / HTTP 重组（输出到本连接独立缓冲）
         char* ubuf = eng->pr_hbuf_out[idx];
@@ -4477,17 +4545,27 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             return;
         }
         if (build_n > 0) {
-            // 临时切阻塞把整个上游请求（头 + 首包 body）一次发完：
-            // 非阻塞部分发送在本链路没有补发机制，会丢字节
-            int fl = fcntl(ufd, F_GETFL, 0);
-            if (fl >= 0) fcntl(ufd, F_SETFL, fl & ~O_NONBLOCK);
+            /* 第98轮：非阻塞直发（fd 已是阻塞新建/非阻塞池取两种之一）——首包
+             * ≤8KB 进空发送缓冲不会 EAGAIN，热路径省原"切阻塞发+恢复"3 次 fcntl；
+             * 仅 EAGAIN 时临时切阻塞补发剩余字节（补发机制与旧实现等价，不丢字节）。 */
             ssize_t off = 0;
+            int need_block = 0;
             while (off < build_n) {
                 ssize_t w = send(ufd, ubuf + off, (size_t)(build_n - off), MSG_NOSIGNAL);
-                if (w <= 0) break;
-                off += w;
+                if (w > 0) { off += w; continue; }
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) need_block = 1;
+                break;   /* 真错误（EPIPE 等）：交给后续 EOF/错误路径处理 */
             }
-            if (fl >= 0) fcntl(ufd, F_SETFL, fl | O_NONBLOCK);
+            if (need_block && off < build_n) {
+                int fl = fcntl(ufd, F_GETFL, 0);
+                if (fl >= 0) fcntl(ufd, F_SETFL, fl & ~O_NONBLOCK);
+                while (off < build_n) {
+                    ssize_t w = send(ufd, ubuf + off, (size_t)(build_n - off), MSG_NOSIGNAL);
+                    if (w <= 0) break;
+                    off += w;
+                }
+                if (fl >= 0) fcntl(ufd, F_SETFL, fl | O_NONBLOCK);
+            }
         }
         *hlen = 0;   // 首包（请求头 + 已到 body）已全部交给上游
         // 注册上游侧 EPOLLIN
@@ -4516,6 +4594,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_fd_upstream = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_route_idx = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_route_ptr = (void**)calloc((size_t)cap, sizeof(void*));   // P5: 缓存命中 route 指针，消除热路径锁竞争
+    eng->pr_peer_ip = (char(*)[48])calloc((size_t)cap, 48);          // 第98轮: accept4 顺带取的客户端 IP（proxy XFF 免每请求 getpeername）
     eng->pr_state = (uint8_t*)calloc((size_t)cap, 1);
     eng->pr_hbuf = (char**)calloc((size_t)cap, sizeof(char*));
     eng->pr_acc = (char**)calloc((size_t)cap, sizeof(char*));
@@ -4547,7 +4626,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
     eng->free_top = cap - 1;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
-        !eng->pr_route_ptr ||
+        !eng->pr_route_ptr || !eng->pr_peer_ip ||
         !eng->pr_state || !eng->pr_hbuf || !eng->pr_acc || !eng->pr_acc_st || !eng->pr_hbuf_out || !eng->pr_up_buf || !eng->pr_hdr_len ||
         !eng->pr_remain || !eng->free || !eng->pr_up || !eng->pr_up_key ||
         !eng->pr_role || !eng->pr_phase || !eng->pr_outbuf ||
@@ -5077,6 +5156,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->epfd = -1;
     free(eng->pr_fd_client);   free(eng->pr_fd_upstream);   free(eng->pr_route_idx);
     free(eng->pr_route_ptr);
+    free(eng->pr_peer_ip);
     free(eng->pr_state);       free(eng->pr_hbuf);          free(eng->pr_hbuf_out);
     free(eng->pr_acc);         free(eng->pr_acc_st);
     free(eng->pr_up_buf);
@@ -5095,6 +5175,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_fd_upstream = NULL;
     eng->pr_route_idx = NULL;
     eng->pr_route_ptr = NULL;
+    eng->pr_peer_ip = NULL;
     eng->pr_state = NULL;
     eng->pr_hbuf = NULL;
     eng->pr_acc = NULL;

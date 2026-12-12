@@ -2,6 +2,23 @@
 
 ## v3.1.0-12/11-6c（2026-12-11）
 
+### 热路径系统调用合并（strace 实证驱动：accept 顺带取地址 / proxy 首包非阻塞直发 / FILE 内容缓存单发）
+
+**背景**：strace -f -c 全路径实证（改前每请求）：JSON ka 已是 3 个（recv+send+日志 write，最优）；FILE ka 约 10 个（open+fstat+close+sendfile+epoll_ctl×2 等）；proxy 25+ 个（含 getpeername×1、fcntl×5、每请求 socket/connect/close）。按"能合并的合并，不能的记档"逐项处理。
+
+**三项合并**（Linux `netleaf_linux.c`，macOS/Windows 镜像见范围说明）：
+1. **accept 顺带取客户端地址（零成本）**：`accept4` 传 `sockaddr_storage` 出参（accept4 本身支持，不增加调用数），格式化存新槽位 `pr_peer_ip`；proxy 构造 XFF 改读槽位——**每请求省 1 个 getpeername**。
+2. **proxy 首包发送非阻塞化**：池取出 fd 跳过重复 GET+SET 设非阻塞（池归还不变式：fd 恒非阻塞）；发首包由"切阻塞发+发完恢复"3 次 fcntl 改为非阻塞直发，仅 EAGAIN 时降级切阻塞补发剩余（与旧实现补发语义等价）。新建 fd 每请求 5 个 fcntl → 2 个（注册 epoll 必需），池化 → 0 个。
+3. **引擎 FILE 路由接内容缓存（nl_file_cache）**：每请求 stat（mtime+size 复合键，热 reload 保留）→ 锁内 hit；miss 且非 HEAD、≤10MB 锁外读盘回锁安装（每文件一次）；命中且 `fc->len == plan.file_size`（防并发变更致 CL 与 body 不符）且头+body ≤ out_cap → 拼 outbuf 一次 send 发完，不 open；不满足回退 open+sendfile（大文件保持零拷贝）。**HEAD 不再 open**（不带 body）。
+
+**改后实证**：FILE 每请求核心调用 10 → 4（sendfile 0、文件 fd open/close 0、epoll_ctl 每请求 2 → 0，少一轮 EPOLLOUT 往返）；proxy fcntl 5 → 2、getpeername 1 → 0、epoll_ctl 4.6 → 2.1；JSON ka 保持 3。
+
+**性能**（run.py 服务端 CPU 口径，th=32）：**file ka 7.33µs/96.8k → 4.34µs/168.1k（CPU -41%、吞吐 +73%）**；engine1 ka 3.18 → 3.11µs 持平略优；engine1 close 10.70µs（与上节 10.38 同量级）；legacy 对照 2.41µs 未动。
+
+**不能合并的（记档）**：recv/send 方向分离；日志 write 与响应 send 跨 fd（writev 要求同 fd，内核无跨 fd 合并接口）；accept 循环尾 EAGAIN 试探（退出判定）；TCP_NODELAY 每 fd 必需（不从 listen 继承）；新建上游连接的 RCV/SNDTIMEO（超时保护，池化自动省）；close 上游的每请求 connect（连接不可复用，池对 keep-alive 上游生效——探测 poll 换掉 socket+connect+close+setsockopt×2 等约 9 个调用）；epoll_ctl ADD 与 close（内核语义，close 摘 epoll 已在第211轮省显式 DEL）；plan_build 内部 stat（公共层三平台+legacy 共用，改动影响面大于收益）。
+
+**验证**：构建 0 警告 0 错误、ctest 14/14；curl 实测 /small、/proxy/index.html（上游 python http.server）、FILE 均 200 内容一致；压测 ka/file err=0、proxy 6835×200。
+
 ### 访问日志两档化（INFO 紧凑结果行 / DEBUG 原始分发日志）+ 启动端口 INFO + 日志时间戳去时区换算
 
 **两档访问日志**（引擎路径，语义互斥）：
