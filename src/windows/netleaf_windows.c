@@ -3469,6 +3469,32 @@ int nl_web_set_response_header_filter(nl_web_server_t* s, const char* const* nam
     return 0;
 }
 
+/* 第100轮：legacy 本地路由（CONTENT/FILE/REDIRECT）宿主响应回调 + 发送统一
+ * 助手。CHANGELOG 87dfcab 声称 legacy 经 plan_build"一处覆盖全部本地路由
+ * 类型"，实际仅 DIR 分支进 plan_build——CONTENT 走静态分支、FILE 走缓存
+ * 分支、REDIRECT 直接拼头，三者原先都不触发回调。此处补齐：头先构造
+ * （回调按白名单过滤 headers 需要头在手），发送复用同一头经
+ * nl_filesrv_send_head_body 单次 writev 发出，零额外系统调用。
+ * body 可 NULL（REDIRECT 无 body）；FILE 内存可得故传 buf（契约：
+ * 流式 sendfile 场景才置 NULL）。 */
+static void legacy_send_with_cb(nl_web_server_t* server, SOCKET client,
+                                const char* path, const char* content_type,
+                                const char* body, size_t body_len,
+                                int req_ka, int local_type) {
+    char head[1024];
+    int hn = nl_filesrv_build_head(head, sizeof(head), content_type, body_len, req_ka);
+    if (hn <= 0) {
+        /* 头放不下/类型非法：回退原路径（内部 4096 缓冲 + 同款头格式） */
+        if (body) nl_filesrv_send_response_ka(client, content_type, body, body_len, req_ka);
+        return;
+    }
+    char rinfo[640];
+    snprintf(rinfo, sizeof(rinfo), "%s %s", path ? path : "?", pr_local_type_name(local_type));
+    pr_notify_host_response(server, path, head, (size_t)hn,
+                            body, body_len, "local", rinfo);
+    nl_filesrv_send_head_body(client, head, (size_t)hn, body, body_len);
+}
+
 static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
                                       ULONG_PTR compkey, DWORD bytes_trans, pr_iocp_ctx_t* ctx,
                                       int completion_ok, pr_defer_t* defer, int* ndefer,
@@ -5420,8 +5446,17 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 /* 第205轮：keepalive 按请求传入（持久连接请求不再被 close 头打断） */
                 int rn = nl_px_build_redirect_head(redirect_response, sizeof(redirect_response),
                                                    redirect_code, route->redirect_url, req_ka);
-                if (rn > 0 && send(client, redirect_response, rn, 0) <= 0)
-                    return 0;   /* 写失败：连接不可复用 */
+                if (rn > 0) {
+                    /* 第100轮：REDIRECT 补宿主响应回调（无 body，headers 即
+                     * Location 头块），随后写发送——回调不改变线上字节。 */
+                    char rinfo[640];
+                    snprintf(rinfo, sizeof(rinfo), "%s %s", path,
+                             pr_local_type_name(NL_PX_LOCAL_REDIRECT));
+                    pr_notify_host_response(server, path, redirect_response, (size_t)rn,
+                                            NULL, 0, "local", rinfo);
+                    if (send(client, redirect_response, rn, 0) <= 0)
+                        return 0;   /* 写失败：连接不可复用 */
+                }
                 return req_ka;
             }
             else if (route->type == NL_ROUTE_TYPE_FILE) {
@@ -5450,7 +5485,9 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 nl_file_cache_t* fc = route->fcache;
                 if (nl_file_cache_hit(fc, key)) {
                     LeaveCriticalSection(&server->mutex);
-                    nl_filesrv_send_response_ka(client, fct, fc->buf, fc->len, req_ka);
+                    /* 第100轮：FILE 缓存命中发送点补宿主响应回调 */
+                    legacy_send_with_cb(server, client, path, fct,
+                                        fc->buf, fc->len, req_ka, NL_PX_LOCAL_FILE);
                     nl_file_cache_release(fc);
                     return req_ka;
                 }
@@ -5473,11 +5510,15 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 LeaveCriticalSection(&server->mutex);
 
                 if (neu) {
-                    nl_filesrv_send_response_ka(client, fct, neu->buf, neu->len, req_ka);
+                    /* 第100轮：FILE 安装成功发送点补宿主响应回调 */
+                    legacy_send_with_cb(server, client, path, fct,
+                                        neu->buf, neu->len, req_ka, NL_PX_LOCAL_FILE);
                     nl_file_cache_release(neu);
                 } else {
-                    /* 路由已移除或缓存对象分配失败：直接发送并释放，不缓存 */
-                    nl_filesrv_send_response_ka(client, fct, rbuf, rlen, req_ka);
+                    /* 路由已移除或缓存对象分配失败：直接发送并释放，不缓存。
+                     * 第100轮：该直接发送点同样补宿主响应回调 */
+                    legacy_send_with_cb(server, client, path, fct,
+                                        rbuf, rlen, req_ka, NL_PX_LOCAL_FILE);
                     free(rbuf);
                 }
                 return req_ka;
@@ -5713,22 +5754,37 @@ static int nl_handle_request_once(nl_web_server_t* server, SOCKET client,
                 }
                 // Static content（Connection 头按请求 keepalive 生成）
                 LeaveCriticalSection(&server->mutex);
+                /* 第100轮：CONTENT 补宿主响应回调（经 legacy_send_with_cb，
+                 * 头先构造供回调过滤、发送复用同头单次 writev）。
+                 * content 为 NULL（add_web_route malloc 失败）属异常：直接
+                 * 报 500，不发空 CL=0 响应（HEAD 分支同样先判）。 */
+                if (!route->content) {
+                    send_http_error(client, 500, "Internal Server Error");
+                    return 0;
+                }
                 // P12: HEAD 只发头不发体（RFC 7231），Content-Length 与 GET 一致
                 if (strcmp(method, "HEAD") == 0) {
                     char hdr[512];
-                    int hdr_len = snprintf(hdr, sizeof(hdr),
-                        "HTTP/1.1 200 OK\r\n"
-                        "Content-Type: %s\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Connection: %s\r\n"
-                        "\r\n",
-                        route->content_type, route->content_size,
-                        req_ka ? "keep-alive" : "close");
+                    int hdr_len = nl_filesrv_build_head(hdr, sizeof(hdr),
+                                                        route->content_type,
+                                                        route->content_size, req_ka);
+                    if (hdr_len <= 0) {
+                        send_http_error(client, 500, "Internal Server Error");
+                        return 0;
+                    }
+                    /* 第100轮：HEAD 与 GET 同语义触发回调（响应无 body，
+                     * data=NULL、data_len=0；头与 GET 完全一致供过滤） */
+                    char rinfo[640];
+                    snprintf(rinfo, sizeof(rinfo), "%s %s", path,
+                             pr_local_type_name(NL_PX_LOCAL_CONTENT));
+                    pr_notify_host_response(server, path, hdr, (size_t)hdr_len,
+                                            NULL, 0, "local", rinfo);
                     if (send(client, hdr, hdr_len, 0) <= 0)
                         return 0;   /* 写失败：连接不可复用 */
                 } else {
-                    nl_filesrv_send_response_ka(client, route->content_type,
-                                                route->content, route->content_size, req_ka);
+                    legacy_send_with_cb(server, client, path, route->content_type,
+                                        route->content, route->content_size,
+                                        req_ka, NL_PX_LOCAL_CONTENT);
                 }
                 return req_ka;
             }

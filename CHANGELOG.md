@@ -13,7 +13,9 @@
 
 共享层新增 `nl_filesrv_build_head`（200 头构造，`send_response_ka` 复用去重）与 `nl_filesrv_send_head_body`（头+body 一次 writev/WSASend）。
 
-**验证**（legacy 池 + 三分支路由 + `nl_web_set_host_response_cb`）：CONTENT → `route="/api CONTENT"`、headers 90B、data=JSON 16B；REDIRECT → `route="/r REDIRECT"`、302 头含 Location、data_len=0；FILE → `route="/f FILE"`、data=文件内容 22B；三者线上响应字节不变（单头+body，第99轮修复未回归）。构建 0 警告 0 错误、ctest 14/14。macOS/Windows 镜像见三平台段落。
+**验证**（legacy 池 + 三分支路由 + `nl_web_set_host_response_cb`）：CONTENT → `route="/api CONTENT"`、headers 90B、data=JSON 16B；REDIRECT → `route="/r REDIRECT"`、302 头含 Location、data_len=0；FILE → `route="/f FILE"`、data=文件内容 22B；三者线上响应字节不变（单头+body，第99轮修复未回归）。构建 0 警告 0 错误、ctest 14/14。
+
+**三平台**：macOS/Windows 在各自 `nl_handle_request_once` 镜像同一助手与三分支接线（锁原语 pthread_mutex / CriticalSection、写接口 write / send 按平台原样），`legacy_send_with_cb` 三平台各 6 处（1 定义 + CONTENT + FILE×3）；Windows 独有 P12 HEAD 分支（手动拼头只发头）一并接入回调——头改用 `nl_filesrv_build_head` 构造（格式与原 snprintf 逐字节一致）、`data=NULL, data_len=0`（HEAD 无 body），content NULL 的 500 判定覆盖 HEAD 与 GET 两路。验证：mingw `-fsyntax-only` error 0、三平台括号平衡 OK、`nl_filesrv_send_response_ka` 残留调用点三平台各仅 1 处（helper 内回退路径）。
 
 ### 修复：legacy web 池 CONTENT/FILE 路由每个请求发两个相同响应头、body 丢失（第99轮）
 
