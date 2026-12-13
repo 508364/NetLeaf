@@ -44,6 +44,22 @@ int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
                                 const char* content, size_t len,
                                 int keepalive);
 
+/*
+ * 构造 200 响应头（Content-Type / Content-Length / Connection）写入 buf，
+ * 返回头字节数；参数非法或放不下返回 -1。
+ * 第100轮：legacy 各本地路由（CONTENT/FILE）在触发宿主响应回调前需要
+ * 拿到响应头（回调按白名单过滤 headers），发送复用同一头不重复构造。
+ */
+int nl_filesrv_build_head(char* buf, size_t cap, const char* content_type,
+                          size_t len, int keepalive);
+
+/*
+ * 头+body 一次系统调用发出（writev / WSASend，见 nlfs_write_full）。
+ * body 可 NULL（等价 body_len=0，只发头）。恒无返回值。
+ */
+void nl_filesrv_send_head_body(intptr_t fd, const char* head, size_t head_len,
+                               const char* body, size_t body_len);
+
 /* 发送错误页（HTML，Content-Length 与三平台旧实现保持一致）。恒返回 0。 */
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);
 
