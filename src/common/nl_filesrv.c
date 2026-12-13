@@ -334,21 +334,37 @@ int nl_filesrv_send_response(intptr_t fd, const char* content_type,
     return nl_filesrv_send_response_ka(fd, content_type, content, len, 0);
 }
 
+int nl_filesrv_build_head(char* buf, size_t cap, const char* content_type,
+                          size_t len, int keepalive) {
+    if (!buf || cap == 0 || !content_type) return -1;
+    int n = snprintf(buf, cap,
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: %s\r\n"
+                     "\r\n",
+                     content_type, len,
+                     keepalive ? "keep-alive" : "close");
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+void nl_filesrv_send_head_body(intptr_t fd, const char* head, size_t head_len,
+                               const char* body, size_t body_len) {
+    if (!head || head_len == 0) return;
+    if (!body) body_len = 0;   /* NULL body 等价空 body：只发头，不越界读 "" */
+    nlfs_write_full(fd, head, head_len, body ? body : "", body_len);
+}
+
 int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,
                                 const char* content, size_t len,
                                 int keepalive) {
     if (!content_type || !content) return 0;
 
     char header[4096];
-    int header_len = snprintf(header, sizeof(header),
-                              "HTTP/1.1 200 OK\r\n"
-                              "Content-Type: %s\r\n"
-                              "Content-Length: %zu\r\n"
-                              "Connection: %s\r\n"
-                              "\r\n",
-                              content_type, len,
-                              keepalive ? "keep-alive" : "close");
-    if (header_len < 0 || (size_t)header_len >= sizeof(header)) return 0;
+    int header_len = nl_filesrv_build_head(header, sizeof(header),
+                                           content_type, len, keepalive);
+    if (header_len < 0) return 0;
 
     return nlfs_write_full(fd, header, (size_t)header_len,
                            len > 0 ? content : "", len);

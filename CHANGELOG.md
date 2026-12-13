@@ -2,6 +2,19 @@
 
 ## v3.1.0-12/11-6c（2026-12-11）
 
+### 修复：legacy 本地路由补宿主响应回调（CONTENT/FILE/REDIRECT，第100轮）
+
+**症状**：legacy 模式（web 引擎 legacy 池，`nl_handle_request_once`）下 `nl_web_add_route` 注册的 CONTENT 路由**不触发宿主响应回调**（`nl_web_set_host_response_cb`）。本版本前文（宿主响应回调小节，87dfcab）声称"legacy local（plan_build 后写头前）——CONTENT/FILE/REDIRECT/DIR 统一经 `nl_px_local_plan_build`，一处覆盖全部本地路由类型"，**与实现不符**：实际仅 DIR 分支进 plan_build（含回调），CONTENT 走静态分支直接 `send_response_ka`、FILE 走缓存分支、REDIRECT 直接拼头写 socket——三者均无回调。
+
+**修复**（`src/linux/netleaf_linux.c`）：新增 legacy 统一助手 `legacy_send_with_cb`——头经共享层新 API `nl_filesrv_build_head` 构造（回调按白名单过滤 headers 需要头在手），触发 `pr_notify_host_response` 后用 `nl_filesrv_send_head_body` 复用同一头单次 writev 发出（零额外系统调用）。三分支接线：
+- **CONTENT**：else 静态分支改调助手；`route->content` 为 NULL（add_web_route malloc 失败）**直接报 500**（不发空 CL=0 响应）。
+- **FILE**：缓存命中/安装成功/直接发送全部发送点改调助手；FILE 内存可得，按契约 data 传缓冲（仅流式 sendfile 才 NULL）。
+- **REDIRECT**：`nl_px_build_redirect_head` 后、write 前补回调（data=NULL、data_len=0），发送字节不变。
+
+共享层新增 `nl_filesrv_build_head`（200 头构造，`send_response_ka` 复用去重）与 `nl_filesrv_send_head_body`（头+body 一次 writev/WSASend）。
+
+**验证**（legacy 池 + 三分支路由 + `nl_web_set_host_response_cb`）：CONTENT → `route="/api CONTENT"`、headers 90B、data=JSON 16B；REDIRECT → `route="/r REDIRECT"`、302 头含 Location、data_len=0；FILE → `route="/f FILE"`、data=文件内容 22B；三者线上响应字节不变（单头+body，第99轮修复未回归）。构建 0 警告 0 错误、ctest 14/14。macOS/Windows 镜像见三平台段落。
+
 ### 修复：legacy web 池 CONTENT/FILE 路由每个请求发两个相同响应头、body 丢失（第99轮）
 
 **症状**（wrk2/h1load 压测 legacy 模式 `/api` 复现）：每个请求收到**两份完全相同的响应头、body 从不出现**；Content-Length 声明的 body 字节落在第二份头之后，wrk2 不校验 body 内容故 err=0 一直未暴露。
