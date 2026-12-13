@@ -2,6 +2,16 @@
 
 ## v3.1.0-12/11-6c（2026-12-11）
 
+### 修复：legacy web 池 CONTENT/FILE 路由每个请求发两个相同响应头、body 丢失（第99轮）
+
+**症状**（wrk2/h1load 压测 legacy 模式 `/api` 复现）：每个请求收到**两份完全相同的响应头、body 从不出现**；Content-Length 声明的 body 字节落在第二份头之后，wrk2 不校验 body 内容故 err=0 一直未暴露。
+
+**根因**（strace writev 实证）：共享层 `nlfs_write_full`（头+body 一次 writev 的发送助手，legacy web 池 CONTENT/FILE 路由经 `nl_filesrv_send_response_ka` 走此路径）跨段推进时把**单个局部 `struct iovec cur` 的地址当数组首**传 `writev(&cur, n-idx)`——`&cur` 之后的栈内存并不是 `iov[idx+1]`，第二段发的是野指针内容（本例栈布局下恰好是头缓冲的副本）→ 发出"头+头"、content 段丢失。Windows 版 `WSASend(&cur, n-idx, ...)` 同构同病。属未定义行为，栈布局随编译/优化变化，此前"碰巧正确"的布局在近期构建后翻转暴露。
+
+**修复**（`src/common/nl_filesrv.c`，POSIX/Windows 两分支同构）：发送段改为构造**从 idx 起的临时段数组**（首段带 off 偏移，`m` 段数），`writev(fd, tmp, m)` / `WSASend(fd, tmp, m, ...)`；跨段推进逻辑不变。
+
+**验证**：legacy web 池（`nl_web_force_legacy_pool(1)`）CONTENT `/api` 单请求 = 单头+body、同连接串行双请求各自完整、`Connection: keep-alive/close` 按请求正确；legacy FILE 路由单头+文件内容完整；构建 0 警告 0 错误、ctest **14/14**。裸 nl_server（L634/L795 单发路径）与 REST 分发不经 write_full，复现确认原本正常、未受影响。
+
 ### 热路径系统调用合并（strace 实证驱动：accept 顺带取地址 / proxy 首包非阻塞直发 / FILE 内容缓存单发）
 
 **背景**：strace -f -c 全路径实证（改前每请求）：JSON ka 已是 3 个（recv+send+日志 write，最优）；FILE ka 约 10 个（open+fstat+close+sendfile+epoll_ctl×2 等）；proxy 25+ 个（含 getpeername×1、fcntl×5、每请求 socket/connect/close）。按"能合并的合并，不能的记档"逐项处理。

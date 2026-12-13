@@ -49,11 +49,19 @@ static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
     if (n == 0) return 0;
     u_long idx = 0, off = 0;
     while (idx < n) {
-        WSABUF cur;
-        cur.buf = bufs[idx].buf + off;
-        cur.len = bufs[idx].len - off;
+        /* 第99轮修复：不能把 &cur（单个局部 WSABUF）当数组首传 n-idx 段——
+         * 其后栈内存并不是 bufs[idx+1]，会发出野指针段（实测：两份响应头
+         * 发出、content 丢失）。构造从 idx 起的临时段数组（首段带 off 偏移）。 */
+        WSABUF tmp[2];
+        u_long m = 0;
+        for (u_long i = idx; i < n && m < 2; i++) {
+            u_long o = (i == idx) ? off : 0;
+            tmp[m].buf = bufs[i].buf + o;
+            tmp[m].len = bufs[i].len - o;
+            m++;
+        }
         DWORD sent = 0, flags = 0;
-        int r = WSASend(NLFS_SOCK(fd), &cur, n - idx, &sent, flags, NULL, NULL);
+        int r = WSASend(NLFS_SOCK(fd), tmp, m, &sent, flags, NULL, NULL);
         if (r == SOCKET_ERROR) {
             if (WSAGetLastError() == WSAEINTR) continue;
             return 0;
@@ -77,10 +85,18 @@ static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
     int idx = 0;
     size_t off = 0;
     while (idx < n) {
-        struct iovec cur;
-        cur.iov_base = (char*)iov[idx].iov_base + off;
-        cur.iov_len = iov[idx].iov_len - off;
-        ssize_t w = writev(NLFS_SOCK(fd), &cur, n - idx);
+        /* 第99轮修复：不能把 &cur（单个局部 iovec）当数组首传 n-idx 段——
+         * 其后栈内存并不是 iov[idx+1]，会发出野指针段（实测：两份响应头
+         * 发出、content 丢失）。构造从 idx 起的临时段数组（首段带 off 偏移）。 */
+        struct iovec tmp[2];
+        int m = 0;
+        for (int i = idx; i < n && m < 2; i++) {
+            size_t o = (i == idx) ? off : 0;
+            tmp[m].iov_base = (char*)iov[i].iov_base + o;
+            tmp[m].iov_len = iov[i].iov_len - o;
+            m++;
+        }
+        ssize_t w = writev(NLFS_SOCK(fd), tmp, m);
         if (w < 0) {
             if (errno == EINTR) continue;
             return 0;
