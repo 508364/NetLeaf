@@ -5701,13 +5701,15 @@ static int nl_handle_request_once(nl_web_server_t* server, int client,
                 // Static content（Connection 头按请求 keepalive 生成）
                 pthread_rwlock_unlock(&server->mutex);
                 /* 第100轮：CONTENT 补宿主响应回调（经 legacy_send_with_cb，
-                 * 头先构造供回调过滤、发送复用同头单次 writev）。content 为
-                 * NULL（add_web_route malloc 失败）时按空 body 处理，响应
-                 * CL=0 头（原路径 send_response_ka 判 NULL 静默不发，客户端
-                 * 只能挂到超时——空响应更合理）。 */
+                 * 头先构造供回调过滤、发送复用同头单次 writev）。
+                 * content 为 NULL（add_web_route malloc 失败）属异常：直接
+                 * 报 500，不发空 CL=0 响应。 */
+                if (!route->content) {
+                    send_http_error(client, 500, "Internal Server Error");
+                    return 0;
+                }
                 legacy_send_with_cb(server, client, path, route->content_type,
-                                    route->content,
-                                    route->content ? route->content_size : 0,
+                                    route->content, route->content_size,
                                     req_ka, NL_PX_LOCAL_CONTENT);
                 return req_ka;
             }
