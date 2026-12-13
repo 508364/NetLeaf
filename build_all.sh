@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+
 # ============================================================
 # NetLeaf - Linux build script
 #
@@ -13,7 +13,7 @@
 # ============================================================
 set -uo pipefail
 
-VERSION="3.1.0"
+VERSION="3.1.0-6c"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 RELEASES_DIR="${SCRIPT_DIR}/releases"

@@ -15,7 +15,7 @@ REM   4) common install directories
 REM ============================================================
 
 setlocal enabledelayedexpansion
-set "VERSION=3.1.0"
+set "VERSION=3.1.0-6c"
 set "SRC_DIR=%~dp0"
 set "SRC_DIR=%SRC_DIR:~0,-1%"
 
