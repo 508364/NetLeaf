@@ -4,33 +4,55 @@
 
 ## 待办
 
-### auto 模式扩容信号失效：长连接负载下新实例空转（压测 auto 比 fixed1 慢 15%）
+### auto 模式扩容：阶段一改扩容信号 + 阶段二 fd 转移连接迁移
 
-**状态**：已定位根因、已确认收益方案，待实现（2026-12-14，第102轮）。
+**状态**：已定位根因、步骤已记录，**待实现**（2026-12-14，第102轮）。本轮只记录"干什么、改哪里、怎么改"，未改源码。
 
 **症状**（用户压测，load-start 0.22 极干净背景，21 轮全 err=0，steal/iowait=0）：
 
 ```
 legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
-（auto 线程数 4 = 2 引擎 + scaler + main；fixed1 线程数 2；auto RSS 2884k vs fixed1 1884k）
+（auto 线程 4 = 2 引擎 + scaler + main；fixed1 线程 2；auto RSS 2884k vs fixed1 1884k）
 ```
 
 **根因**（本机复现三组证据闭环）：
 
-1. `SO_REUSEPORT` 只对**新建立的连接**做 hash 分发，扩容**无法迁移已 accept 的 keep-alive 长连接**。scaler 的扩容信号却是 `total >= live * NL_ENGINE_SCALE_UP_PER_CONN`（**活跃连接数**）——ka 场景连接一建立即触发扩容，而全部长连接早已落在老实例上，**新实例永远接不到活**。
-2. 实测：128 连接 keep-alive 压测，扩容到 2 实例后 **365,481 条请求全部由旧实例处理，新实例 0 条**（fixed2 同场景均匀 205,940/201,084）；auto qps 45.7k ≈ engine1 45.7k，低于 fixed2 的 50.9k——扩容没换来任何分摊收益。
-3. 反证：扩容后新建 8 个短连接，**3 个分到新实例**——REUSEPORT 绑定与分发正常，问题不在 socket 层，在"连接不迁移 × 扩容信号用活跃连接数"的组合上。
-4. 连带影响：scaler 按活跃连接数持续判定高负载 → 在上限内反复扩（engine_max=min(核数,32)），压测/生产每轮都在吃扩容动作（开 listen socket + pthread_create + 新实例大数组 calloc）与空转线程的 RSS、调度开销；轮间缩容后下一轮再扩，抖动重复发生。
+1. `SO_REUSEPORT` 只对**新建连接** hash 分发，扩容**无法迁移已 accept 的 keep-alive 长连接**；scaler 扩容信号却是 `total >= live * NL_ENGINE_SCALE_UP_PER_CONN`（**活跃连接数**）——ka 场景连接一建立即触发扩容，全部长连接早已落在老实例，**新实例永远接不到活**。
+2. 实测：128 连接 ka 压测扩到 2 实例后 **365,481 条请求全部旧实例、新实例 0 条**（fixed2 同场景 205,940/201,084 均匀）；auto qps 45.7k ≈ engine1 45.7k < fixed2 50.9k——扩容零收益。
+3. 反证：扩容后新建 8 个短连接 **3 个分到新实例**——REUSEPORT 绑定与分发正常，问题在"连接不迁移 × 信号用活跃连接数"。
+4. 连带：scaler 按活跃数持续判高负载 → 上限内反复扩（`engine_max=min(核数,32)`）→ 每轮吃扩容动作（开 listen socket + pthread_create + 新实例大数组 calloc）与空转线程 RSS/调度开销；轮间缩容下一轮再扩，抖动重复。
 
-**方案**（确认有较大收益后实现）：把扩容信号从"活跃连接数"改为**新连接到达速率**（引擎 accept 累计计数，scaler 每 100ms 采样 diff）：
+---
 
-- ka 长连接稳态：新连接速率 ≈ 0 → **不扩容** → auto 行为收敛到 fixed1（用户口径 89k → ≈104.6k，**+18%**），消除空转实例（RSS 2884k → 1884k、线程 4 → 2）与每轮扩缩动作；
-- 短连接高翻转场景：accept 速率高 → 正常扩容，且新实例确实能分到新连接（短连接 3/8 实测可分到）→ 保留 auto 对该场景的收益；
-- `overload`（ring 满背压）信号保留——背压是单实例容量的真实信号，扩容后新 listen 能吸收**之后**的新连接。
+#### 阶段一：改扩容信号（小改，先消除 ~15% 劣化；不依赖迁移）
 
-**验证口径**：复用本机压测（`/tmp/autobench_server` + `/tmp/cclient`，fixed1/fixed2/auto 三档对照 + 按 tid 统计各实例处理量）；用户环境 wrk2 复测 auto 应回到 fixed1 水平。
+1. **加 accept 计数**——`src/linux/netleaf_linux.c`：`nl_web_engine_t`（struct 止于 L2270）加 `int64_t accept_total;`；`pr_engine_accept_all`（L3685）内 `accept4` 成功返回处（L3705 后）`__atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);`（scaler 跨线程读，原子）。
+2. **换扩容信号**——`nl_web_engine_scaler`（L6090）每 100ms 采样各实例 `accept_total` 与上轮差值 → 换算"新连接数/秒"；扩容条件 `over > 0 || total >= live * NL_ENGINE_SCALE_UP_PER_CONN` 改为 `over > 0 || new_conn_rate >= 阈值`：
+   - `overload`（ring 满背压）**保留**——单实例容量的真实信号，扩容后新 listen 能吸收之后的新连接；
+   - **删除活跃连接数扩容信号**（对 ka 负载无效且正是空转根源）；阶段二迁移落地后再评估是否恢复该信号（届时扩容+迁移能吃下活跃连接）。
+3. **阈值参数**——新宏 `NL_ENGINE_SCALE_UP_NEWCONN_PER_S`（建议初值 16/s × live，与旧 PER_CONN 同量级；**具体值压测校准**）。
+4. **缩容信号不动**——`total <= live * 2` 连续 10s 判空闲用活跃数是合理的，保持。
+5. **镜像**——macOS/Windows 各自 scaler 与 accept 处同构改动。
+6. **验证**：ka 稳态 auto 不再扩（线程 2、RSS ≈ fixed1、qps ≈ fixed1 即 +18%）；短连接高翻转仍触发扩容；ring 满 overload 仍触发；ctest 14/14。
 
-**范围**：`src/linux/netleaf_linux.c`（scaler 信号、引擎 accept 计数）；macOS/Windows 镜像同步。
+#### 阶段二：fd 转移连接迁移（大改，把 auto 上限从 fixed1 提到多实例分摊）
+
+> 内核无"已 established socket 在线迁移"API（REUSEPORT/BPF 只管新连接、TCP_REPAIR 是 CRIU 冻结用），只能用户态做：A 引擎摘 epoll → 状态导出 → 交接 → B 引擎挂 epoll 导入。
+
+1. **槽位状态导出/导入**——`src/linux/netleaf_linux.c`（引擎 struct 平台私有，首版平台内实现）：新增 `pr_slot_export(eng, idx, blob)` / `pr_slot_import(eng, idx, blob)`。字段清单与 `pr_engine_accept_all` 初始化段（L3715-3740）**逐字段同源对照**，并补 dispatch 侧持有的状态：`pr_outbuf/pr_out_len/pr_out_off`、`pr_acc/pr_acc_st`、`pr_up`（upstream framing）、`pr_req_drain`、`pr_last_active_ms`、`pr_peer_ip`、`pr_route_idx/pr_route_ptr`。**漏字段 = 状态错乱，是首版主风险**。
+2. **路由指针复核**——`pr_route_ptr[idx]` 缓存 `nl_web_route_t*`（L3783 使用）：实现前确认路由表为 server 级共享（`nl_web_add_route` 写 server），跨实例可直用该指针；若为实例私有，导出时改为新实例重查。
+3. **fd 摘挂与交接队列**——A 线程 `EPOLL_CTL_DEL(eng->epfd, fd)` → 状态 blob 入目标引擎的 **MPSC 交接队列**（每引擎一条 + `eventfd` 唤醒；B 的 epoll 已有 wake_pipe 监听模式可套用，L4630）→ B 线程 `pr_alloc_slot`（L2677）分配槽、`EPOLL_CTL_ADD`、`pr_slot_import`；随后 A 侧 `pr_free_slot`（L2722）释放原槽，`count` 原子从 A 减、B 加。**迁移后 A 不得再持有该 fd 任何状态**（防 double-free/串槽）。
+4. **迁移时机**——scaler 扩容成功后通知源实例；源实例在**事件循环安全点**（本轮 events 处理完）扫描**空闲槽位**批量导出。空闲判定：`pr_phase == PR_PHASE_READ_REQ` 且 `pr_out_len == pr_out_off`（无 in-flight 响应）且无上游在途。
+5. **首版边界**——只迁空闲 **LOCAL** 连接；proxy 在途不迁，空闲 proxy 连接迁移时**丢弃 `up_pool` 条目**（上游池单线程私有，L4620；B 首次转发重新建连，空闲连接无损）；WS 升级中 / TLS 隧道（绑 wake_pipe 与隧道线程）**不迁**。
+6. **每轮迁移量**——建议 `min(空闲数, 两实例 count 差 / 2)`，**初值压测校准**。
+7. **缩容对称（可选，首版不做）**——retire 排空维持现状（等连接自然关闭）；后续可先迁走空闲连接加速退役。
+8. **平台范围**——Linux 先行、macOS 镜像（同 epoll 结构）；**Windows 引擎为 IOCP，迁移模型不同，首版不做，单独评估**。
+9. **验证**：
+   - 功能：ka 压测中同一连接迁移后**后续请求由新实例 tid 处理**（日志 tid 切换）、客户端不断线、err=0、响应无错乱；
+   - 回归：proxy 混合 40 路并发（第97轮错配用例）、ctest 14/14；
+   - 性能：auto（阶段一+二）对 fixed1/fixed2——**auto 应 ≥ fixed2**（本机 fixed2 比 engine1 +11%、fixed4 +20%）；用户环境 wrk2 复测 auto 应回到并超过 fixed1（阶段一 +18%、阶段二按多实例分摊再涨）。
+
+**依赖与顺序**：阶段一独立可先上（立即消除劣化）；阶段二依赖阶段一的 accept 计数（复用 `accept_total` 观测迁移效果），两阶段可分次提交。改动集中在 `src/linux/netleaf_linux.c`（scaler L6090、pr_engine_accept_all L3685、nl_web_engine_t 止 L2270、新增 export/import/交接队列），macOS/Windows 镜像，共享层不动。
 
 ## 已关闭
 
