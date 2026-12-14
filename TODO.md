@@ -52,6 +52,24 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
    - 回归：proxy 混合 40 路并发（第97轮错配用例）、ctest 14/14；
    - 性能：auto（阶段一+二）对 fixed1/fixed2——**auto 应 ≥ fixed2**（本机 fixed2 比 engine1 +11%、fixed4 +20%）；用户环境 wrk2 复测 auto 应回到并超过 fixed1（阶段一 +18%、阶段二按多实例分摊再涨）。
 
+#### 备选架构：双进程 + SCM_RIGHTS fd 复制（原型已验证，崩溃隔离驱动）
+
+> 与阶段二取舍：纯性能目标（auto 分摊）选阶段二线程内转移（更简单、部署形态不变）；**要崩溃隔离**（一个引擎实例崩溃不带走整个进程——线程方案同生共死）才选本方案。迁移机制本身两方案等价（fd 都无状态、状态 blob 都要自己序列化）。
+
+**原型**（机制验证，已通过；代码在 `prototype/scm-migration/`，不改产品源码）：
+
+- `scm_mig.c`：父进程 A echo 服务 → 处理 45 条后 `sendmsg(SCM_RIGHTS)` 把 2 个连接 fd 与状态 blob（`conn[0] seq=42 slot=0`）同包发给子进程 B → A `close`（引用计数减一，不发 FIN）→ B `recvmsg` 取 fd 挂自己的 epoll 完全接管；
+- `client.py`：验证结果 **ok=272 fail=0**——连接全程无中断、无超时、无错配，B 接管 227 条。
+- 结论：**SCM_RIGHTS 复制 fd 可行且干净**（同 file description 引用计数、TCP 序号窗口自然延续）；**fd 是无状态的壳**——30+ 槽位字段仍需序列化随包传递（与阶段二 export/import 工作量相同）。
+
+**若实施，硬约束与步骤**：
+
+1. **必须启动时 fork，不能运行中 fork**——运行中的 server 已有引擎/scaler 多线程，多线程进程 `fork()` 只复制调用线程，其他线程持有的锁永久悬空（死锁坑）；启动期单线程 fork 无此问题（`pthread_atfork` 亦可作辅助）。
+2. **必须同程序 fork，不能两进程独立启动**——路由表可同步注册，但**回调函数指针与 user_data 跨进程无效**；fork 模型下地址空间 COW 复制，回调天然可用。
+3. **库形态部署变更**：NetLeaf 是链接进用户程序的库，双进程意味着父子职责划分、用户接受 fork、日志文件句柄 fork 后共享（两进程写同一 log 文件需 O_APPEND 或独立 fd 处理）。
+4. 状态序列化、空闲时机、边界限制（只迁空闲 LOCAL、丢上游池条目、WS/隧道不迁）**与阶段二完全相同**，直接复用其 export/import 设计。
+5. 增量收益：**崩溃隔离**（引擎实例崩溃重启即恢复，不带走整个服务）；代价：IPC 序列化比线程内 memcpy 略贵（低频迁移可接受）、进程监督/恢复逻辑。
+
 **依赖与顺序**：阶段一独立可先上（立即消除劣化）；阶段二依赖阶段一的 accept 计数（复用 `accept_total` 观测迁移效果），两阶段可分次提交。改动集中在 `src/linux/netleaf_linux.c`（scaler L6090、pr_engine_accept_all L3685、nl_web_engine_t 止 L2270、新增 export/import/交接队列），macOS/Windows 镜像，共享层不动。
 
 ## 已关闭
