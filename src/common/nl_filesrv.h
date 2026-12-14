@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "netleaf.h"           /* nl_host_response_cb / nl_host_response_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +60,37 @@ int nl_filesrv_build_head(char* buf, size_t cap, const char* content_type,
  */
 void nl_filesrv_send_head_body(intptr_t fd, const char* head, size_t head_len,
                                const char* body, size_t body_len);
+
+/* ---------------- 第101轮去重：宿主响应回调链共享实现 ----------------
+ * 原 pr_filter_hdr_block / pr_notify_host_response / pr_local_type_name /
+ * legacy_send_with_cb 四函数在三平台文件逐字节重复（md5 一致），现整体
+ * 下沉此处；平台侧仅留取 nl_web_server 字段的薄壳（回调上下文经
+ * nl_filesrv_notify_ctx_t 传入，因 struct 定义是平台私有的）。 */
+
+typedef struct {
+    nl_host_response_cb cb;      /* 未注册为 NULL（推送直接返回） */
+    void* user;
+    char* const* filter;         /* 白名单头名（小写存储），filter_n=0 不过滤 */
+    int filter_n;
+} nl_filesrv_notify_ctx_t;
+
+/* 本地路由类型名（CONTENT/FILE/REDIRECT → 其名，未知 → "LOCAL"） */
+const char* nl_filesrv_local_type_name(int local_type);
+
+/* 过滤（白名单头逐行比对，无白名单且不超限零拷贝直用）+ 格式化 +
+ * 回调推送。headers=原始头块；data 可 NULL（流式，data_len 传总长度）；
+ * 指针仅回调期间有效；cb 为 NULL 或 headers 为空时直接返回。 */
+void nl_filesrv_notify_push(const nl_filesrv_notify_ctx_t* n,
+                            const char* endpoint, const char* headers, size_t headers_len,
+                            const char* data, size_t data_len,
+                            const char* origin, const char* route);
+
+/* legacy 本地路由统一响应：构造 200 头 → 回调推送 → 头+body 单次
+ * writev 发出（零额外系统调用）。头放不下回退 send_response_ka。 */
+void nl_filesrv_local_respond(intptr_t fd, const nl_filesrv_notify_ctx_t* n,
+                              const char* path, const char* content_type,
+                              const char* body, size_t body_len,
+                              int keepalive, int local_type);
 
 /* 发送错误页（HTML，Content-Length 与三平台旧实现保持一致）。恒返回 0。 */
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);

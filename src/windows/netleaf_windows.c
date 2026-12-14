@@ -3374,52 +3374,11 @@ static int pr_ws_try_upgrade(nl_web_server_t* s, int idx, char* hbuf,
 
 // ---------------- 第95轮：宿主响应回调（端点/设置的头/数据/来自哪里） ----------------
 
+/* 第101轮去重：宿主响应回调链（过滤/推送/类型名）实现已下沉共享层
+ * nl_filesrv.c（三平台逐字节重复），此处仅组装回调上下文（平台 struct
+ * 字段经 nl_filesrv_notify_ctx_t 传入）。 */
 static const char* pr_local_type_name(int t) {
-    switch (t) {
-    case NL_PX_LOCAL_CONTENT: return "CONTENT";
-    case NL_PX_LOCAL_FILE:    return "FILE";
-    case NL_PX_LOCAL_REDIRECT:return "REDIRECT";
-    default:                  return "LOCAL";
-    }
-}
-
-/* 按白名单过滤响应头块 → out（无白名单且不超限则零拷贝直用原始块）。
- * 逐行取 ':' 前头名小写比对，命中拷整行（含 \r\n）。返回所用块与长度。 */
-static const char* pr_filter_hdr_block(nl_web_server_t* s, const char* headers,
-                                       size_t headers_len, char* out, size_t cap,
-                                       size_t* out_len) {
-    if (headers_len == 0) { *out_len = 0; return headers; }
-    if (s->hdr_filter_n <= 0) {
-        *out_len = headers_len < cap ? headers_len : cap - 1;   /* 超上限截断（防回调持栈溢出） */
-        return headers;
-    }
-    size_t o = 0;
-    const char* p = headers, *end = headers + headers_len;
-    while (p < end && o + 1 < cap) {
-        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
-        const char* line_end = nl ? nl + 1 : end;
-        const char* colon = (const char*)memchr(p, ':', (size_t)(line_end - p));
-        if (colon && colon > p) {
-            char name[128];
-            size_t nlen = (size_t)(colon - p);
-            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
-            for (size_t i = 0; i < nlen; i++)
-                name[i] = (char)tolower((unsigned char)p[i]);
-            name[nlen] = 0;
-            for (int i = 0; i < s->hdr_filter_n; i++) {
-                if (strcmp(name, s->hdr_filter[i]) == 0) {
-                    size_t ll = (size_t)(line_end - p);
-                    if (o + ll >= cap) ll = cap - o - 1;
-                    memcpy(out + o, p, ll);
-                    o += ll;
-                    break;
-                }
-            }
-        }
-        p = line_end;
-    }
-    *out_len = o;
-    return out;
+    return nl_filesrv_local_type_name(t);
 }
 
 /* 推送宿主响应回调（所有响应统一入口）。headers=原始头块；body 可 NULL
@@ -3428,19 +3387,11 @@ static void pr_notify_host_response(nl_web_server_t* s, const char* endpoint,
                                     const char* headers, size_t headers_len,
                                     const char* body, size_t body_len,
                                     const char* origin, const char* route_info) {
-    if (!s || !s->host_resp_cb || !headers || headers_len == 0) return;
-    char hbuf[8192];
-    size_t hlen = 0;
-    const char* h = pr_filter_hdr_block(s, headers, headers_len, hbuf, sizeof(hbuf), &hlen);
-    nl_host_response_t resp;
-    resp.endpoint     = endpoint ? endpoint : "";
-    resp.headers      = h;
-    resp.headers_len  = hlen;
-    resp.data         = body;
-    resp.data_len     = body_len;
-    resp.origin       = origin ? origin : "local";
-    resp.route        = route_info ? route_info : "";
-    s->host_resp_cb(&resp, s->host_resp_user);
+    if (!s) return;
+    nl_filesrv_notify_ctx_t n = { s->host_resp_cb, s->host_resp_user,
+                                  s->hdr_filter, s->hdr_filter_n };
+    nl_filesrv_notify_push(&n, endpoint, headers, headers_len, body, body_len,
+                           origin, route_info);
 }
 
 int nl_web_set_host_response_cb(nl_web_server_t* s, nl_host_response_cb cb, void* user) {
@@ -3477,22 +3428,15 @@ int nl_web_set_response_header_filter(nl_web_server_t* s, const char* const* nam
  * nl_filesrv_send_head_body 单次 writev 发出，零额外系统调用。
  * body 可 NULL（REDIRECT 无 body）；FILE 内存可得故传 buf（契约：
  * 流式 sendfile 场景才置 NULL）。 */
+/* 第101轮去重：实现下沉共享层 nl_filesrv_local_respond，此处仅组装上下文 */
 static void legacy_send_with_cb(nl_web_server_t* server, SOCKET client,
                                 const char* path, const char* content_type,
                                 const char* body, size_t body_len,
                                 int req_ka, int local_type) {
-    char head[1024];
-    int hn = nl_filesrv_build_head(head, sizeof(head), content_type, body_len, req_ka);
-    if (hn <= 0) {
-        /* 头放不下/类型非法：回退原路径（内部 4096 缓冲 + 同款头格式） */
-        if (body) nl_filesrv_send_response_ka(client, content_type, body, body_len, req_ka);
-        return;
-    }
-    char rinfo[640];
-    snprintf(rinfo, sizeof(rinfo), "%s %s", path ? path : "?", pr_local_type_name(local_type));
-    pr_notify_host_response(server, path, head, (size_t)hn,
-                            body, body_len, "local", rinfo);
-    nl_filesrv_send_head_body(client, head, (size_t)hn, body, body_len);
+    nl_filesrv_notify_ctx_t n = { server->host_resp_cb, server->host_resp_user,
+                                  server->hdr_filter, server->hdr_filter_n };
+    nl_filesrv_local_respond((intptr_t)client, &n, path, content_type,
+                             body, body_len, req_ka, local_type);
 }
 
 static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,

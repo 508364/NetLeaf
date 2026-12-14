@@ -12,12 +12,14 @@
 #include "nl_filesrv.h"
 #include "netleaf.h"          /* nl_log / nl_log_level_t / nl_log_localized */
 #include "nl_proxy_core.h"    /* nl_px_method_name（访问日志方法名） */
+#include "nl_px_local.h"      /* NL_PX_LOCAL_*（本地路由类型枚举） */
 #include "nl_log_lang.h"      /* NL_LOGMSG_*（本地化日志词条 code） */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ctype.h>            /* tolower（白名单头名比对） */
 
 #if defined(_WIN32)
     #include <winsock2.h>
@@ -354,6 +356,93 @@ void nl_filesrv_send_head_body(intptr_t fd, const char* head, size_t head_len,
     if (!head || head_len == 0) return;
     if (!body) body_len = 0;   /* NULL body 等价空 body：只发头，不越界读 "" */
     nlfs_write_full(fd, head, head_len, body ? body : "", body_len);
+}
+
+/* ---------------- 第101轮：宿主响应回调链（原三平台逐字节重复，下沉） ---------------- */
+
+const char* nl_filesrv_local_type_name(int t) {
+    switch (t) {
+    case NL_PX_LOCAL_CONTENT: return "CONTENT";
+    case NL_PX_LOCAL_FILE:    return "FILE";
+    case NL_PX_LOCAL_REDIRECT:return "REDIRECT";
+    default:                  return "LOCAL";
+    }
+}
+
+/* 按白名单过滤响应头块 → out（无白名单且不超限则零拷贝直用原始块）。
+ * 逐行取 ':' 前头名小写比对，命中拷整行（含 \r\n）。返回所用块与长度。 */
+static const char* nlfs_filter_hdr_block(const nl_filesrv_notify_ctx_t* n,
+                                         const char* headers, size_t headers_len,
+                                         char* out, size_t cap, size_t* out_len) {
+    if (headers_len == 0) { *out_len = 0; return headers; }
+    if (n->filter_n <= 0) {
+        *out_len = headers_len < cap ? headers_len : cap - 1;   /* 超上限截断（防回调持栈溢出） */
+        return headers;
+    }
+    size_t o = 0;
+    const char* p = headers, *end = headers + headers_len;
+    while (p < end && o + 1 < cap) {
+        const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
+        const char* line_end = nl ? nl + 1 : end;
+        const char* colon = (const char*)memchr(p, ':', (size_t)(line_end - p));
+        if (colon && colon > p) {
+            char name[128];
+            size_t nlen = (size_t)(colon - p);
+            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1;
+            for (size_t i = 0; i < nlen; i++)
+                name[i] = (char)tolower((unsigned char)p[i]);
+            name[nlen] = 0;
+            for (int i = 0; i < n->filter_n; i++) {
+                if (n->filter && strcmp(name, n->filter[i]) == 0) {
+                    size_t ll = (size_t)(line_end - p);
+                    if (o + ll >= cap) ll = cap - o - 1;
+                    memcpy(out + o, p, ll);
+                    o += ll;
+                    break;
+                }
+            }
+        }
+        p = line_end;
+    }
+    *out_len = o;
+    return out;
+}
+
+void nl_filesrv_notify_push(const nl_filesrv_notify_ctx_t* n,
+                            const char* endpoint, const char* headers, size_t headers_len,
+                            const char* data, size_t data_len,
+                            const char* origin, const char* route) {
+    if (!n || !n->cb || !headers || headers_len == 0) return;
+    char hbuf[8192];
+    size_t hlen = 0;
+    const char* h = nlfs_filter_hdr_block(n, headers, headers_len, hbuf, sizeof(hbuf), &hlen);
+    nl_host_response_t resp;
+    resp.endpoint     = endpoint ? endpoint : "";
+    resp.headers      = h;
+    resp.headers_len  = hlen;
+    resp.data         = data;
+    resp.data_len     = data_len;
+    resp.origin       = origin ? origin : "local";
+    resp.route        = route ? route : "";
+    n->cb(&resp, n->user);
+}
+
+void nl_filesrv_local_respond(intptr_t fd, const nl_filesrv_notify_ctx_t* n,
+                              const char* path, const char* content_type,
+                              const char* body, size_t body_len,
+                              int keepalive, int local_type) {
+    char head[1024];
+    int hn = nl_filesrv_build_head(head, sizeof(head), content_type, body_len, keepalive);
+    if (hn <= 0) {
+        /* 头放不下/类型非法：回退原路径（内部 4096 缓冲 + 同款头格式） */
+        if (body) nl_filesrv_send_response_ka(fd, content_type, body, body_len, keepalive);
+        return;
+    }
+    char rinfo[640];
+    snprintf(rinfo, sizeof(rinfo), "%s %s", path ? path : "?",
+             nl_filesrv_local_type_name(local_type));
+    nl_filesrv_notify_push(n, path, head, (size_t)hn, body, body_len, "local", rinfo);
+    nl_filesrv_send_head_body(fd, head, (size_t)hn, body, body_len);
 }
 
 int nl_filesrv_send_response_ka(intptr_t fd, const char* content_type,

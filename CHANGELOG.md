@@ -2,6 +2,16 @@
 
 ## v3.1.0-12/11-6c（2026-12-11）
 
+### 去重：宿主响应回调链下沉共享层（三平台重复代码合并，第101轮）
+
+**问题**：第95/100轮的宿主响应回调链四函数——`pr_local_type_name`（8行）、`pr_filter_hdr_block`（37行）、`pr_notify_host_response`（18行）、`legacy_send_with_cb`（17行）——在 Linux/macOS/Windows 三份**逐字节重复**（md5 一致），合计 129 行冗余，逻辑改动需三处同步。
+
+**合并**：实现整体下沉 `src/common/nl_filesrv.c`（`nl_filesrv_local_type_name` / `nlfs_filter_hdr_block`（static）/ `nl_filesrv_notify_push` / `nl_filesrv_local_respond`），平台 struct 字段（cb/user/白名单）经新 `nl_filesrv_notify_ctx_t` 上下文传入（struct 定义是平台私有的，无法直接共享代码）。平台侧四函数缩为**薄壳**（组装上下文转调，各 ~5 行），全部调用点（引擎 local、legacy DIR/REDIRECT/CONTENT/FILE、Windows HEAD）零改动。
+
+**体积**：`git diff --stat` 净 **-47 行**（+163/-210），且过滤/推送/类型名/统一响应逻辑从三份变一份，后续修改单点生效。
+
+**验证**：构建 0 警告 0 错误；ctest **14/14**；三分支回调复验（CONTENT/REDIRECT/FILE 的 route、headers、data 参数与去重前一致、响应字节不变）；白名单过滤回归（`content-type` 单头白名单 → headers_len 90→32、线上响应仍全头）；mingw `-fsyntax-only` error 0；三平台括号平衡 OK；`pr_filter_hdr_block` 三平台零残留。
+
 ### 修复：legacy 本地路由补宿主响应回调（CONTENT/FILE/REDIRECT，第100轮）
 
 **症状**：legacy 模式（web 引擎 legacy 池，`nl_handle_request_once`）下 `nl_web_add_route` 注册的 CONTENT 路由**不触发宿主响应回调**（`nl_web_set_host_response_cb`）。本版本前文（宿主响应回调小节，87dfcab）声称"legacy local（plan_build 后写头前）——CONTENT/FILE/REDIRECT/DIR 统一经 `nl_px_local_plan_build`，一处覆盖全部本地路由类型"，**与实现不符**：实际仅 DIR 分支进 plan_build（含回调），CONTENT 走静态分支直接 `send_response_ka`、FILE 走缓存分支、REDIRECT 直接拼头写 socket——三者均无回调。
