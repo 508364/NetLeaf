@@ -4,9 +4,9 @@
 
 ## 待办
 
-### auto 模式扩容：阶段一改扩容信号 + 阶段二 fd 转移连接迁移
+### auto 模式扩容：阶段一信号 + 阶段二线程迁移 + 阶段三进程迁移 + 模式选择 API
 
-**状态**：已定位根因、步骤已记录，**待实现**（2026-12-14，第102轮）。本轮只记录"干什么、改哪里、怎么改"，未改源码。
+**状态**：已定位根因、步骤已记录，**待实现**（2026-12-14，第102轮）。**已决策：全部实施（都做）**——线程与进程两套迁移都实现，并提供一套 API 让二次开发的开发者自行选择多线程还是多进程模式。本轮只记录"干什么、改哪里、怎么改"，未改源码。
 
 **症状**（用户压测，load-start 0.22 极干净背景，21 轮全 err=0，steal/iowait=0）：
 
@@ -52,9 +52,9 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
    - 回归：proxy 混合 40 路并发（第97轮错配用例）、ctest 14/14；
    - 性能：auto（阶段一+二）对 fixed1/fixed2——**auto 应 ≥ fixed2**（本机 fixed2 比 engine1 +11%、fixed4 +20%）；用户环境 wrk2 复测 auto 应回到并超过 fixed1（阶段一 +18%、阶段二按多实例分摊再涨）。
 
-#### 备选架构：双进程 + SCM_RIGHTS fd 复制（原型已验证，崩溃隔离驱动）
+#### 阶段三：双进程 + SCM_RIGHTS fd 复制（已转正，与阶段二并列实施；崩溃隔离收益）
 
-> 与阶段二取舍：纯性能目标（auto 分摊）选阶段二线程内转移（更简单、部署形态不变）；**要崩溃隔离**（一个引擎实例崩溃不带走整个进程——线程方案同生共死）才选本方案。迁移机制本身两方案等价（fd 都无状态、状态 blob 都要自己序列化）。
+> **已决策都做**：线程与进程两套迁移并存，由阶段四的模式 API 选择。两套机制等价（fd 都无状态、状态 blob 都要序列化），差异在部署形态与收益：线程模式迁移开销略低、部署形态不变；**进程模式额外获得崩溃隔离**（一个引擎实例崩溃不带走整个进程——线程方案同生共死），代价是 fork/进程监督与库形态部署约束。
 
 **原型**（机制验证，已通过；代码在 `prototype/scm-migration/`，不改产品源码）：
 
@@ -70,7 +70,23 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
 4. 状态序列化、空闲时机、边界限制（只迁空闲 LOCAL、丢上游池条目、WS/隧道不迁）**与阶段二完全相同**，直接复用其 export/import 设计。
 5. 增量收益：**崩溃隔离**（引擎实例崩溃重启即恢复，不带走整个服务）；代价：IPC 序列化比线程内 memcpy 略贵（低频迁移可接受）、进程监督/恢复逻辑。
 
-**依赖与顺序**：阶段一独立可先上（立即消除劣化）；阶段二依赖阶段一的 accept 计数（复用 `accept_total` 观测迁移效果），两阶段可分次提交。改动集中在 `src/linux/netleaf_linux.c`（scaler L6090、pr_engine_accept_all L3685、nl_web_engine_t 止 L2270、新增 export/import/交接队列），macOS/Windows 镜像，共享层不动。
+#### 阶段四：模式选择 API（二次开发者在多线程/多进程间选择）
+
+**目标**：一套公共函数（netleaf.h），二次开发的开发者按部署需求选择引擎模式；阶段一信号、scaler 伸缩时机、状态 export/import 设计在两模式间**共用**，仅"fd 交接方式"按模式分派。
+
+1. **新增 API**（与现有 `nl_web_set_engine_threads(n)` 并存、互不冲突）：
+   - `nl_web_set_engine_mode(server, mode)`：`NL_WEB_ENGINE_MODE_THREADS`（默认，现行单进程多线程，迁移走阶段二 epoll 摘挂 + 交接队列）/ `NL_WEB_ENGINE_MODE_PROCESSES`（启动期 fork 双进程，迁移走阶段三 SCM_RIGHTS + 状态序列化）；
+   - 或与线程数合并的显式形态 `nl_web_set_engine_processes(server, n)`（进程模式实例数）——**接口最终形态实现前定稿**（二选一，倾向前者：一个 mode 枚举 + 现有 threads 配置复用为各模式实例数）。
+2. **语义与约束（需写入公共 API 注释/文档）**：
+   - 进程模式必须在 `nl_web_start` **之前**设置（启动期单线程 fork，杜绝运行中多线程 fork 死锁坑）；
+   - 进程模式下回调/路由依赖 fork 地址空间 COW——**同程序 fork 可用，不支持两进程独立启动**；
+   - 进程模式收益 = 崩溃隔离（实例崩溃可重启恢复），日志句柄 fork 后共享需 O_APPEND/独立 fd 处理；
+   - 线程模式为默认（部署形态不变，二次开发者无感知升级）。
+3. **分派实现**：`nl_web_start` 按 mode 走 fork 分支/线程分支；scaler 扩缩动作调用统一 `pr_engine_migrate(eng_from, eng_to, mode)` 入口，内部按 mode 调阶段二（EPOLL_CTL 交接）或阶段三（SCM_RIGHTS 通道）；阶段一 `accept_total` 信号、空闲判定、边界限制（只迁空闲 LOCAL、丢上游池条目、WS/隧道不迁）两模式共用。
+4. **平台范围**：Linux/macOS 双模式；**Windows 线程模式（现行）+ 进程模式单独评估**（IOCP 架构，SCM_RIGHTS 不可用，进程间 fd 传递需 Windows 句柄继承/dup 机制，首版不做）。
+5. **验证**：两种 mode 各自过阶段二/三的全部验证项（tid 切换/进程接管、err=0、proxy 40 路错配回归、ctest 14/14、性能 auto ≥ fixed2）；API 层验证默认线程模式行为与现状逐字节一致（兼容性）。
+
+**依赖与顺序**：阶段一独立先上（立即消除劣化）；阶段二线程迁移、阶段三进程迁移并列实施（复用阶段一 accept 计数观测）；阶段四 API 在二/三各自可跑通后收口（契约可先行定接口）。改动集中在 `src/linux/netleaf_linux.c`（scaler L6090、pr_engine_accept_all L3685、nl_web_engine_t 止 L2270、新增 export/import/交接队列与 fork 分支）+ `include/netleaf.h`（模式 API），macOS/Windows 镜像，共享层不动（状态 export/import 若两模式共用可下沉 `src/common/`，实现时定）。
 
 ## 已关闭
 
