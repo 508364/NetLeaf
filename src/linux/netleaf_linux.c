@@ -2265,6 +2265,7 @@ typedef struct {
     // backlog 排队（而不是 accept 后直接 close 造成无响应 RST）；有槽位归还时
     // 由 pr_free_slot 重新挂回，避免电平触发 listen 事件忙等。
     int ring_full;             // 1=listen 已摘除（仅引擎线程读写）
+    unsigned long accept_total; // 累计 accept 数（scaler 新连接速率信号；仅监听线程写）
     // 回指针
     nl_web_server_t* server;
 } nl_web_engine_t;
@@ -3704,6 +3705,7 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         socklen_t psl = sizeof(pss);
         int cfd = accept4(listen_fd, (struct sockaddr*)&pss, &psl, SOCK_NONBLOCK);
         if (cfd < 0) break;
+        eng->accept_total++;              /* scaler 新连接速率信号（累计，本线程私有） */
         set_tcp_nodelay(cfd, 1);
         int idx = pr_alloc_slot(eng);
         if (idx < 0) {
@@ -6104,15 +6106,28 @@ static void* nl_web_engine_scaler(void* arg) {
             continue;
         }
         int total = 0, over = 0;
+        unsigned long ac_total = 0;
         for (int i = 0; i < s->engine_count; i++) {
             nl_web_engine_t* e = &s->engines[i];
+            /* 新连接速率信号：累计计数不看 scale_state——退役/复用槽的
+             * 计数仍计入保持单调，配合下方负差钳0 双保险 */
+            ac_total += e->accept_total;
             if (e->scale_state != 1) continue;
             total += __atomic_load_n(&e->count, __ATOMIC_RELAXED);
             over += __atomic_exchange_n(&e->overload, 0, __ATOMIC_RELAXED);
         }
+        /* 第103轮阶段一：扩容信号由"活跃连接总数≥16"改为"新连接到达速率"
+         * —— keep-alive 长连接稳态下活跃数恒高但无新连接（旧信号持续误判
+         * 扩容，空转实例不参与分摊、auto 落后 fixed1 约15%）；速率=窗口内
+         * 新连接数/窗口时长，短连接场景等价保留、ka 稳态自动归零。
+         * ring 满背压（over）保留为最强信号；缩容仍按活跃连接数（空闲语义）。 */
+        static unsigned long ac_prev = 0;   /* scaler 单线程私有快照 */
+        long ac_d = (long)(ac_total - ac_prev);
+        double new_rate = ac_d > 0 ? (double)ac_d * 1000.0 / NL_ENGINE_SCALE_SAMPLE_MS : 0;
+        ac_prev = ac_total;
         int acted = 0;
-        if (over > 0 || total >= live * NL_ENGINE_SCALE_UP_PER_CONN) {
-            // 高负载：先清空闲计数，再扩容（ring 满是最强信号，允许 500ms 一次）
+        if (over > 0 || new_rate > 0) {
+            // 高负载：新连接到达速率>0 或 ring 满背压 → 扩容（500ms 一次）
             idle_ticks = 0;
             if (live < s->engine_max && now - last_scale_ms >= 500) {
                 if (nl_web_engine_scale_up(s) == 0) {
