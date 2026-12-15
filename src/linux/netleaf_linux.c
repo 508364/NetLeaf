@@ -3705,7 +3705,7 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         socklen_t psl = sizeof(pss);
         int cfd = accept4(listen_fd, (struct sockaddr*)&pss, &psl, SOCK_NONBLOCK);
         if (cfd < 0) break;
-        eng->accept_total++;              /* scaler 新连接速率信号（累计，本线程私有） */
+        __atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);  /* scaler 跨线程读，原子 */
         set_tcp_nodelay(cfd, 1);
         int idx = pr_alloc_slot(eng);
         if (idx < 0) {
@@ -6111,7 +6111,7 @@ static void* nl_web_engine_scaler(void* arg) {
             nl_web_engine_t* e = &s->engines[i];
             /* 新连接速率信号：累计计数不看 scale_state——退役/复用槽的
              * 计数仍计入保持单调，配合下方负差钳0 双保险 */
-            ac_total += e->accept_total;
+            ac_total += __atomic_load_n(&e->accept_total, __ATOMIC_RELAXED);
             if (e->scale_state != 1) continue;
             total += __atomic_load_n(&e->count, __ATOMIC_RELAXED);
             over += __atomic_exchange_n(&e->overload, 0, __ATOMIC_RELAXED);
