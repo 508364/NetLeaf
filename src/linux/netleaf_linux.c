@@ -2266,9 +2266,42 @@ typedef struct {
     // 由 pr_free_slot 重新挂回，避免电平触发 listen 事件忙等。
     int ring_full;             // 1=listen 已摘除（仅引擎线程读写）
     unsigned long accept_total; // 累计 accept 数（scaler 新连接速率信号；仅监听线程写）
+    /* ---- 第104轮阶段二：线程内连接迁移（fd 转移，TODO 阶段二）----
+     * scaler 扩容后通知连接最多的实例（mig_to）把空闲连接导出到新实例；
+     * 目标实例经 mig_head 队列消费导入。队列：单生产者（源/目标引擎在
+     * 各自安全点）目标引擎消费，自旋锁保护（memset 0 = 释放态，免 init）。 */
+    volatile int mig_to;        // scaler→源引擎：迁移目标实例槽号（-1=无；原子）
+    int mig_lock;               // 交接队列自旋锁（0=空闲）
+    struct pr_mig_item* mig_head; // 待导入队列头（持锁访问；非空=有待消费）
     // 回指针
     nl_web_server_t* server;
 } nl_web_engine_t;
+
+/* 迁移交接项：客户端 fd + 槽位状态快照（源导出 → 目标导入，单次使用）。
+ * 字段清单与 pr_engine_accept_all 初始化段逐字段同源（TODO 阶段二步骤1）；
+ * hbuf 内容所有权随项转移（源置 NULL 不再 free，目标接管）。
+ * 首项携带本批元数据（pending/skipped/起始时刻），目标侧消费完据此打
+ * migration done 日志 —— 账目：pending == moved + skipped + failed。 */
+typedef struct pr_mig_item {
+    int  cfd;                  // 客户端 fd（源已 EPOLL_CTL_DEL、未 close）
+    int  src_slot;             // 源实例槽号（日志/诊断）
+    int  pending;              // 本批尝试导出总数（首项有效）
+    int  skipped;              // 本批导出被拒数（首项有效）
+    int64_t t0_ms;             // 迁移开始时刻（首项有效，单调钟）
+    int  meta;                 // 1=首项（携带元数据）
+    /* ---- 槽位状态（与 accept 初始化同源）---- */
+    char     peer_ip[48];
+    uint8_t  state;            // PR_ST_* 位（含 SEEN，完整拷贝）
+    int      hdr_len, remain;
+    uint8_t  role, phase;
+    int      out_len, out_off;
+    int64_t  last_active_ms;
+    int      route_idx;
+    nl_web_route_t* route_ptr;  // server 级路由表共享，跨实例直用（步骤2复核）
+    nl_px_upstate up;           // 上游 framing 状态（空闲=reset 后快照）
+    char*    hbuf;             // 8KB 首包缓冲（所有权转移）
+    struct pr_mig_item* next;
+} pr_mig_item_t;
 
 struct nl_web_server {
     int port;
@@ -3096,6 +3129,189 @@ static void pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
         ev.data.u64 = pr_ev_pack(idx, 1, ufd);  // 低32位 0x40000000 标记"上游侧"
         epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &ev);
     }
+}
+
+/* ============================================================
+ * 第104轮阶段二：线程内连接迁移（fd 转移）—— TODO 阶段二步骤1/3/4/5
+ *
+ * 模型：内核无 established socket 在线迁移 API，用户态做
+ *   源: export 空闲槽状态 → EPOLL_CTL_DEL → pr_free_slot（不 close fd）
+ *        → 项入目标队列（自旋锁）→ 写目标 wake_pipe
+ *   目标: 安定点消费队列 → pr_alloc_slot → import → pr_register(EPOLL_CTL_ADD)
+ *
+ * 安定点 = 本批 events 全部处理完之后（for 循环结束后、下轮 epoll_wait 前）：
+ * 同批可能残留"已被迁走槽位"的迟到事件，P0 兜底对已 DEL 的 fd 返回
+ * ENOENT 不 close（fd 仍由目标实例持有），不会误关。
+ *
+ * 首版边界（步骤5）：只迁空闲 LOCAL（phase==READ_REQ、无 in-flight、无上游、
+ * 无 body、非 TLS/WS、无在途访问日志行）；proxy 残留（hbuf_out/up_buf 非空）
+ * 与隧道一律不迁。
+ * ============================================================ */
+
+/* 源侧：把空闲槽状态搬进交接项（hbuf 所有权转移）。0=成功，-1=不满足条件。 */
+static int pr_mig_export(nl_web_engine_t* eng, int idx, pr_mig_item_t* it) {
+    if (!(eng->pr_state[idx] & PR_ST_ACTIVE)) return -1;
+    if (eng->pr_state[idx] & PR_ST_TLS) return -1;                    /* 隧道不迁 */
+    if (eng->pr_phase[idx] != PR_PHASE_READ_REQ) return -1;           /* WS/在途不迁 */
+    if (eng->pr_role[idx] != PR_ROLE_LOCAL) return -1;                /* 首版只迁 LOCAL */
+    if (eng->pr_out_len[idx] != eng->pr_out_off[idx]) return -1;      /* 有 in-flight 响应 */
+    if (eng->pr_fd_upstream[idx] != 0) return -1;                     /* 上游在途/池残留 */
+    if (eng->pr_body_kind[idx] != PR_BODY_NONE) return -1;
+    if (eng->pr_req_drain[idx] != 0) return -1;
+    if (eng->pr_tls_done && eng->pr_tls_done[idx]) return -1;
+    if (eng->pr_acc && eng->pr_acc[idx]) return -1;                   /* 有在途请求日志行 */
+    if (eng->pr_hbuf_out[idx] || eng->pr_up_buf[idx]) return -1;      /* proxy 缓冲残留 */
+    if (!eng->pr_hbuf[idx]) return -1;
+
+    it->cfd = eng->pr_fd_client[idx];
+    it->src_slot = idx;
+    if (eng->pr_peer_ip) memcpy(it->peer_ip, eng->pr_peer_ip[idx], 48);
+    else it->peer_ip[0] = '\0';
+    it->state = eng->pr_state[idx];
+    it->hdr_len = eng->pr_hdr_len[idx];
+    it->remain = eng->pr_remain[idx];
+    it->role = eng->pr_role[idx];
+    it->phase = eng->pr_phase[idx];
+    it->out_len = eng->pr_out_len[idx];
+    it->out_off = eng->pr_out_off[idx];
+    it->last_active_ms = eng->pr_last_active_ms[idx];                 /* 单调钟同源直拷 */
+    it->route_idx = eng->pr_route_idx[idx];
+    it->route_ptr = eng->pr_route_ptr ? eng->pr_route_ptr[idx] : NULL;
+    it->up = eng->pr_up[idx];                                         /* 结构拷贝 */
+    /* hbuf 所有权转移：源置 NULL，随后 pr_free_slot 不再 free 它 */
+    it->hbuf = eng->pr_hbuf[idx];
+    eng->pr_hbuf[idx] = NULL;
+    return 0;
+}
+
+/* 源侧安全点：按 TODO 步骤4/6 扫描空闲槽、限量导出、入目标队列。 */
+static void pr_mig_src_flush(nl_web_engine_t* eng) {
+    nl_web_server_t* s = eng->server;
+    int dst_idx = __atomic_exchange_n(&eng->mig_to, -1, __ATOMIC_ACQ_REL);
+    if (dst_idx < 0 || dst_idx >= s->engine_count || dst_idx == eng->idx) return;
+    nl_web_engine_t* dst = &s->engines[dst_idx];
+    if (__atomic_load_n(&dst->scale_state, __ATOMIC_ACQUIRE) != 1) return;
+
+    /* 收集空闲候选（完整判定在 export 内，这里只做粗筛减少 malloc） */
+    int* cand = (int*)malloc(sizeof(int) * (size_t)(eng->cap > 0 ? eng->cap : 1));
+    if (!cand) return;
+    int nc = 0;
+    for (int si = 0; si < eng->cap; si++) {
+        if (!(eng->pr_state[si] & PR_ST_ACTIVE)) continue;
+        if (eng->pr_phase[si] != PR_PHASE_READ_REQ) continue;
+        if (eng->pr_role[si] != PR_ROLE_LOCAL) continue;
+        cand[nc++] = si;
+    }
+    /* 每轮迁移量 min(空闲数, 两实例 count 差 / 2)——步骤6，初值压测校准 */
+    int ca = __atomic_load_n(&eng->count, __ATOMIC_RELAXED);
+    int cb = __atomic_load_n(&dst->count, __ATOMIC_RELAXED);
+    int diff = (ca - cb) / 2;
+    int m = nc < diff ? nc : diff;
+    if (m <= 0) { free(cand); return; }
+
+    int64_t t0 = pr_pool_now_ms();
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_START,
+                     "Web: migration started (slot %d -> slot %d, pending %d)",
+                     eng->idx, dst_idx, m);
+    int skipped = 0, queued = 0;
+    for (int i = 0; i < m; i++) {
+        pr_mig_item_t* it = (pr_mig_item_t*)calloc(1, sizeof(pr_mig_item_t));
+        if (!it) { skipped++; continue; }
+        if (pr_mig_export(eng, cand[i], it) != 0) { free(it); skipped++; continue; }
+        /* 摘 epoll（fd 不 close）→ 归还源槽（free_slot 不碰 fd，hbuf 已转移） */
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, it->cfd, NULL);
+        pr_free_slot(eng, cand[i]);
+        /* 入目标队列（自旋锁；首项携带本批元数据） */
+        it->pending = m; it->skipped = skipped; it->t0_ms = t0;
+        it->meta = (queued == 0) ? 1 : 0;
+        while (__sync_lock_test_and_set(&dst->mig_lock, 1)) { }
+        it->next = dst->mig_head;
+        dst->mig_head = it;
+        __sync_lock_release(&dst->mig_lock);
+        queued++;
+    }
+    free(cand);
+    if (queued == 0) {
+        /* 全部被拒：本批账目在此闭合（moved=0），目标侧无项可打 */
+        nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
+                         "Web: migration done (moved %d, skipped %d, %lldms)",
+                         0, skipped, (long long)(pr_pool_now_ms() - t0));
+        return;
+    }
+    if (dst->wake_pipe[1] > 0) {   /* 唤醒目标引擎（安全点消费）；0=目标线程
+                                     * 尚未建 pipe（memset 初值），靠其安全点
+                                     * 自检 mig_head 兜底消费 */
+        char b = 1;
+        ssize_t wn = write(dst->wake_pipe[1], &b, 1);
+        (void)wn;                   /* 失败则目标下轮自检 mig_head 兜底 */
+    }
+}
+
+/* 目标侧安全点：消费交接项、分配槽、导入状态、挂 epoll；打 done/ERROR 日志。 */
+static void pr_mig_dst_drain(nl_web_engine_t* eng) {
+    while (__sync_lock_test_and_set(&eng->mig_lock, 1)) { }
+    pr_mig_item_t* it = eng->mig_head;
+    eng->mig_head = NULL;
+    __sync_lock_release(&eng->mig_lock);
+    if (!it) return;
+
+    /* 本批元数据在首项（源侧一次性入队，meta 恰为首项） */
+    int pending = it->pending, skipped = it->skipped;
+    int64_t t0 = it->t0_ms;
+    int moved = 0, failed = 0;
+    while (it) {
+        pr_mig_item_t* nx = it->next;
+        int idx = pr_alloc_slot(eng);
+        if (idx < 0) {
+            /* 目标槽位满：ERROR 不许静默（红线 A-2），fd 关闭不泄漏 */
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIGRATE_FAIL,
+                             "Web: migration failed: target slot unavailable (fd closed)");
+            close(it->cfd);
+            free(it->hbuf);
+            free(it);
+            failed++;
+            it = nx;
+            continue;
+        }
+        eng->pr_fd_client[idx] = it->cfd;
+        if (eng->pr_peer_ip) memcpy(eng->pr_peer_ip[idx], it->peer_ip, 48);
+        eng->pr_state[idx] = it->state;
+        eng->pr_hbuf[idx] = it->hbuf;                    /* 所有权接管 */
+        eng->pr_hdr_len[idx] = it->hdr_len;
+        if (eng->pr_hbuf[idx] && it->hdr_len >= 0 && it->hdr_len < 8192)
+            eng->pr_hbuf[idx][it->hdr_len] = '\0';
+        eng->pr_remain[idx] = it->remain;
+        eng->pr_role[idx] = it->role;
+        eng->pr_phase[idx] = it->phase;
+        /* 空闲连接上一响应已发完：outbuf 内容无意义，归零（源侧 free_slot 已释放源内存） */
+        if (eng->pr_outbuf[idx]) { free(eng->pr_outbuf[idx]); eng->pr_outbuf[idx] = NULL; }
+        eng->pr_out_len[idx] = 0;
+        eng->pr_out_off[idx] = 0;
+        eng->pr_body_src[idx] = NULL;
+        eng->pr_body_remain[idx] = 0;
+        eng->pr_body_kind[idx] = PR_BODY_NONE;
+        eng->pr_body_offset[idx] = 0;
+        eng->pr_use_chunked[idx] = 0;
+        eng->pr_last_active_ms[idx] = it->last_active_ms;
+        eng->pr_up[idx] = it->up;
+        eng->pr_up_key[idx] = NULL;
+        eng->pr_fd_upstream[idx] = 0;
+        eng->pr_route_idx[idx] = it->route_idx;
+        if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = it->route_ptr;
+        eng->pr_req_drain[idx] = 0;
+        if (eng->pr_acc) { eng->pr_acc[idx] = NULL; if (eng->pr_acc_st) eng->pr_acc_st[idx] = 0; }
+        if (eng->pr_hbuf_out) eng->pr_hbuf_out[idx] = NULL;
+        if (eng->pr_up_buf) eng->pr_up_buf[idx] = NULL;
+        if (eng->pr_tls_done) eng->pr_tls_done[idx] = 0;
+        pr_register(eng, idx, it->cfd, 0);              /* EPOLL_CTL_ADD（目标 idx 打包） */
+        moved++;
+        free(it);
+        it = nx;
+    }
+    nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
+                     "Web: migration done (moved %d, skipped %d, %lldms)",
+                     moved, skipped, (long long)(pr_pool_now_ms() - t0));
+    (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言） */
 }
 
 // ---- P2: 全异步本地输出辅助函数 ----
@@ -5079,6 +5295,24 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     pr_parse_dispatch(eng, idx);
             }
         }
+        /* 第104轮阶段二：本批事件全部处理完的安全点——迁移源导出 / 目标导入。
+         * 此刻同批迟到事件已消费完，P0 兜底对已 DEL 的 fd 返回 ENOENT 不 close
+         * （fd 仍由目标实例持有），不存在误关窗口。 */
+        if (__atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE) >= 0)
+            pr_mig_src_flush(eng);
+        if (eng->mig_head) pr_mig_dst_drain(eng);
+    }
+
+    /* 第104轮阶段二：退出时清空待导入队列（项未导入，关闭 fd 防泄漏） */
+    while (1) {
+        while (__sync_lock_test_and_set(&eng->mig_lock, 1)) { }
+        pr_mig_item_t* mi = eng->mig_head;
+        eng->mig_head = mi ? mi->next : NULL;
+        __sync_lock_release(&eng->mig_lock);
+        if (!mi) break;
+        if (mi->cfd >= 0) close(mi->cfd);
+        free(mi->hbuf);
+        free(mi);
     }
 
     // 清理所有活动连接
@@ -6057,6 +6291,28 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_UP,
                      "Web: engine scale-up -> %d instances (slot %d)",
                      nl_web_engine_slots_used(s), slot);
+    /* 第104轮阶段二：扩容成功后，通知连接最多的运行实例把空闲连接迁到新实例
+     * （REUSEPORT 只分新连接、ka 长连接全在老实例——迁移让新实例真正分摊）。 */
+    {
+        int src = -1, best = -1;
+        for (int i = 0; i < s->engine_count; i++) {
+            if (i == slot) continue;
+            if (s->engines[i].scale_state != 1) continue;
+            int c = __atomic_load_n(&s->engines[i].count, __ATOMIC_RELAXED);
+            if (c > best) { best = c; src = i; }
+        }
+        if (src >= 0 && best > 0) {
+            __atomic_store_n(&s->engines[src].mig_to, slot, __ATOMIC_RELEASE);
+            /* >0：目标/源线程未建 pipe（=0 初值）时靠各自安全点自检兜底，
+             * 不 write(0)（0 是 stdin） */
+            if (s->engines[src].wake_pipe[1] > 0 &&
+                s->engines[slot].wake_pipe[1] > 0) {
+                char b = 1;
+                ssize_t wn = write(s->engines[src].wake_pipe[1], &b, 1);
+                (void)wn;           /* 唤醒失败则源引擎下轮自检 mig_to 兜底 */
+            }
+        }
+    }
     return 0;
 }
 
