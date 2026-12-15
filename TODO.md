@@ -6,7 +6,7 @@
 
 ### auto 模式扩容：阶段一信号 + 阶段二线程迁移 + 阶段三进程迁移 + 模式选择 API
 
-**状态**：已定位根因、步骤已记录，**待实现**（2026-12-14，第102轮）。**已决策：全部实施（都做）**——线程与进程两套迁移都实现，并提供一套 API 让二次开发的开发者自行选择多线程还是多进程模式。本轮只记录"干什么、改哪里、怎么改"，未改源码。
+**状态**：**阶段一已完成**（2026-12-15，c514b6c+76e0bda，已推送）；阶段二/三/四**待实现**（2026-12-14，第102轮记录）。**已决策：全部实施（都做）**——线程与进程两套迁移都实现，并提供一套 API 让二次开发的开发者自行选择多线程还是多进程模式。
 
 **症状**（用户压测，load-start 0.22 极干净背景，21 轮全 err=0，steal/iowait=0）：
 
@@ -24,7 +24,13 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
 
 ---
 
-#### 阶段一：改扩容信号（小改，先消除 ~15% 劣化；不依赖迁移）
+#### 阶段一：改扩容信号（✅ 已完成，2026-12-15，提交 c514b6c + 76e0bda）
+
+**实现与验证**（2核 Linux，构建 0 警告、ctest **14/14**）：
+- `nl_web_engine_t` 加 `unsigned long accept_total`（`__atomic_add_fetch/load_n` RELAXED——scaler 跨线程读，原子为 TSan 红线要求）；scaler 每 100ms 采样差分 → `new_rate`（负差钳0 防退役槽复用回退）；扩容判定 `over > 0 || new_rate > 0`（ring 满背压保留、缩容按活跃数不动）。
+- 行为：ka 压测首波建连 `scale-up → 2 instances` **1 次**后稳态 0 扩（rate=0）、空闲 `scale-down`、**无缩容后回弹**；40 路混合回归 **80/80**（legacy CONTENT + engine api + proxy 200/404）；性能 ka th=32 **auto 2.04µs/req ~300k qps = fixed1 = engine1**（legacy 3.08µs/254k），全 err=0。
+- **本机边界**：2 核 `engine_max=2`，两信号都停在 2 实例，**多核环境的信号差异本机测不出**——用户复测点：多核机 auto qps ≥ fixed1、实例数按新连接场景匹配、短连接仍触发扩容。
+- 过程教训：环境重置回滚过未推送的源码改动（沙箱每次从远端领最新仓库）——**先本地提交再验证、最后推送**。
 
 1. **加 accept 计数**——`src/linux/netleaf_linux.c`：`nl_web_engine_t`（struct 止于 L2270）加 `int64_t accept_total;`；`pr_engine_accept_all`（L3685）内 `accept4` 成功返回处（L3705 后）`__atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);`（scaler 跨线程读，原子）。
 2. **换扩容信号**——`nl_web_engine_scaler`（L6090）每 100ms 采样各实例 `accept_total` 与上轮差值 → 换算"新连接数/秒"；扩容条件 `over > 0 || total >= live * NL_ENGINE_SCALE_UP_PER_CONN` 改为 `over > 0 || new_conn_rate >= 阈值`：
