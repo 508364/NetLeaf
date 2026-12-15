@@ -12,8 +12,8 @@ lib/
 
 # Documentation
 wiki/
-# 项目过程记录（不上传仓库）
-Project-Record/
+# 项目过程记录（不上传仓库，当前工作区重置次数过多，可以上传）
+# Project-Record/
 # 用户上传的临时文件（不上传仓库）
 .uploads/
 
