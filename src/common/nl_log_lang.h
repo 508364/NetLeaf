@@ -44,7 +44,13 @@ enum {
     NL_LOGMSG_ENG_THREAD_FAIL_RC  = 22,
     NL_LOGMSG_MIGRATE_START       = 23,   /* 第104轮：连接迁移开始（linux + macos 共用）*/
     NL_LOGMSG_MIGRATE_DONE        = 24,   /* 第104轮：连接迁移完成（成功/跳过/耗时）*/
-    NL_LOGMSG_MIGRATE_FAIL        = 25,   /* 第104轮：连接迁移失败（ERROR，不许静默）*/
+    NL_LOGMSG_MIGRATE_FAIL        = 25,   /* 第104轮：迁移失败——目标槽位不可用（带源/目标/fd）*/
+    NL_LOGMSG_MIG_IMPORT_EPOLL    = 26,   /* 第108轮：迁移导入挂 epoll 失败（fd 关闭不泄漏）*/
+    NL_LOGMSG_MIG_CAND_ALLOC      = 27,   /* 第108轮：迁移候选项分配失败（源侧）*/
+    NL_LOGMSG_MIG_CHAN_SEND       = 28,   /* 第108轮：交接通道发送失败源回滚（阶段三接线）*/
+    NL_LOGMSG_MIG_FD_BACKFAIL     = 29,   /* 第108轮：导入失败 fd 回传失败（阶段三接线）*/
+    NL_LOGMSG_MIG_PROC_CRASH      = 30,   /* 第108轮：目标进程崩溃，监督侧恢复（阶段三接线）*/
+    NL_LOGMSG_MIG_TIME_MISMATCH   = 31,   /* 第108轮：时间基准不一致拒绝迁移（阶段三接线）*/
 
     /* src/macos/netleaf_macos.c */
     NL_LOGMSG_KEVENT_SRV_TRANSIENT = 30,
@@ -100,8 +106,14 @@ static const char* nl_logmsg_20[] = NL_ERROR_MSGS("Web: engine scale-up -> %d in
 static const char* nl_logmsg_21[] = NL_ERROR_MSGS("Web: engine scale-down requested -> %d instances (slot %d draining)", "Web: 引擎缩容请求 -> %d 实例（槽位 %d 排空中）");
 static const char* nl_logmsg_22[] = NL_ERROR_MSGS("Web: engine thread creation failed(%d), %d instances started", "Web: 引擎线程创建失败(%d)，已启动 %d 个实例");
 static const char* nl_logmsg_23[] = NL_ERROR_MSGS("Web: migration started (slot %d -> slot %d, pending %d)", "Web: 迁移开始（槽位 %d -> 槽位 %d，待处理 %d）");
-static const char* nl_logmsg_24[] = NL_ERROR_MSGS("Web: migration done (moved %d, skipped %d, %lldms)", "Web: 迁移完成（成功 %d，跳过 %d，%lldms）");
-static const char* nl_logmsg_25[] = NL_ERROR_MSGS("Web: migration failed: target slot unavailable (fd closed)", "Web: 迁移失败：目标槽位不可用（fd 已关闭）");
+static const char* nl_logmsg_24[] = NL_ERROR_MSGS("Web: migration done (moved %d, skipped %d, failed %d, %lldms)", "Web: 迁移完成（成功 %d，跳过 %d，失败 %d，%lldms）");
+static const char* nl_logmsg_25[] = NL_ERROR_MSGS("Web: migration failed: target slot unavailable (engine %d -> %d, fd %d closed)", "Web: 迁移失败：目标槽位不可用（引擎 %d -> %d，fd %d 已关闭）");
+static const char* nl_logmsg_26[] = NL_ERROR_MSGS("Web: migration failed: import epoll add failed (engine %d -> %d, fd %d: %s, closed)", "Web: 迁移失败：导入挂 epoll 失败（引擎 %d -> %d，fd %d: %s，已关闭）");
+static const char* nl_logmsg_27[] = NL_ERROR_MSGS("Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)", "Web: 迁移失败：候选项分配失败（引擎 %d，原因 ENOMEM）");
+static const char* nl_logmsg_28[] = NL_ERROR_MSGS("Web: migration aborted: channel send failed, source rollback (engine %d, fd %d, reason %d)", "Web: 迁移中止：交接通道发送失败，源侧回滚（引擎 %d，fd %d，原因 %d）");
+static const char* nl_logmsg_29[] = NL_ERROR_MSGS("Web: migration failed: fd return failed after import error (engine %d, fd %d, reason %d)", "Web: 迁移失败：导入失败后 fd 回传失败（引擎 %d，fd %d，原因 %d）");
+static const char* nl_logmsg_30[] = NL_ERROR_MSGS("Web: engine process crashed (pid %d, engine %d), restarting", "Web: 引擎进程崩溃（pid %d，引擎 %d），重启恢复中");
+static const char* nl_logmsg_31[] = NL_ERROR_MSGS("Web: migration rejected: time base mismatch (engine %d -> %d, src %lld.%03lld != dst %lld.%03lld)", "Web: 迁移拒绝：时间基准不一致（引擎 %d -> %d，源 %lld.%03lld != 目标 %lld.%03lld）");
 
 static const char* nl_logmsg_30[] = NL_ERROR_MSGS("macOS: kevent() transient failure (%d consecutive): %s — service keeps running", "macOS: kevent() 持续瞬时失败(%d次): %s — 服务继续运行");
 static const char* nl_logmsg_31[] = NL_ERROR_MSGS("macOS: kevent() failed: %s (consecutive #%d)", "macOS: kevent() failed: %s (连续第%d次)");
@@ -149,6 +161,12 @@ static inline int nl_log_register_lang(void) {
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIGRATE_START,       nl_logmsg_23);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIGRATE_DONE,        nl_logmsg_24);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIGRATE_FAIL,        nl_logmsg_25);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_IMPORT_EPOLL,    nl_logmsg_26);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_CAND_ALLOC,      nl_logmsg_27);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_CHAN_SEND,       nl_logmsg_28);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_FD_BACKFAIL,     nl_logmsg_29);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_PROC_CRASH,      nl_logmsg_30);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_TIME_MISMATCH,   nl_logmsg_31);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_KEVENT_SRV_TRANSIENT, nl_logmsg_30);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_KEVENT_SRV_FAILED,    nl_logmsg_31);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_LISTENER_FATAL_MAC,   nl_logmsg_32);

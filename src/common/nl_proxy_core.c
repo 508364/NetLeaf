@@ -306,7 +306,11 @@ int nl_px_build_request(char* out, size_t out_cap,
         while (nl < llen && raw_hdrs[ls + nl] != ':') nl++;
         if (nl == 0 || nl >= llen) continue;              /* 无冒号的非法行丢弃 */
         if ((nl == 4 && nl_px_ci_starts(raw_hdrs + ls, nl, "host")) ||
-            (nl == 16 && nl_px_ci_starts(raw_hdrs + ls, nl, "x-forwarded-for"))) {
+            (nl == 16 && nl_px_ci_starts(raw_hdrs + ls, nl, "x-forwarded-for")) ||
+            (nl == 17 && nl_px_ci_starts(raw_hdrs + ls, nl, "transfer-encoding"))) {
+            /* 第108轮：TE 头防御性丢弃 —— 引擎不支持 chunked 请求体（入口已
+             * 400 拒绝），透传给上游会与本函数重组后的 Content-Length 语义
+             * 冲突，形成请求走私面；Host/XFF 同理为本函数改写项。 */
             continue;
         }
         if (nl == 10 && nl_px_ci_starts(raw_hdrs + ls, nl, "connection")) has_conn = 1;
@@ -765,22 +769,30 @@ static int px_token_has(const char* v, size_t n, const char* tok) {
 
 long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len) {
     if (!hdrs) return 0;
-    const char* v;
-    size_t vn;
-    /* chunked 请求体：连接状态机只按 Content-Length 消费，不解析 chunk 边界 */
-    if (px_find_header(hdrs, hdrs_len, "transfer-encoding", &v, &vn) &&
-        px_token_has(v, vn, "chunked"))
-        return -1;
     /* A7：行遍历收集全部 Content-Length —— 重复且值不一致 → 非法（RFC 7230
-     * §3.3.3），原先只取第一个导致 body 消费错位、状态机等不齐余量而挂起。 */
+     * §3.3.3），原先只取第一个导致 body 消费错位、状态机等不齐余量而挂起。
+     * 第108轮：同遍统计全部 transfer-encoding 头 —— 原先只查第一个 TE 头，
+     * "TE: identity" + "TE: chunked" 的第二个被漏过，chunked 残体绕过 A8
+     * 拒绝直接进连接状态机（外部压测实测返回 200 而非 400）。任一 TE 含
+     * chunked、或 TE 头重复出现（合并语义 RFC 7230 §3.3.3 复杂，保守拒绝
+     * 防请求走私）→ 返回 -1（调用方 400 拒绝）。 */
     long long first = 0;
     int seen = 0;
+    int te_count = 0, te_chunked = 0;
     size_t i = 0;
     while (i < hdrs_len) {
         size_t eol = i;
         while (eol < hdrs_len && hdrs[eol] != '\n') eol++;
         size_t line_end = eol;
         if (line_end > i && hdrs[line_end - 1] == '\r') line_end--;
+        if (line_end - i >= 18 && hdrs[i + 17] == ':' &&
+            nl_px_ci_starts(hdrs + i, line_end - i, "transfer-encoding")) {
+            te_count++;
+            const char* tv = hdrs + i + 18;
+            size_t tn = line_end - (i + 18);
+            while (tn && (*tv == ' ' || *tv == '\t')) { tv++; tn--; }
+            if (px_token_has(tv, tn, "chunked")) te_chunked = 1;
+        }
         if (line_end - i >= 15) {   /* "content-length:" 15 字节 */
             const char* name = hdrs + i;
             const char* colon = name + 14;
@@ -811,6 +823,7 @@ long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len) {
         }
         i = eol + 1;
     }
+    if (te_chunked || te_count > 1) return -1;   /* chunked / 重复 TE：无法安全消费 */
     return seen ? first : 0;   /* 无 CL 头 → 0；重复一致 → 该值 */
 }
 
@@ -844,8 +857,8 @@ long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,
     if (ka_out) *ka_out = 0;
     if (!hdrs) return 0;
 
-    int te_chunked = 0, te_seen = 0;                 /* 第一个 transfer-encoding 头 */
-    int conn_close = 0, conn_ka = 0, conn_seen = 0;  /* 第一个 connection 头 */
+    int te_chunked = 0, te_seen = 0;                 /* 全部 transfer-encoding 头统计 */
+    int conn_close = 0, conn_ka = 0;                 /* 全部 connection 头统计（任一含 close 即关） */
     long long first = 0;
     int cl_seen = 0, cl_bad = 0;
 
@@ -859,21 +872,23 @@ long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,
         size_t llen = le - ls;
         const char* line = hdrs + ls;
         /* 与 px_find_header 同规则：name 后紧跟 ':'，且不区分大小写前缀匹配 */
-        if (!te_seen && llen > 17 && line[17] == ':' &&
+        if (llen > 17 && line[17] == ':' &&
             nl_px_ci_starts(line, llen, "transfer-encoding")) {
-            te_seen = 1;
+            /* 第108轮：统计全部 TE 头（原 !te_seen 只认第一个，"TE: identity"
+             * +"TE: chunked" 第二个漏过 → chunked 绕过 A8 拒绝）；任一含
+             * chunked 或 TE 头重复出现，末尾统一判 -1（与 content_length 同规则）。 */
+            te_seen++;
             const char* v = line + 18;
             size_t vn = le - (ls + 18);
             while (vn && (*v == ' ' || *v == '\t')) { v++; vn--; }
-            te_chunked = px_token_has(v, vn, "chunked");
-        } else if (!conn_seen && llen > 10 && line[10] == ':' &&
+            if (px_token_has(v, vn, "chunked")) te_chunked = 1;
+        } else if (llen > 10 && line[10] == ':' &&
                    nl_px_ci_starts(line, llen, "connection")) {
-            conn_seen = 1;
             const char* v = line + 11;
             size_t vn = le - (ls + 11);
             while (vn && (*v == ' ' || *v == '\t')) { v++; vn--; }
-            conn_close = px_token_has(v, vn, "close");
-            conn_ka    = px_token_has(v, vn, "keep-alive");
+            if (px_token_has(v, vn, "close")) conn_close = 1;
+            if (px_token_has(v, vn, "keep-alive")) conn_ka = 1;
         } else if (llen >= 15 && line[14] == ':' &&
                    nl_px_ci_starts(line, llen, "content-length")) {
             /* 与 nl_px_req_content_length 相同的值解析与 A7 dup 判定 */
@@ -899,7 +914,7 @@ long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,
     }
 
     long long cl = cl_bad ? -1 : (cl_seen ? first : 0);
-    if (te_chunked) cl = -1;   /* chunked 优先级与原实现一致（先于 CL 判定） */
+    if (te_chunked || te_seen > 1) cl = -1;   /* chunked 优先 + 重复 TE 保守拒绝（第108轮） */
     if (ka_out) {
         if (cl < 0 || !proto) *ka_out = 0;
         else if (strcmp(proto, "HTTP/1.1") == 0) *ka_out = conn_close ? 0 : 1;

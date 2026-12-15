@@ -2285,8 +2285,11 @@ typedef struct {
 typedef struct pr_mig_item {
     int  cfd;                  // 客户端 fd（源已 EPOLL_CTL_DEL、未 close）
     int  src_slot;             // 源实例槽号（日志/诊断）
+    int  src_eng;              // 源引擎号（失败日志必含源/目标标识，红线要求）
     int  pending;              // 本批尝试导出总数（首项有效）
-    int  skipped;              // 本批导出被拒数（首项有效）
+    int  skipped;              // 本批导出被拒数（首项有效，源侧循环结束回填）
+    int  src_failed;           // 源侧内部失败数（首项有效，同上回填——账目
+                               // pending == moved + skipped + failed 的组成部分）
     int64_t t0_ms;             // 迁移开始时刻（首项有效，单调钟）
     int  meta;                 // 1=首项（携带元数据）
     /* ---- 槽位状态（与 accept 初始化同源）---- */
@@ -3120,17 +3123,20 @@ static uint64_t pr_ev_pack(int idx, int is_up, int fd) {
            (((uint32_t)idx & 0x3FFFFFFFu) | (is_up ? 0x40000000u : 0u));
 }
 
-// 把 proxy 连接注册进 epoll：客户端 + 上游双 fd，EAGAIN 自动 re-attach
-static void pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
+// 把 proxy 连接注册进 epoll：客户端 + 上游双 fd，EAGAIN 自动 re-attach。
+// 第108轮：返回 epoll_ctl(客户端) 结果（0 成功，-1 失败）——迁移导入路径
+// 必须检查（挂失败即 fd 悬挂成僵尸槽），其余调用点沿用旧语义不检查。
+static int pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN | EPOLLRDHUP;
     ev.data.u64 = pr_ev_pack(idx, 0, cfd);
-    epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &ev);
+    int rc = epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &ev);
     if (ufd > 0) {
         ev.data.u64 = pr_ev_pack(idx, 1, ufd);  // 低32位 0x40000000 标记"上游侧"
         epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &ev);
     }
+    return rc;
 }
 
 /* ============================================================
@@ -3196,7 +3202,12 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
 
     /* 收集空闲候选（完整判定在 export 内，这里只做粗筛减少 malloc） */
     int* cand = (int*)malloc(sizeof(int) * (size_t)(eng->cap > 0 ? eng->cap : 1));
-    if (!cand) return;
+    if (!cand) {
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                         "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                         eng->idx);
+        return;
+    }
     int nc = 0;
     for (int si = 0; si < eng->cap; si++) {
         if (!(eng->pr_state[si] & PR_ST_ACTIVE)) continue;
@@ -3211,33 +3222,59 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
     int m = nc < diff ? nc : diff;
     if (m <= 0) { free(cand); return; }
 
+    /* 第108轮：两遍执行——先全部导出（账目定稿），再入队（元数据就绪）。
+     * 原单遍实现在入队时写时点账目，失败发生在首项之后会丢；且回填式修复
+     * 有竞态（目标线程安全点自检可先于回填读到半成品），故改为定稿后入队，
+     * 链表可见即数据完整（wake_pipe 之外，自检路径同样安全）。 */
+    pr_mig_item_t** arr = (pr_mig_item_t**)malloc(sizeof(*arr) * (size_t)m);
+    if (!arr) {
+        free(cand);
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                         "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                         eng->idx);
+        return;
+    }
     int64_t t0 = pr_pool_now_ms();
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_START,
                      "Web: migration started (slot %d -> slot %d, pending %d)",
                      eng->idx, dst_idx, m);
-    int skipped = 0, queued = 0;
+    int skipped = 0, src_failed = 0, n_ok = 0;
     for (int i = 0; i < m; i++) {
         pr_mig_item_t* it = (pr_mig_item_t*)calloc(1, sizeof(pr_mig_item_t));
-        if (!it) { skipped++; continue; }
+        if (!it) {
+            /* 红线 A-2：内部失败必须 ERROR（含引擎标识与原因码），计入 failed */
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                             "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                             eng->idx);
+            src_failed++;
+            continue;
+        }
         if (pr_mig_export(eng, cand[i], it) != 0) { free(it); skipped++; continue; }
         /* 摘 epoll（fd 不 close）→ 归还源槽（free_slot 不碰 fd，hbuf 已转移） */
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, it->cfd, NULL);
         pr_free_slot(eng, cand[i]);
-        /* 入目标队列（自旋锁；首项携带本批元数据） */
-        it->pending = m; it->skipped = skipped; it->t0_ms = t0;
-        it->meta = (queued == 0) ? 1 : 0;
+        arr[n_ok++] = it;
+    }
+    for (int i = 0; i < n_ok; i++) {   /* 第二遍：元数据定稿后才挂进目标队列 */
+        pr_mig_item_t* it = arr[i];
+        it->pending = m;
+        it->src_eng = eng->idx;
+        it->skipped = skipped;
+        it->src_failed = src_failed;
+        it->t0_ms = t0;
+        it->meta = (i == 0) ? 1 : 0;
         while (__sync_lock_test_and_set(&dst->mig_lock, 1)) { }
         it->next = dst->mig_head;
         dst->mig_head = it;
         __sync_lock_release(&dst->mig_lock);
-        queued++;
     }
+    free(arr);
     free(cand);
-    if (queued == 0) {
+    if (n_ok == 0) {
         /* 全部被拒：本批账目在此闭合（moved=0），目标侧无项可打 */
         nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
-                         "Web: migration done (moved %d, skipped %d, %lldms)",
-                         0, skipped, (long long)(pr_pool_now_ms() - t0));
+                         "Web: migration done (moved %d, skipped %d, failed %d, %lldms)",
+                         0, skipped, src_failed, (long long)(pr_pool_now_ms() - t0));
         return;
     }
     int dst_wp = __atomic_load_n(&dst->wake_pipe[1], __ATOMIC_ACQUIRE);
@@ -3257,17 +3294,20 @@ static void pr_mig_dst_drain(nl_web_engine_t* eng) {
     __sync_lock_release(&eng->mig_lock);
     if (!it) return;
 
-    /* 本批元数据在首项（源侧一次性入队，meta 恰为首项） */
+    /* 本批元数据在首项（源侧定稿后入队，meta 恰为首项） */
     int pending = it->pending, skipped = it->skipped;
+    int src_failed = it->src_failed;
     int64_t t0 = it->t0_ms;
     int moved = 0, failed = 0;
     while (it) {
         pr_mig_item_t* nx = it->next;
         int idx = pr_alloc_slot(eng);
         if (idx < 0) {
-            /* 目标槽位满：ERROR 不许静默（红线 A-2），fd 关闭不泄漏 */
+            /* 目标槽位满：ERROR 不许静默（红线 A-2），fd 关闭不泄漏；
+             * 第108轮：日志必含源/目标标识与 fd（验收按原因码归类断言） */
             nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIGRATE_FAIL,
-                             "Web: migration failed: target slot unavailable (fd closed)");
+                             "Web: migration failed: target slot unavailable (engine %d -> %d, fd %d closed)",
+                             it->src_eng, eng->idx, it->cfd);
             close(it->cfd);
             free(it->hbuf);
             free(it);
@@ -3305,15 +3345,29 @@ static void pr_mig_dst_drain(nl_web_engine_t* eng) {
         if (eng->pr_hbuf_out) eng->pr_hbuf_out[idx] = NULL;
         if (eng->pr_up_buf) eng->pr_up_buf[idx] = NULL;
         if (eng->pr_tls_done) eng->pr_tls_done[idx] = 0;
-        pr_register(eng, idx, it->cfd, 0);              /* EPOLL_CTL_ADD（目标 idx 打包） */
+        if (pr_register(eng, idx, it->cfd, 0) != 0) {   /* EPOLL_CTL_ADD（目标 idx 打包） */
+            /* 挂 epoll 失败 = 槽 ACTIVE 但无事件的僵尸连接（红线 A-2/公共要求3）：
+             * ERROR 带标识 + fd 关闭不泄漏，账目计入 failed。hbuf 已挂槽，
+             * 由 pr_free_slot 统一释放（此处再 free 会 double-free）。 */
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_IMPORT_EPOLL,
+                             "Web: migration failed: import epoll add failed (engine %d -> %d, fd %d: %s, closed)",
+                             it->src_eng, eng->idx, it->cfd, strerror(errno));
+            close(it->cfd);
+            pr_free_slot(eng, idx);
+            failed++;
+            free(it);
+            it = nx;
+            continue;
+        }
         moved++;
         free(it);
         it = nx;
     }
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
-                     "Web: migration done (moved %d, skipped %d, %lldms)",
-                     moved, skipped, (long long)(pr_pool_now_ms() - t0));
-    (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言） */
+                     "Web: migration done (moved %d, skipped %d, failed %d, %lldms)",
+                     moved, skipped, failed + src_failed,
+                     (long long)(pr_pool_now_ms() - t0));
+    (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言，done 三字段直读） */
 }
 
 // ---- P2: 全异步本地输出辅助函数 ----
