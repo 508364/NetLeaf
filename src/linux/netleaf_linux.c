@@ -2859,7 +2859,8 @@ static void* pr_tls_tunnel_thread_linux(void* param) {
     eng->pr_fd_upstream[idx] = 0;
     __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
     char b = 1;
-    ssize_t wn = write(eng->wake_pipe[1], &b, 1);
+    int wp1 = __atomic_load_n(&eng->wake_pipe[1], __ATOMIC_ACQUIRE);  /* 隧道线程跨线程读 */
+    ssize_t wn = wp1 > 0 ? write(wp1, &b, 1) : -1;
     (void)wn;
     __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
     return NULL;
@@ -2951,7 +2952,8 @@ static void* pr_h2_thread_linux(void* param) {
     eng->pr_fd_upstream[idx] = 0;
     __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
     char b = 1;
-    ssize_t wn = write(eng->wake_pipe[1], &b, 1);
+    int wp1 = __atomic_load_n(&eng->wake_pipe[1], __ATOMIC_ACQUIRE);  /* 隧道线程跨线程读 */
+    ssize_t wn = wp1 > 0 ? write(wp1, &b, 1) : -1;
     (void)wn;
     __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
     return NULL;
@@ -3238,11 +3240,11 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
                          0, skipped, (long long)(pr_pool_now_ms() - t0));
         return;
     }
-    if (dst->wake_pipe[1] > 0) {   /* 唤醒目标引擎（安全点消费）；0=目标线程
-                                     * 尚未建 pipe（memset 初值），靠其安全点
-                                     * 自检 mig_head 兜底消费 */
+    int dst_wp = __atomic_load_n(&dst->wake_pipe[1], __ATOMIC_ACQUIRE);
+    if (dst_wp > 0) {              /* 唤醒目标引擎（安全点消费）；-1/0=目标线程
+                                     * 尚未建 pipe，靠其安全点自检 mig_head 兜底 */
         char b = 1;
-        ssize_t wn = write(dst->wake_pipe[1], &b, 1);
+        ssize_t wn = write(dst_wp, &b, 1);
         (void)wn;                   /* 失败则目标下轮自检 mig_head 兜底 */
     }
 }
@@ -4827,11 +4829,19 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     }
     // HTTPS 上游隧道：完成标记数组 + 唤醒管道（隧道线程写，引擎 epoll 读）
     eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
-    eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
-    if (pipe(eng->wake_pipe) == 0) {
-        for (int p = 0; p < 2; p++) {
-            int pf = fcntl(eng->wake_pipe[p], F_GETFL, 0);
-            fcntl(eng->wake_pipe[p], F_SETFL, pf | O_NONBLOCK);
+    /* wake_pipe 跨线程可见（scaler/迁移源线程读写端），初始化与 pipe 结果
+     * 经原子 store 发布，读侧一律原子 load（第104轮 TSan 竞争修复） */
+    __atomic_store_n(&eng->wake_pipe[0], -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&eng->wake_pipe[1], -1, __ATOMIC_RELEASE);
+    {
+        int wp[2] = {-1, -1};
+        if (pipe(wp) == 0) {
+            for (int p = 0; p < 2; p++) {
+                int pf = fcntl(wp[p], F_GETFL, 0);
+                fcntl(wp[p], F_SETFL, pf | O_NONBLOCK);
+            }
+            __atomic_store_n(&eng->wake_pipe[0], wp[0], __ATOMIC_RELEASE);
+            __atomic_store_n(&eng->wake_pipe[1], wp[1], __ATOMIC_RELEASE);
         }
     }
 
@@ -5300,7 +5310,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
          * （fd 仍由目标实例持有），不存在误关窗口。 */
         if (__atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE) >= 0)
             pr_mig_src_flush(eng);
-        if (eng->mig_head) pr_mig_dst_drain(eng);
+        if (__atomic_load_n(&eng->mig_head, __ATOMIC_ACQUIRE))
+            pr_mig_dst_drain(eng);
     }
 
     /* 第104轮阶段二：退出时清空待导入队列（项未导入，关闭 fd 防泄漏） */
@@ -6303,12 +6314,13 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
         }
         if (src >= 0 && best > 0) {
             __atomic_store_n(&s->engines[src].mig_to, slot, __ATOMIC_RELEASE);
-            /* >0：目标/源线程未建 pipe（=0 初值）时靠各自安全点自检兜底，
-             * 不 write(0)（0 是 stdin） */
-            if (s->engines[src].wake_pipe[1] > 0 &&
-                s->engines[slot].wake_pipe[1] > 0) {
+            /* >0：目标/源线程未建 pipe（-1 初值）时靠各自安全点自检兜底，
+             * 不 write(0)（0 是 stdin）；跨线程读一律原子 load */
+            int src_wp = __atomic_load_n(&s->engines[src].wake_pipe[1], __ATOMIC_ACQUIRE);
+            int dst_wp = __atomic_load_n(&s->engines[slot].wake_pipe[1], __ATOMIC_ACQUIRE);
+            if (src_wp > 0 && dst_wp > 0) {
                 char b = 1;
-                ssize_t wn = write(s->engines[src].wake_pipe[1], &b, 1);
+                ssize_t wn = write(src_wp, &b, 1);
                 (void)wn;           /* 唤醒失败则源引擎下轮自检 mig_to 兜底 */
             }
         }

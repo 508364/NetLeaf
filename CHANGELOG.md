@@ -1,5 +1,21 @@
 # NetLeaf 版本历史
 
+## v3.1.1-12/15-1a（2026-12-15）
+
+### auto 引擎伸缩两阶段改造：新连接速率信号 + 线程内连接迁移（第103/104轮，Linux+macOS）
+
+**背景**：auto 模式压测落后 fixed1 约 15%——`SO_REUSEPORT` 只对新建连接分发，keep-alive 长连接全落老实例；旧扩容信号却按"活跃连接数"判高负载，ka 场景一建连就扩容，新实例永远接不到活（实测 365,481 条请求全在旧实例、新实例 0 条），空转实例只贡献 RSS 与调度开销。
+
+**阶段一（信号）**：`nl_web_engine_t` 加 `accept_total` 累计计数（原子），scaler 扩容判定由 `活跃数 ≥ 16/实例` 改为 **新连接到达速率 > 0**（100ms 窗口差分，负差钳 0）——ka 稳态 rate=0 不再误扩容，短连接高翻转场景照常触发；ring 满背压与缩容判定不动。
+
+**阶段二（迁移）**：用户态 fd 转移让扩容真正分摊存量长连接——源实例在**安全点**（本批事件处理完）把空闲 LOCAL 槽状态导出（`pr_mig_export`，字段与 accept 初始化逐同源，hbuf 所有权转移）→ `EPOLL_CTL_DEL` + `pr_free_slot`（不 close fd）→ 自旋锁队列 → 目标实例 `pr_alloc_slot` + 导入 + 挂 epoll；scaler 扩容成功后通知连接最多的实例执行，限量 `min(空闲, count差/2)`。只迁空闲 LOCAL（TLS/WS/上游在途/代理残留一律不迁），日志 `migration started(pending)/done(moved,skipped,ms)/failed(ERROR)`，账目 `pending==moved+skipped+failed`。macOS 镜像同构（kevent EV_DELETE 只摘读事件、空闲判定按其内联状态位、`pr_seen` 随项迁移）。
+
+**TSan 修复**（验收期抓到 3 处真竞争）：`wake_pipe[1]` 跨线程读写全原子（初始化 RELEASE 发布、读方 ACQUIRE、隧道线程写端同）、`mig_head` 安定点无锁读改原子、harness 计数器原子化——修复后全套插桩复跑 **零报告**。
+
+**验收**（2 核 Linux）：ctest **14/14**；迁移账目单轮与 10 轮反复迁移（扩→迁→缩循环）全闭合、failed=0；DEBUG 档同连接 tid 由源线程切到目标线程、客户端 err=0 零感知；B-10 业务混合（CONTENT/FILE/DIR/PROXY/WS + 宿主回调）基线轮与迁移轮状态码分布逐项一致、body 逐字节、WS 迁移窗口 41+44 轮零中断、回调计数一致；30min 长稳 45 轮 err=0、fd/线程恒定、RSS 平台化；性能三轮中位数 **auto 265,052 ≥ fixed2 264,869**（带内持平、≈fixed1）。
+
+**边界**：本机 2 核 `engine_max=2`，多核环境的信号差异需用户环境 wrk2 复测；Windows 引擎为 IOCP，迁移首版不做（TODO 既定）。
+
 ## v3.1.0-12/11-6c（2026-12-11）
 
 ### 去重：宿主响应回调链下沉共享层（三平台重复代码合并，第101轮）

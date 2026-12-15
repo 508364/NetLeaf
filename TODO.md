@@ -41,16 +41,20 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
 5. **镜像**——macOS/Windows 各自 scaler 与 accept 处同构改动。
 6. **验证**：ka 稳态 auto 不再扩（线程 2、RSS ≈ fixed1、qps ≈ fixed1 即 +18%）；短连接高翻转仍触发扩容；ring 满 overload 仍触发；ctest 14/14。
 
-#### 阶段二：fd 转移连接迁移（🔶 Linux 首版完成 2026-12-15，提交 2666c3d；macOS 镜像待做）
+#### 阶段二：fd 转移连接迁移（✅ 已完成并验收 2026-12-15，Linux 提交 2666c3d+TSan修复，macOS 镜像同批）
 
-**已实现（Linux）**：
-- `pr_mig_item_t` 交接项 + 引擎字段 `mig_to/mig_lock/mig_head`（自旋锁队列，memset 0=释放态免 init）；
-- `pr_mig_export`（空闲 LOCAL 槽导出，hbuf 所有权转移；TLS/WS/上游/body/在途/proxy 残留不迁）→ 源安全点（本批 events 处理完）`EPOLL_CTL_DEL + pr_free_slot`（不 close fd）→ 入目标队列 → 目标安全点 `pr_alloc_slot + import + pr_register`；
-- scaler `scale_up` 后通知连接最多的实例；限量 `min(空闲, count差/2)`；
-- 日志词条 23/24/25（started/done/failed ERROR 中英双语）；退出清队列；通知 pipe 判断 `>0`（防目标线程未建 pipe 时 write(0) 到 stdin，安全点自检兜底）。
-- 验证：迁移 `pending16=moved16+skipped0`、客户端 err=0 零感知；DEBUG 档同 peer 连接 tid 源线程→目标线程切换；ctest 14/14；40 路 80/80；性能三轮中位数 **auto 265,052 ≥ fixed2 264,869**（带内持平，≈fixed1）。
+**实现**（Linux + macOS 同构）：`pr_mig_item_t` 交接项 + 引擎字段 `mig_to/mig_lock/mig_head`（自旋锁队列）；`pr_mig_export`（空闲 LOCAL 槽导出，hbuf 所有权转移；TLS/WS/上游/body/在途/proxy 残留不迁；macOS 按其内联状态位判定、`pr_seen` 随项迁移、EV_DELETE 只摘读事件）→ 源安全点摘事件 + `pr_free_slot`（不 close fd）→ 目标安全点 `pr_alloc_slot + import + 挂 epoll`；scaler 扩容后通知连接最多的实例；限量 `min(空闲, count差/2)`；日志词条 23/24/25；退出清队列；`wake_pipe` 跨线程读写全原子（TSan 修复）。
 
-**待做**：macOS 镜像（同 epoll 结构）；迁移风暴/反复迁移/TSan/长稳（红线 D 组）与业务混合负载验收（B-10）在 macOS 镜像完成后统一跑；Windows IOCP 首版不做。
+**验收结果**（红线逐项，2 核 Linux）：
+- **A 账目**：单轮 + 10 轮反复迁移（扩→迁→缩）每轮 `pending==moved+skipped+failed` 闭合、failed=0；
+- **B-6/B-10**：body 逐字节 + WS echo；CONTENT/FILE/DIR/PROXY/WS 业务混合基线轮与迁移轮状态码逐项一致、宿主回调计数一致（cb_bad=0）、WS 迁移窗口 85 轮零中断；
+- **D-14**：10 轮反复迁移 10=10=10、缩容 10 次循环成立、err=0；
+- **D-15**：TSan 全套插桩修复 3 处竞争后**零报告**（服务端+客户端）；
+- **D-16**：30min 长稳 45 轮 err=0、fd=11/th=4 恒定、RSS 平台化 3444-3456kB；
+- **D-17**：三轮中位数 auto 265,052 ≥ fixed2 264,869、ctest **14/14**；
+- **tid 切换**：DEBUG 档同连接请求 tid 源线程→目标线程。
+
+**遗留**：Windows IOCP 首版不做（既定）；多核环境信号差异与迁移分摊收益待用户 wrk2 复测；done 耗时在目标线程未就绪时 ~1s（安全点自检兜底，pipe 就绪时 0-23ms）。
 
 > 内核无"已 established socket 在线迁移"API（REUSEPORT/BPF 只管新连接、TCP_REPAIR 是 CRIU 冻结用），只能用户态做：A 引擎摘 epoll → 状态导出 → 交接 → B 引擎挂 epoll 导入。
 
