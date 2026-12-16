@@ -473,10 +473,13 @@ static __thread int g_acc_status;
 
 /* 请求行解析后由平台侧助手按槽位保存 "路径 方法"（见 nl_filesrv.h）。 */
 
-/* 状态码输出（INFO 级一行；line 由槽位提供）。 */
+/* 状态码输出（INFO 级一行；line 由槽位提供）。
+ * 第108轮（P0-2）：改走 nl_log_acc 异步批量通道——每请求同步 write 是
+ * 压测热路径里唯一的系统调用，Windows 上 stderr 同步写实测 QPS 6.6k/5.3万。
+ * 行格式与原 nl_log(INFO,"%s %d") 完全一致。 */
 void nl_filesrv_acc_emit(const char* line, int status) {
     if (line && nl_log_get_level() == NL_LOG_INFO)
-        nl_log(NL_LOG_INFO, "%s %d", line, status);
+        nl_log_acc(line, status);
 }
 
 /* 取走并清零错误状态桥（flush 每次必调，保证不残留到下一请求）。 */

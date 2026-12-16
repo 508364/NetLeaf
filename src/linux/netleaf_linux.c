@@ -171,6 +171,26 @@ static int set_tcp_nodelay(int fd, int enable) {
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 }
 
+/* 第108轮（P0-1 护栏）：客户端发送超时。非阻塞 fd 不受影响（EAGAIN 立即
+ * 返回），仅"临时切阻塞发送"路径生效（101/CONNECT/首包 EAGAIN 补发、
+ * legacy write_full）——对端完全停滞时单次 send 最多阻塞该时长，防止
+ * 引擎/worker 线程被彻底卡死（外部压测 P0：慢客户端可卡死全服务 3.3s）。
+ * 正常慢速传输不受影响（缓冲有进展即返回，不触发超时）。 */
+#ifndef NL_SEND_TIMEOUT_MS
+#define NL_SEND_TIMEOUT_MS 10000
+#endif
+static int set_send_timeout(int fd, int ms) {
+#ifdef SO_SNDTIMEO
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#else
+    (void)fd; (void)ms;
+    return 0;
+#endif
+}
+
 static int set_tcp_keepalive(int fd, int enable, int idle, int interval, int count) {
     int opt = enable ? 1 : 0;
     if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) == -1) {
@@ -3979,6 +3999,7 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         if (cfd < 0) break;
         __atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);  /* scaler 跨线程读，原子 */
         set_tcp_nodelay(cfd, 1);
+        set_send_timeout(cfd, NL_SEND_TIMEOUT_MS);   /* 第108轮：切阻塞发送路径护栏 */
         int idx = pr_alloc_slot(eng);
         if (idx < 0) {
             /* 理论不可达（上方已按 count/free_top 拦截）；兜底：记扩容信号并关闭 */
@@ -6013,6 +6034,7 @@ static int web_worker_accept(nl_web_server_t* server) {
          * 此前漏关 Nagle，keep-alive 连接上响应分段发送时第二段被扣住等
          * 对端 delayed-ACK（约 40ms/请求），小响应 QPS 断崖。 */
         set_tcp_nodelay(c, 1);
+        set_send_timeout(c, NL_SEND_TIMEOUT_MS);   /* 第108轮：legacy 阻塞 write_full 护栏 */
     }
     return c;
 }

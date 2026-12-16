@@ -160,6 +160,24 @@ static int set_tcp_nodelay(int fd, int enable) {
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 }
 
+/* 第108轮（P0-1 护栏，与 Linux 同构）：客户端发送超时——非阻塞 fd 不受影响，
+ * 仅切阻塞发送路径（101/CONNECT/首包补发、legacy write_full）生效，对端
+ * 完全停滞时单次 send 最多阻塞该时长，防引擎/worker 线程被彻底卡死。 */
+#ifndef NL_SEND_TIMEOUT_MS
+#define NL_SEND_TIMEOUT_MS 10000
+#endif
+static int set_send_timeout(int fd, int ms) {
+#ifdef SO_SNDTIMEO
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#else
+    (void)fd; (void)ms;
+    return 0;
+#endif
+}
+
 static int set_tcp_keepalive(int fd, int enable, int idle, int interval, int count) {
     int opt = enable ? 1 : 0;
     if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) == -1) {
@@ -1923,8 +1941,10 @@ typedef struct {
 typedef struct pr_mig_item {
     int  cfd;                  // 客户端 fd（源已 EV_DELETE 摘读事件、未 close）
     int  src_slot;             // 源实例槽号（日志/诊断）
+    int  src_eng;              // 源引擎号（失败日志必含源/目标标识，红线要求）
     int  pending;              // 本批尝试导出总数（首项有效）
-    int  skipped;              // 本批导出被拒数（首项有效）
+    int  skipped;              // 本批导出被拒数（首项有效，源侧循环后定稿再入队）
+    int  src_failed;           // 源侧内部失败数（首项有效，同上——账目组成部分）
     int64_t t0_ms;             // 迁移开始时刻（首项有效，单调钟）
     int  meta;                 // 1=首项（携带元数据）
     /* ---- 槽位状态（与 accept 初始化同源）---- */
@@ -2695,14 +2715,17 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
 
 // 把 proxy 连接注册进 kqueue：客户端 + 上游双 fd，EVFILT_READ
 // kqueue 在 close(fd) 时自动 detach 对应 event，无需 EVFILT_READ + EV_DELETE。
-static void pr_register(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd) {
+// 第108轮：返回 EV_ADD 结果（0 成功，-1 失败）——迁移导入必须检查
+// （挂失败即 fd 悬挂成僵尸槽），其余调用点沿用旧语义不检查。
+static int pr_register(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd) {
     struct kevent ev;
     EV_SET(&ev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
-    kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+    int rc = kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
     if (ufd > 0) {
         EV_SET(&ev, ufd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
         kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
     }
+    return rc < 0 ? -1 : 0;
 }
 
 /* ============================================================
@@ -2768,7 +2791,12 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
 
     /* 收集空闲候选（完整判定在 export 内，这里只做粗筛减少 malloc） */
     int* cand = (int*)malloc(sizeof(int) * (size_t)(eng->cap > 0 ? eng->cap : 1));
-    if (!cand) return;
+    if (!cand) {
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                         "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                         eng->idx);
+        return;
+    }
     int nc = 0;
     for (int si = 0; si < eng->cap; si++) {
         if (eng->pr_state[si] != PR_ST_ACTIVE) continue;   /* 粗筛空闲态（Linux: ACTIVE+phase+role） */
@@ -2781,14 +2809,31 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
     int m = nc < diff ? nc : diff;
     if (m <= 0) { free(cand); return; }
 
+    /* 第108轮：两遍执行（先全部导出账目定稿、再入队），与 Linux 版同构 ——
+     * 原单遍在入队时写时点账目，失败发生在首项之后会丢；链表可见即数据完整。 */
+    pr_mig_item_t** arr = (pr_mig_item_t**)malloc(sizeof(*arr) * (size_t)m);
+    if (!arr) {
+        free(cand);
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                         "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                         eng->idx);
+        return;
+    }
     int64_t t0 = pr_pool_now_ms();
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_START,
                      "Web: migration started (slot %d -> slot %d, pending %d)",
                      eng->idx, dst_idx, m);
-    int skipped = 0, queued = 0;
+    int skipped = 0, src_failed = 0, n_ok = 0;
     for (int i = 0; i < m; i++) {
         pr_mig_item_t* it = (pr_mig_item_t*)calloc(1, sizeof(pr_mig_item_t));
-        if (!it) { skipped++; continue; }
+        if (!it) {
+            /* 红线 A-2：内部失败必须 ERROR（含引擎标识与原因码），计入 failed */
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_CAND_ALLOC,
+                             "Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)",
+                             eng->idx);
+            src_failed++;
+            continue;
+        }
         if (pr_mig_export(eng, cand[i], it) != 0) { free(it); skipped++; continue; }
         /* 摘 kqueue 读事件（fd 不 close）→ 归还源槽（free_slot 不碰 fd，hbuf 已转移）。
          * 空闲槽只有 EVFILT_READ 在册（pr_mac_conn_keep 已摘 EVFILT_WRITE），
@@ -2797,21 +2842,28 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
         EV_SET(&dev, it->cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
         kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
         pr_free_slot(eng, cand[i]);
-        /* 入目标队列（自旋锁；首项携带本批元数据） */
-        it->pending = m; it->skipped = skipped; it->t0_ms = t0;
-        it->meta = (queued == 0) ? 1 : 0;
+        arr[n_ok++] = it;
+    }
+    for (int i = 0; i < n_ok; i++) {   /* 第二遍：元数据定稿后才挂进目标队列 */
+        pr_mig_item_t* it = arr[i];
+        it->pending = m;
+        it->src_eng = eng->idx;
+        it->skipped = skipped;
+        it->src_failed = src_failed;
+        it->t0_ms = t0;
+        it->meta = (i == 0) ? 1 : 0;
         while (__sync_lock_test_and_set(&dst->mig_lock, 1)) { }
         it->next = dst->mig_head;
         dst->mig_head = it;
         __sync_lock_release(&dst->mig_lock);
-        queued++;
     }
+    free(arr);
     free(cand);
-    if (queued == 0) {
+    if (n_ok == 0) {
         /* 全部被拒：本批账目在此闭合（moved=0），目标侧无项可打 */
         nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
-                         "Web: migration done (moved %d, skipped %d, %lldms)",
-                         0, skipped, (long long)(pr_pool_now_ms() - t0));
+                         "Web: migration done (moved %d, skipped %d, failed %d, %lldms)",
+                         0, skipped, src_failed, (long long)(pr_pool_now_ms() - t0));
         return;
     }
     int dst_wp = __atomic_load_n(&dst->wake_pipe[1], __ATOMIC_ACQUIRE);
@@ -2831,17 +2883,20 @@ static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
     __sync_lock_release(&eng->mig_lock);
     if (!it) return;
 
-    /* 本批元数据在首项（源侧一次性入队，meta 恰为首项） */
+    /* 本批元数据在首项（源侧定稿后入队，meta 恰为首项） */
     int pending = it->pending, skipped = it->skipped;
+    int src_failed = it->src_failed;
     int64_t t0 = it->t0_ms;
     int moved = 0, failed = 0;
     while (it) {
         pr_mig_item_t* nx = it->next;
         int idx = pr_alloc_slot(eng);
         if (idx < 0) {
-            /* 目标槽位满：ERROR 不许静默（红线 A-2），fd 关闭不泄漏 */
+            /* 目标槽位满：ERROR 不许静默（红线 A-2），fd 关闭不泄漏；
+             * 第108轮：日志必含源/目标标识与 fd（验收按原因码归类断言） */
             nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIGRATE_FAIL,
-                             "Web: migration failed: target slot unavailable (fd closed)");
+                             "Web: migration failed: target slot unavailable (engine %d -> %d, fd %d closed)",
+                             it->src_eng, eng->idx, it->cfd);
             close(it->cfd);
             free(it->hbuf);
             free(it);
@@ -2868,15 +2923,29 @@ static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
         if (eng->pr_hbuf_out) eng->pr_hbuf_out[idx] = NULL;
         if (eng->pr_up_buf) eng->pr_up_buf[idx] = NULL;
         if (eng->pr_tls_done) eng->pr_tls_done[idx] = 0;
-        pr_register(eng, idx, it->cfd, 0);              /* EVFILT_READ EV_ADD（目标 idx 打包） */
+        if (pr_register(eng, idx, it->cfd, 0) != 0) {   /* EVFILT_READ EV_ADD（目标 idx 打包） */
+            /* 挂 kqueue 失败 = 槽 ACTIVE 但无事件的僵尸连接（红线 A-2/公共要求3）：
+             * ERROR 带标识 + fd 关闭不泄漏，账目计入 failed。hbuf 已挂槽，
+             * 由 pr_free_slot 统一释放（此处再 free 会 double-free）。 */
+            nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIG_IMPORT_EPOLL,
+                             "Web: migration failed: import epoll add failed (engine %d -> %d, fd %d: %s, closed)",
+                             it->src_eng, eng->idx, it->cfd, strerror(errno));
+            close(it->cfd);
+            pr_free_slot(eng, idx);
+            failed++;
+            free(it);
+            it = nx;
+            continue;
+        }
         moved++;
         free(it);
         it = nx;
     }
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
-                     "Web: migration done (moved %d, skipped %d, %lldms)",
-                     moved, skipped, (long long)(pr_pool_now_ms() - t0));
-    (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言） */
+                     "Web: migration done (moved %d, skipped %d, failed %d, %lldms)",
+                     moved, skipped, failed + src_failed,
+                     (long long)(pr_pool_now_ms() - t0));
+    (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言，done 三字段直读） */
 }
 
 // 非阻塞泵：先补发上次未发完的余量（pr_remain），再读新数据转发。
@@ -4307,6 +4376,7 @@ static void pr_engine_accept_all(nl_web_macos_engine_t* eng, int listen_fd) {
          * 漏设，小响应包与未发完的请求 ACK 粘连会引入约 40ms 延迟）。macOS 无
          * accept4，保留 accept+fcntl。 */
         set_tcp_nodelay(cfd, 1);
+        set_send_timeout(cfd, NL_SEND_TIMEOUT_MS);   /* 第108轮：切阻塞发送路径护栏 */
         int si = pr_alloc_slot(eng);
         if (si < 0) {
             __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
@@ -4996,6 +5066,7 @@ static int web_worker_accept(nl_web_server_t* server) {
          * keep-alive 连接上响应分段发送时第二段被扣住等对端 delayed-ACK
          * （约 40ms/请求），小响应 QPS 断崖。 */
         set_tcp_nodelay(c, 1);
+        set_send_timeout(c, NL_SEND_TIMEOUT_MS);   /* 第108轮：legacy 阻塞 write_full 护栏 */
     }
     return c;
 }

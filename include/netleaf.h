@@ -803,6 +803,22 @@ NL_API int nl_log_set_file(const char* path, size_t max_bytes, int keep);
 NL_API void nl_log_close_file(void);
 
 /**
+ * @brief 输出一行 INFO 访问日志（异步批量，第108轮）。
+ *
+ * 与 nl_log(INFO,...) 字节格式一致，但热路径只入有界环、由后台线程
+ * 按 5ms 批量写 stderr/文件（P0-2：每请求同步 write 在 Windows 压测下
+ * 使 QPS 掉至 1/8）。设置了 callback 时退化为同步分发（保持既有语义）；
+ * ERROR/WARN 等其他日志始终同步。line 为 "路径 方法"，输出行尾随 status。
+ */
+NL_API void nl_log_acc(const char* line, int status);
+
+/**
+ * @brief 排空异步访问日志缓冲（测试断言前 / 进程退出钩子）。
+ * 返回时调用时刻前写入的访问日志行已全部落到 sink。
+ */
+NL_API void nl_log_flush(void);
+
+/**
  * @brief Log a message
  */
 NL_API void nl_log(nl_log_level_t level, const char* format, ...);

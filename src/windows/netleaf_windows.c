@@ -2101,6 +2101,11 @@ static const nl_px_pool_ops g_pr_pool_ops = {
 // 完成事件往返，256 并发短连接建连时 backlog 溢出、客户端 connect 排队 45ms；
 // 批量预投让内核并行完成握手，accept 不再串行。
 #define PR_ACCEPT_PENDING 16
+/* 第108轮（P0-1 护栏）：客户端发送超时（毫秒）——阻塞 send/本地响应锁外
+ * 发送对"完全停滞"对端的兜底；正常慢速传输有进展不触发。可 -D 覆盖。 */
+#ifndef NL_SEND_TIMEOUT_MS
+#define NL_SEND_TIMEOUT_MS 10000
+#endif
 // 第191轮：延迟关闭数组容量（完成事件处理段收集、离开 pr_loop_cs 后统一执行）
 #define PR_DEFER_CLOSE_MAX 32
 
@@ -2108,14 +2113,27 @@ static const nl_px_pool_ops g_pr_pool_ops = {
 // kind=PR_DEFER_CLOSE：has_plan=1 按 plan 发送响应头+body 后关闭（CONTENT 快路径；
 // 第204轮起仅 ka=0 且无 DRAIN 时入队，ka=1 走同步路径发完复用）；
 // kind=PR_DEFER_RECV ：post 首包 WSARecv（accept 路径的内核调用移出锁，~150us/次）。
+// kind=PR_DEFER_LOCAL（第108轮，P0-1）：本地响应"发送+收口"整体出锁 ——
+//   原实现切阻塞后同步 send/TransmitFile/读盘装缓存全在 pr_loop_cs 内，
+//   单个慢客户端卡死全部完成处理（外部压测：10MB 慢读卡全服务 3.3s）。
+//   锁内只做 plan 构建/回调/状态快照，发送与回锁收口由 consume loop 执行。
 #define PR_DEFER_CLOSE 0
 #define PR_DEFER_RECV  1
+#define PR_DEFER_LOCAL 2
 typedef struct pr_defer {
     int    kind;                // PR_DEFER_*
     SOCKET fd;                  // 待关闭/待 post 的连接
-    int    has_plan;            // 1=按 plan 发送（kind=CLOSE）
+    int    has_plan;            // 1=按 plan 发送（kind=CLOSE/LOCAL）
     nl_px_local_plan plan;      // 内嵌拷贝（head[1024] 内嵌数组，必须整体拷出栈）
-    int    idx;                 // kind=RECV：ring slot（cctx/buf 由 consume loop 按 idx 取）
+    int    idx;                 // kind=RECV：ring slot；kind=LOCAL：槽号
+    /* PR_DEFER_LOCAL 专用（锁内快照，收口判断全用这些，不再碰事件局部量） */
+    int    built;               // 1=plan 有效；0=404 错误响应
+    int    ka_bit;              // 请求 keep-alive 位
+    int    has_drain;           // 请求体未收齐需 DRAIN
+    int    residual;            // hbuf 管道化残留字节数
+    int    status;              // 响应状态码（404 路径固定 404）
+    char   path[512];           // 请求路径（FILE 缓存查询用；超长截断=缓存 miss
+                                // 回退 TransmitFile，正确性不受影响）
 } pr_defer_t;
 
 struct nl_web_server {
@@ -3001,6 +3019,15 @@ cleanup_fail:
 static void pr_post_accept_slot(nl_web_server_t* s, SOCKET listen_sock, int k) {
     if (!s->running || !s->pr_accept_ctxs || !s->pr_accept_addrs) return;
     if (k < 0 || k >= PR_ACCEPT_PENDING) return;
+    /* 第108轮（P0-3）：先查后建 —— 消费循环 200ms 超时分支每轮全量补投
+     * 16 槽，原实现先 WSASocket 再发现槽已占用即建了又销毁：多线程下高频
+     * 空转 socket 创建/关闭（外部压测：与全局锁竞争叠加成 200~450ms 周期
+     * 长尾）。快速路径一次锁内读跳过已占用槽，零系统调用；claim 互斥仍在
+     * 下方（双查防竞态）。 */
+    EnterCriticalSection(&s->pr_accept_cs);
+    int busy = (s->pr_accept_paused || s->pr_accept_socks[k] != INVALID_SOCKET);
+    LeaveCriticalSection(&s->pr_accept_cs);
+    if (busy) return;
     SOCKET cs = WSASocket(s->af ? s->af : AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (cs == INVALID_SOCKET) return;
     // claim 槽位：与完成分支的 clear、其它线程的补投互斥（背压检查也在此读，
@@ -3051,6 +3078,13 @@ static pr_iocp_ctx_t* pr_adopt_client_locked(nl_web_server_t* s, int idx, SOCKET
     // 第211轮：engine accept 后补关 Nagle（legacy AcceptEx 完成处已关，engine
     // 此前漏设，小响应包与未发完的请求 ACK 粘连会引入约 40ms 延迟）
     set_tcp_nodelay(new_client, 1);
+    /* 第108轮（P0-1 护栏）：发送超时 —— 本地响应已出锁（pr_local_send_closeout），
+     * 此超时兜底"完全停滞"的对端：阻塞 send 最多等该时长即失败返回，
+     * 防锁外发送线程被永久占住。SO_SNDTIMEO 在 Windows 接受 DWORD 毫秒。 */
+    {
+        DWORD snd_ms = NL_SEND_TIMEOUT_MS;
+        setsockopt(new_client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
+    }
     s->pr_fd_client[idx] = new_client;
     if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();  // P7: accept 即计入活跃
     s->pr_hbuf[idx]     = (char*)malloc(8193);  // +1：留 hbuf[*hlen]='\0' 终止符空间
@@ -3089,6 +3123,126 @@ static inline void pr_close_defer(pr_defer_t* arr, int* n, SOCKET fd) {
     } else {
         closesocket(fd);
     }
+}
+
+/* 第108轮（P0-1）：本地响应"发送 + 收口"——从 pr_loop_cs 内整体移出。
+ *
+ * 背景：原实现完成处理段持 pr_loop_cs 期间切阻塞同步 send/TransmitFile
+ * （FILE 还含锁内读盘装缓存），单个慢客户端阻塞即串行卡住全部连接的
+ * 完成处理（外部压测实测：10MB 慢读卡全服务 3.3s，DoS 入口）。
+ *
+ * 调用约定：
+ *   - consume loop 锁外调用 = 发送在锁外（慢客户端只卡本消费线程的本连接），
+ *     收口回锁执行（槽状态必须在 pr_loop_cs 下改）；
+ *   - defer 溢出兜底在锁内调用 = Windows CRITICAL_SECTION 递归，等价原
+ *     同步行为（容量 32，单完成事件至多 1 个 LOCAL，理论不可达）。
+ * 收口期间校验槽仍 ACTIVE 且 fd 未变：发送超时窗口（SO_SNDTIMEO 10s）
+ * 短于空闲强关（30s），正常不可达，仅防御。 */
+static void pr_local_send_closeout(nl_web_server_t* s, pr_defer_t* d) {
+    SOCKET cfd = d->fd;
+    u_long nb = 0;
+    ioctlsocket(cfd, FIONBIO, &nb);   /* 临时切阻塞发完（与原实现一致） */
+
+    if (d->has_plan) {
+        nl_px_local_plan* plan = &d->plan;
+        int merged = 0;
+        if (plan->type == NL_PX_LOCAL_FILE) {
+            /* 第98轮 FILE 接内容缓存：stat → 查路由缓存 → miss 锁外读盘安装
+             * → 头+body 一次 WSASend；不满足回退 TransmitFile（原锁内段原样
+             * 搬出，path 用快照：超长截断仅丢缓存命中，正确性不变）。 */
+            uint64_t key = 0;
+            long long fsz = 0;
+            nl_file_cache_t* fc = NULL;
+            if (nl_file_cache_stat(plan->file_path, &key, &fsz)) {
+                EnterCriticalSection(&s->mutex);
+                nl_web_route_t* fr = nl_route_hash_lookup_simple(s, d->path);
+                if (fr && fr->type == NL_ROUTE_TYPE_FILE && fr->fcache &&
+                    nl_file_cache_hit(fr->fcache, key))
+                    fc = fr->fcache;
+                LeaveCriticalSection(&s->mutex);
+                if (!fc && d->built && plan->type == NL_PX_LOCAL_FILE &&
+                    !s->pr_up[d->idx].req_is_head && plan->file_size > 0 &&
+                    fsz > 0 && fsz <= 10 * 1024 * 1024) {
+                    size_t rlen = 0;
+                    char* rbuf = nl_filesrv_read(plan->file_path, &rlen);
+                    if (rbuf) {
+                        nl_file_cache_t* neu = NULL;
+                        EnterCriticalSection(&s->mutex);
+                        nl_web_route_t* fr2 = nl_route_hash_lookup_simple(s, d->path);
+                        if (fr2 && fr2->type == NL_ROUTE_TYPE_FILE)
+                            neu = nl_file_cache_install(&fr2->fcache, rbuf, rlen, key, fsz);
+                        LeaveCriticalSection(&s->mutex);
+                        if (neu) fc = neu;
+                        else free(rbuf);
+                    }
+                }
+            }
+            if (fc && !s->pr_up[d->idx].req_is_head && plan->file_size > 0 &&
+                fc->len == (size_t)plan->file_size &&
+                (size_t)plan->head_len + fc->len <= (size_t)BUFFER_SIZE) {
+                WSABUF wsb[2];
+                DWORD nseg = 0, sent = 0;
+                if (plan->head_len > 0) {
+                    wsb[nseg].buf = (CHAR*)plan->head;
+                    wsb[nseg].len = (ULONG)plan->head_len;
+                    nseg++;
+                }
+                wsb[nseg].buf = (CHAR*)fc->buf;
+                wsb[nseg].len = (ULONG)fc->len;
+                nseg++;
+                (void)WSASend(cfd, wsb, nseg, &sent, 0, NULL, NULL);
+                merged = 1;
+                nl_file_cache_release(fc);
+            } else if (fc) {
+                nl_file_cache_release(fc);
+            }
+        }
+        if (!merged) {
+            if (plan->head_len > 0)
+                send(cfd, plan->head, (int)plan->head_len, 0);
+            if (plan->type == NL_PX_LOCAL_CONTENT && plan->body_len > 0) {
+                send(cfd, plan->body, (int)plan->body_len, 0);
+            } else if (plan->type == NL_PX_LOCAL_FILE && plan->file_size > 0 &&
+                       !s->pr_up[d->idx].req_is_head) {
+                HANDLE hFile = CreateFileA(plan->file_path, GENERIC_READ,
+                                           FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                                           NULL);
+                if (hFile != INVALID_HANDLE_VALUE) {
+                    TransmitFile(cfd, hFile, 0, 0, NULL, NULL, 0);
+                    CloseHandle(hFile);
+                }
+            }
+        }
+    } else {
+        send_http_error(cfd, 404, "Not Found");
+    }
+
+    /* 收口（原完成处理段内联逻辑；必须持 pr_loop_cs 改槽状态） */
+    EnterCriticalSection(&s->pr_loop_cs);
+    int need_close = 0;
+    int idx = d->idx;
+    if ((s->pr_state[idx] & PR_ST_ACTIVE) && s->pr_fd_client[idx] == cfd) {
+        if (d->built && d->status < 400) {
+            pr_acc_flush(s, idx);   /* INFO 档访问日志：响应完成输出 */
+            if (d->has_drain) {
+                s->pr_state[idx] |= PR_ST_DRAIN;
+                pr_post_drain_recv(s, idx);
+            } else if (d->ka_bit && d->residual == 0) {
+                pr_conn_keep_win(s, idx);
+            } else {
+                /* ka=1 但 hbuf 有管道化残留：暂不支持复用中续解析，
+                 * 按 RFC 允许拒绝 —— 关闭（顺序请求不受影响，残留=0） */
+                need_close = 1;
+            }
+        } else {
+            need_close = 1;   /* 404 等错误响应：关闭（acc flush 由 free_slot 兜底） */
+        }
+        if (need_close) pr_free_slot(s, idx);
+    }
+    /* else：发送期间槽被空闲强关（理论不可达）——fd 已由强关路径关闭 */
+    LeaveCriticalSection(&s->pr_loop_cs);
+    if (need_close) closesocket(cfd);   /* 关闭本就在锁外执行（原 pr_close_defer 语义） */
 }
 
 /* 第205轮 CONNECT：直连隧道目标（nl_proxy_fill_addr 解析 → socket → connect），
@@ -4154,13 +4308,9 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         pr_free_slot(s, idx);
                         return;
                     }
-                    // 非 proxy：临时切阻塞发响应
-                    u_long nb_off = 0;
-                    ioctlsocket(cfd, FIONBIO, &nb_off);
-
-                    // 查路由 + 状态 + 响应头统一由公共层生成（与 H2 进程内分发同源）；
-                    // body 仍按平台最优方式发送：CONTENT 直接 send，FILE 走 TransmitFile 零拷贝。
-                    // 第204轮：keep-alive 由状态机判定（PR_ST_KA 位）传入，头与复用行为一致。
+                    // 第108轮（P0-1）：不再此处切阻塞 —— 发送段整体走
+                    // PR_DEFER_LOCAL 出锁（见 pr_local_send_closeout），此处
+                    // 只构建 plan/回调/快照。socket 保持 IOCP 非阻塞常态。
                     int req_ka_bit = (s->pr_state[idx] & PR_ST_KA) != 0;
                     nl_px_local_plan plan;
                     int built = nl_px_local_plan_build(s, &g_pr_local_ops, path,
@@ -4198,112 +4348,45 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         pr_free_slot(s, idx);
                         return;
                     }
-                    if (built == 1) {
-                        /* 第98轮：FILE 接内容缓存（nl_file_cache，契约见 nl_filesrv.h）：
-                         * stat（mtime+size 复合键，热 reload 判定保留）→ 加锁查路由 → hit；
-                         * miss 且非 HEAD、≤10MB 锁外读盘 → 加锁重查 install（每文件一次）；
-                         * 命中且 fc->len==plan.file_size（防并发变更致 CL 与 body 不符）且
-                         * 头+body 放得下（≤BUFFER_SIZE，对齐 Linux outbuf 8KB 界）→ 头+body
-                         * WSASend 一次发完，不 CreateFile/TransmitFile/CloseHandle；否则回退
-                         * 原 TransmitFile。HEAD 不带 body，本就不 open。 */
-                        int merged = 0;
-                        if (plan.type == NL_PX_LOCAL_FILE) {
-                            uint64_t key = 0;
-                            long long fsz = 0;
-                            nl_file_cache_t* fc = NULL;
-                            if (nl_file_cache_stat(plan.file_path, &key, &fsz)) {
-                                EnterCriticalSection(&s->mutex);
-                                nl_web_route_t* fr = nl_route_hash_lookup_simple(s, path);
-                                if (fr && fr->type == NL_ROUTE_TYPE_FILE && fr->fcache &&
-                                    nl_file_cache_hit(fr->fcache, key))
-                                    fc = fr->fcache;
-                                LeaveCriticalSection(&s->mutex);
-                                if (!fc && !s->pr_up[idx].req_is_head && plan.file_size > 0 &&
-                                    fsz > 0 && fsz <= 10 * 1024 * 1024) {
-                                    /* 未命中：锁外读盘，回锁安装（路由期间可能被移除：重查命中才挂） */
-                                    size_t rlen = 0;
-                                    char* rbuf = nl_filesrv_read(plan.file_path, &rlen);
-                                    if (rbuf) {
-                                        nl_file_cache_t* neu = NULL;
-                                        EnterCriticalSection(&s->mutex);
-                                        nl_web_route_t* fr2 = nl_route_hash_lookup_simple(s, path);
-                                        if (fr2 && fr2->type == NL_ROUTE_TYPE_FILE)
-                                            neu = nl_file_cache_install(&fr2->fcache, rbuf, rlen, key, fsz);
-                                        LeaveCriticalSection(&s->mutex);
-                                        if (neu) fc = neu;   /* rc=1 归本函数，下文 release */
-                                        else free(rbuf);     /* 路由移除/分配失败：回退 TransmitFile */
-                                    }
-                                    /* 读盘失败（文件已删）：fc 仍 NULL，回退原 TransmitFile
-                                     * 路径（文件已删则打不开，与改前行为一致） */
-                                }
-                            }
-                            if (fc && !s->pr_up[idx].req_is_head && plan.file_size > 0 &&
-                                fc->len == (size_t)plan.file_size &&
-                                (size_t)plan.head_len + fc->len <= (size_t)BUFFER_SIZE) {
-                                /* 头+body 两段一次 WSASend 发完（阻塞 socket，语义同共享层
-                                 * nlfs_write_full；每请求省一次文件 open+close） */
-                                WSABUF wsb[2];
-                                DWORD nseg = 0, sent = 0;
-                                if (plan.head_len > 0) {
-                                    wsb[nseg].buf = (CHAR*)plan.head;
-                                    wsb[nseg].len = (ULONG)plan.head_len;
-                                    nseg++;
-                                }
-                                wsb[nseg].buf = (CHAR*)fc->buf;
-                                wsb[nseg].len = (ULONG)fc->len;
-                                nseg++;
-                                (void)WSASend(cfd, wsb, nseg, &sent, 0, NULL, NULL);
-                                merged = 1;
-                                nl_file_cache_release(fc);
-                            } else if (fc) {
-                                nl_file_cache_release(fc);   /* CL 不一致/放不下：回退 TransmitFile，不持引用 */
-                            }
-                        }
-                        if (!merged) {
-                            if (plan.head_len > 0)
-                                send(cfd, plan.head, (int)plan.head_len, 0);
-                            if (plan.type == NL_PX_LOCAL_CONTENT && plan.body_len > 0) {
-                                send(cfd, plan.body, (int)plan.body_len, 0);
-                            } else if (plan.type == NL_PX_LOCAL_FILE && plan.file_size > 0 &&
-                                       !s->pr_up[idx].req_is_head) {
-                                HANDLE hFile = CreateFileA(plan.file_path, GENERIC_READ,
-                                                           FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                                                           NULL);
-                                if (hFile != INVALID_HANDLE_VALUE) {
-                                    TransmitFile(cfd, hFile, 0, 0, NULL, NULL, 0);
-                                    CloseHandle(hFile);
-                                }
-                            }
-                        }
-                        pr_acc_status(s, idx, plan.status);   /* INFO 档访问日志结果码（200/3xx/4xx） */
-                    } else {
-                        send_http_error(cfd, 404, "Not Found");
-                        pr_acc_status(s, idx, 404);   /* INFO 档访问日志结果码 */
+                    /* 第108轮（P0-1）：发送段整体出锁 —— FILE 缓存查询/读盘、
+                     * WSASend/TransmitFile/send 全部移交 PR_DEFER_LOCAL 锁外执行，
+                     * 此处只做状态快照与入队（慢客户端不再卡住 pr_loop_cs）。 */
+                    if (*ndefer < PR_DEFER_CLOSE_MAX) {
+                        pr_defer_t* d = &defer[(*ndefer)++];
+                        memset(d, 0, sizeof(*d));
+                        d->kind = PR_DEFER_LOCAL;
+                        d->fd = cfd;
+                        d->idx = idx;
+                        d->has_plan = (built == 1);
+                        if (built == 1) d->plan = plan;
+                        d->built = built;
+                        d->ka_bit = req_ka_bit;
+                        d->has_drain = has_drain;
+                        d->residual = *hlen;
+                        d->status = (built == 1) ? plan.status : 404;
+                        snprintf(d->path, sizeof(d->path), "%s", path);
+                        pr_acc_status(s, idx, d->status);   /* INFO 档访问日志结果码 */
+                        return;   /* 出锁后 consume loop 执行发送 + 回锁收口 */
                     }
-                    /* 第204轮：状态机收口 —— 响应已发完，不再无条件关闭：
-                     * ① body 未收齐 → 异步 DRAIN，收完再按 KA 位定去向；
-                     * ② ka=1 且无管道化残留 → 复用连接（修复缺陷5 的长连接用例）；
-                     * ③ 其余（ka=0 / 错误响应固定 close / 有残留）→ 延迟关闭。 */
-                    if (built == 1 && plan.status < 400) {
-                        /* INFO 档访问日志：响应完成即输出（drain 判断之前，
-                         * 对应 Linux pr_conn_finish 入口） */
-                        pr_acc_flush(s, idx);
-                        if (has_drain) {
-                            s->pr_state[idx] |= PR_ST_DRAIN;
-                            pr_post_drain_recv(s, idx);
-                            return;
-                        }
-                        if (req_ka_bit && *hlen == 0) {
-                            pr_conn_keep_win(s, idx);
-                            return;
-                        }
-                        /* ka=1 但 hbuf 有管道化残留：暂不支持复用中续解析，
-                         * 按 RFC 允许拒绝 —— 关闭（顺序请求不受影响，残留=0）。 */
+                    /* 溢出兜底（理论不可达：单完成事件至多 1 个 LOCAL < 32）：
+                     * 锁内同步发送+收口 —— CRITICAL_SECTION 递归，等价原行为 */
+                    {
+                        pr_defer_t dbuf;
+                        memset(&dbuf, 0, sizeof(dbuf));
+                        dbuf.fd = cfd; dbuf.idx = idx;
+                        dbuf.has_plan = (built == 1);
+                        if (built == 1) dbuf.plan = plan;
+                        dbuf.built = built; dbuf.ka_bit = req_ka_bit;
+                        dbuf.has_drain = has_drain; dbuf.residual = *hlen;
+                        dbuf.status = (built == 1) ? plan.status : 404;
+                        snprintf(dbuf.path, sizeof(dbuf.path), "%s", path);
+                        pr_acc_status(s, idx, dbuf.status);
+                        pr_local_send_closeout(s, &dbuf);
                     }
-                    // 第191轮：closesocket 延迟到锁外执行（见 consume loop）
-                    pr_close_defer(defer, ndefer, cfd);   // 取消所有 pending I/O
-                    pr_free_slot(s, idx);
+                    return;
+                    /* 第204轮状态机收口（DRAIN/keep/close）已随 PR_DEFER_LOCAL
+                     * 移入 pr_local_send_closeout —— 锁外发送完成后回锁执行；
+                     * 快路径（ka=0 CONTENT）在入队时已锁内 free，均不在此收口。 */
                     return;
                 }
 
@@ -4841,7 +4924,18 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                         (LPOVERLAPPED)&((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[d->idx], NULL);
                 continue;
             }
+            if (d->kind == PR_DEFER_LOCAL) {
+                /* 第108轮（P0-1）：本地响应锁外发送 + 回锁收口 —— 慢客户端
+                 * 只卡本消费线程的本连接，不再串行卡住 pr_loop_cs 全部处理 */
+                pr_local_send_closeout(s, d);
+                continue;
+            }
             if (d->has_plan) {
+                /* 第108轮：原锁内全局切阻塞已删（本地响应改走 PR_DEFER_LOCAL），
+                 * 快路径（ka=0 CONTENT 锁内 free、锁外发完即关）在此自行切阻塞，
+                 * 否则非阻塞 send 遇 EAGAIN 会截断响应。发后即关，无需恢复。 */
+                u_long nb_plan = 0;
+                ioctlsocket(d->fd, FIONBIO, &nb_plan);
                 const char* parts[2];
                 int lens[2];
                 parts[0] = d->plan.head; lens[0] = (int)d->plan.head_len;

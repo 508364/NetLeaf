@@ -192,6 +192,10 @@ static const char* nl__level_name(nl_log_level_t level) {
     return names[level];
 }
 
+/* 文件 sink 单行落盘（持 g_lock；逐行 fflush 保持"崩溃不丢"既有语义）。
+ * nl__emit 与访问日志后台线程共用（第108轮抽出，逻辑不变）。 */
+static void nl__write_file_line(const char* line, size_t n);
+
 /* ============================================================
  * ANSI 颜色（仅 stderr，第194轮）
  * ============================================================ */
@@ -359,26 +363,190 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
         if (n < 0) return;
         if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
         line[n++] = '\n';
-
-        nl__lock();
-        if (g_file) {
-            if (g_max_bytes > 0 &&
-                g_written > 0 &&
-                g_written + (size_t)n > g_max_bytes) {
-                fclose(g_file);
-                g_file = NULL;
-                nl__rotate();
-            }
-            if (g_file) {
-                if (fwrite(line, 1, (size_t)n, g_file) == (size_t)n) {
-                    g_written += (size_t)n;
-                }
-                fflush(g_file);   /* 日志量小，逐条刷盘保证崩溃不丢 */
-            }
-        }
-        nl__unlock();
+        nl__write_file_line(line, (size_t)n);
     }
 }
+
+/* ============================================================
+ * 访问日志异步通道（第108轮，P0-2）
+ *
+ * 背景：INFO 档访问日志每请求一行同步 write。Windows 上 stderr 为同步
+ * 控制台/管道写，压测实测 4 线程 QPS 6.6k（关日志 5.3 万）；POSIX 上
+ * 每行也是热路径里唯一的 write 系统调用。外部压测报告列为 P0。
+ *
+ * 方案：仅访问日志行（nl_log_acc）走有界指针环 —— 生产侧完成格式化
+ * （时间戳/线程 ID 必须是产生时刻的），入环即返回；后台线程按 5ms 批量
+ * drain，按当时 sink 写 stderr/文件。ERROR/WARN 及其他 nl_log 调用保持
+ * 同步（低频、需立即可见）；设置了 callback 时访问日志也走同步分发
+ * （保持既有 callback 语义）。nl_log_flush() 排空（测试与退出钩子）。
+ *
+ * fork 安全（进程模式迁移的硬约束）：POSIX 经 pthread_atfork child 处理器
+ * —— 继承的环内容归父进程（父进程负责写出），子进程线程不存在，标记
+ * 懒重启，下次入环时重新拉起。Windows 无 fork。
+ * ============================================================ */
+#define NL_ACC_RING_SIZE 1024   /* 2 的幂；指针环，容量 = 未消费行数上限 */
+
+static char** g_acc_ring = NULL;
+static unsigned g_acc_head = 0, g_acc_tail = 0;   /* 生产 head / 消费 tail（锁内移动） */
+static unsigned g_acc_dropped = 0;                /* 环满丢弃计数（flush 时报出） */
+static int g_acc_running = 0;                     /* 后台线程存活（fork 后子进程=0） */
+static int g_acc_stop = 0;
+
+#if defined(_WIN32)
+static CRITICAL_SECTION g_acc_cs;
+static INIT_ONCE g_acc_cs_once = INIT_ONCE_STATIC_INIT;
+static CONDITION_VARIABLE g_acc_cv;
+static HANDLE g_acc_thread = NULL;
+static BOOL CALLBACK nl__acc_cs_init(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_acc_cs);
+    InitializeConditionVariable(&g_acc_cv);
+    return TRUE;
+}
+static void nl__acc_lock(void) {
+    InitOnceExecuteOnce(&g_acc_cs_once, nl__acc_cs_init, NULL, NULL);
+    EnterCriticalSection(&g_acc_cs);
+}
+static void nl__acc_unlock(void) { LeaveCriticalSection(&g_acc_cs); }
+#else
+static pthread_mutex_t g_acc_cs = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_acc_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_acc_thread;
+static void nl__acc_lock(void)   { pthread_mutex_lock(&g_acc_cs); }
+static void nl__acc_unlock(void) { pthread_mutex_unlock(&g_acc_cs); }
+#endif
+
+/* 单行落盘（持 g_lock：写入 + 轮转串行；逐行 fflush 保持既有语义）。
+ * nl__emit 与访问日志后台线程共用同一 sink 语义。 */
+static void nl__write_file_line(const char* line, size_t n) {
+    nl__lock();
+    if (g_file) {
+        if (g_max_bytes > 0 &&
+            g_written > 0 &&
+            g_written + n > g_max_bytes) {
+            fclose(g_file);
+            g_file = NULL;
+            nl__rotate();
+        }
+        if (g_file) {
+            if (fwrite(line, 1, n, g_file) == n) {
+                g_written += n;
+            }
+            fflush(g_file);   /* 日志量小，逐条刷盘保证崩溃不丢（原语义保留） */
+        }
+    }
+    nl__unlock();
+}
+
+/* 后台 drain：取走环内全部行，逐行写 stderr + 文件；报告丢弃计数。 */
+static void nl__acc_drain(void) {
+    char* local[NL_ACC_RING_SIZE];
+    unsigned cnt = 0;
+    unsigned dropped;
+
+    nl__acc_lock();
+    while (g_acc_tail != g_acc_head) {
+        local[cnt++] = g_acc_ring[g_acc_tail & (NL_ACC_RING_SIZE - 1)];
+        g_acc_ring[g_acc_tail & (NL_ACC_RING_SIZE - 1)] = NULL;
+        g_acc_tail++;
+    }
+    dropped = g_acc_dropped;
+    g_acc_dropped = 0;
+    nl__acc_unlock();
+
+    for (unsigned i = 0; i < cnt; i++) {
+        size_t n = strlen(local[i]);
+        if (!g_callback) fwrite(local[i], 1, n, stderr);
+        if (g_file) nl__write_file_line(local[i], n);
+        free(local[i]);
+    }
+    if (dropped) {
+        /* 丢弃是内部故障：同步补一条 ERROR（不入环，防再次溢出循环） */
+        nl_log(NL_LOG_ERROR, "access log ring full, %u line(s) dropped", dropped);
+    }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI nl__acc_thread_fn(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        nl__acc_lock();
+        int stop = g_acc_stop;
+        if (!stop && g_acc_tail == g_acc_head)
+            SleepConditionVariableCS(&g_acc_cv, &g_acc_cs, 5);   /* 5ms 批量窗口 */
+        stop = g_acc_stop;
+        nl__acc_unlock();
+        nl__acc_drain();
+        if (stop) break;
+    }
+    return 0;
+}
+#else
+static void* nl__acc_thread_fn(void* arg) {
+    (void)arg;
+    for (;;) {
+        nl__acc_lock();
+        if (!g_acc_stop && g_acc_tail == g_acc_head) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 5 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&g_acc_cv, &g_acc_cs, &ts);
+        }
+        int stop = g_acc_stop;
+        nl__acc_unlock();
+        nl__acc_drain();
+        if (stop) break;
+    }
+    return NULL;
+}
+
+/* fork 子进程：环内容归父（父进程线程负责写出），本侧线程不存在，懒重启 */
+static void nl__acc_fork_child(void) {
+    if (!g_acc_running) return;
+    nl__acc_lock();
+    while (g_acc_tail != g_acc_head) {   /* 丢弃继承的半成品（父进程会写） */
+        free(g_acc_ring[g_acc_tail & (NL_ACC_RING_SIZE - 1)]);
+        g_acc_ring[g_acc_tail & (NL_ACC_RING_SIZE - 1)] = NULL;
+        g_acc_tail++;
+    }
+    g_acc_dropped = 0;
+    g_acc_stop = 0;
+    g_acc_running = 0;
+    nl__acc_unlock();
+}
+#endif
+
+/* 启动后台线程（懒启动；幂等）。环一次性分配。 */
+static void nl__acc_start(void) {
+    static int hook_done = 0;
+    nl__acc_lock();
+    if (!g_acc_ring) {
+        g_acc_ring = (char**)calloc(NL_ACC_RING_SIZE, sizeof(char*));
+        if (!g_acc_ring) { nl__acc_unlock(); return; }   /* 分配失败：退化为不同步写 */
+    }
+    if (g_acc_running) { nl__acc_unlock(); return; }
+    g_acc_stop = 0;
+    g_acc_running = 1;
+#if defined(_WIN32)
+    g_acc_thread = CreateThread(NULL, 0, nl__acc_thread_fn, NULL, 0, NULL);
+    if (!g_acc_thread) g_acc_running = 0;
+#else
+    if (pthread_create(&g_acc_thread, NULL, nl__acc_thread_fn, NULL) != 0)
+        g_acc_running = 0;
+    else
+        pthread_detach(g_acc_thread);   /* 生命周期 = 进程；flush 经环状态同步 */
+#endif
+    if (!hook_done) {
+        hook_done = 1;
+        atexit(nl_log_flush);           /* 退出前排空：最后 ≤5ms 的行不丢 */
+#if !defined(_WIN32)
+        pthread_atfork(NULL, NULL, nl__acc_fork_child);
+#endif
+    }
+    nl__acc_unlock();
+}
+
 
 /* ============================================================
  * 日志来源（第81轮）：每条日志行最前输出 [source]
@@ -457,6 +625,61 @@ NL_API void nl_log_error(const char* format, ...) {
     va_start(ap, format);
     nl__emit(NL_LOG_ERROR, format, ap);
     va_end(ap);
+}
+
+/* ---- 访问日志异步通道（第108轮，P0-2，实现见上文通道段）---- */
+
+NL_API void nl_log_acc(const char* line, int status) {
+    if (!line || g_level != NL_LOG_INFO) return;
+    if (g_callback) { nl_log(NL_LOG_INFO, "%s %d", line, status); return; }  /* callback 保持同步分发 */
+
+    char msg[2048];
+    int m = snprintf(msg, sizeof(msg), "%s %d", line, status);
+    if (m <= 0) return;
+
+    /* 生产侧格式化完整行：时间戳与线程 ID 必须是请求发生时刻的
+     *（后台线程补格式会拿错 tid/时间）。颜色按当前 stderr 状态。 */
+    char buf[2300];
+    int n = nl__format_line(buf, sizeof(buf), NL_LOG_INFO, msg, nl__color_enabled());
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    buf[n++] = '\n';
+
+    nl__acc_start();
+    if (!g_acc_running) { fwrite(buf, 1, (size_t)n, stderr); return; }  /* 启动失败退化同步 */
+
+    char* row = (char*)malloc((size_t)n);
+    if (!row) { fwrite(buf, 1, (size_t)n, stderr); return; }
+    memcpy(row, buf, (size_t)n);
+
+    nl__acc_lock();
+    unsigned used = g_acc_head - g_acc_tail;
+    if (used >= NL_ACC_RING_SIZE) {
+        g_acc_dropped++;          /* 环满：丢本行，drain 侧汇总报 ERROR */
+        free(row);
+    } else {
+        g_acc_ring[g_acc_head & (NL_ACC_RING_SIZE - 1)] = row;
+        g_acc_head++;
+#if defined(_WIN32)
+        WakeAllConditionVariable(&g_acc_cv);
+#else
+        pthread_cond_signal(&g_acc_cv);
+#endif
+    }
+    nl__acc_unlock();
+}
+
+NL_API void nl_log_flush(void) {
+    if (!g_acc_running) return;
+    /* 主动排空到环空（判定空 = 调用时刻前入环的行全部写出）。
+     * 与后台线程并发 drain 安全：各自在锁内取子集。 */
+    for (;;) {
+        nl__acc_lock();
+        int empty = (g_acc_tail == g_acc_head);
+        nl__acc_unlock();
+        if (empty) break;
+        nl__acc_drain();
+    }
 }
 
 /* ============================================================

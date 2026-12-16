@@ -49,8 +49,9 @@ enum {
     NL_LOGMSG_MIG_CAND_ALLOC      = 27,   /* 第108轮：迁移候选项分配失败（源侧）*/
     NL_LOGMSG_MIG_CHAN_SEND       = 28,   /* 第108轮：交接通道发送失败源回滚（阶段三接线）*/
     NL_LOGMSG_MIG_FD_BACKFAIL     = 29,   /* 第108轮：导入失败 fd 回传失败（阶段三接线）*/
-    NL_LOGMSG_MIG_PROC_CRASH      = 30,   /* 第108轮：目标进程崩溃，监督侧恢复（阶段三接线）*/
-    NL_LOGMSG_MIG_TIME_MISMATCH   = 31,   /* 第108轮：时间基准不一致拒绝迁移（阶段三接线）*/
+    /* 37/38：30-36 已被 macOS 段占用，迁移进程模式词条续在 26 段尾部 */
+    NL_LOGMSG_MIG_PROC_CRASH      = 37,   /* 第108轮：目标进程崩溃，监督侧恢复（阶段三接线）*/
+    NL_LOGMSG_MIG_TIME_MISMATCH   = 38,   /* 第108轮：时间基准不一致拒绝迁移（阶段三接线）*/
 
     /* src/macos/netleaf_macos.c */
     NL_LOGMSG_KEVENT_SRV_TRANSIENT = 30,
@@ -112,8 +113,8 @@ static const char* nl_logmsg_26[] = NL_ERROR_MSGS("Web: migration failed: import
 static const char* nl_logmsg_27[] = NL_ERROR_MSGS("Web: migration failed: candidate item allocation failed (engine %d, reason ENOMEM)", "Web: 迁移失败：候选项分配失败（引擎 %d，原因 ENOMEM）");
 static const char* nl_logmsg_28[] = NL_ERROR_MSGS("Web: migration aborted: channel send failed, source rollback (engine %d, fd %d, reason %d)", "Web: 迁移中止：交接通道发送失败，源侧回滚（引擎 %d，fd %d，原因 %d）");
 static const char* nl_logmsg_29[] = NL_ERROR_MSGS("Web: migration failed: fd return failed after import error (engine %d, fd %d, reason %d)", "Web: 迁移失败：导入失败后 fd 回传失败（引擎 %d，fd %d，原因 %d）");
-static const char* nl_logmsg_30[] = NL_ERROR_MSGS("Web: engine process crashed (pid %d, engine %d), restarting", "Web: 引擎进程崩溃（pid %d，引擎 %d），重启恢复中");
-static const char* nl_logmsg_31[] = NL_ERROR_MSGS("Web: migration rejected: time base mismatch (engine %d -> %d, src %lld.%03lld != dst %lld.%03lld)", "Web: 迁移拒绝：时间基准不一致（引擎 %d -> %d，源 %lld.%03lld != 目标 %lld.%03lld）");
+static const char* nl_logmsg_37[] = NL_ERROR_MSGS("Web: engine process crashed (pid %d, engine %d), restarting", "Web: 引擎进程崩溃（pid %d，引擎 %d），重启恢复中");
+static const char* nl_logmsg_38[] = NL_ERROR_MSGS("Web: migration rejected: time base mismatch (engine %d -> %d, src %lld.%03lld != dst %lld.%03lld)", "Web: 迁移拒绝：时间基准不一致（引擎 %d -> %d，源 %lld.%03lld != 目标 %lld.%03lld）");
 
 static const char* nl_logmsg_30[] = NL_ERROR_MSGS("macOS: kevent() transient failure (%d consecutive): %s — service keeps running", "macOS: kevent() 持续瞬时失败(%d次): %s — 服务继续运行");
 static const char* nl_logmsg_31[] = NL_ERROR_MSGS("macOS: kevent() failed: %s (consecutive #%d)", "macOS: kevent() failed: %s (连续第%d次)");
@@ -165,8 +166,8 @@ static inline int nl_log_register_lang(void) {
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_CAND_ALLOC,      nl_logmsg_27);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_CHAN_SEND,       nl_logmsg_28);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_FD_BACKFAIL,     nl_logmsg_29);
-    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_PROC_CRASH,      nl_logmsg_30);
-    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_TIME_MISMATCH,   nl_logmsg_31);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_PROC_CRASH,      nl_logmsg_37);
+    (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_MIG_TIME_MISMATCH,   nl_logmsg_38);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_KEVENT_SRV_TRANSIENT, nl_logmsg_30);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_KEVENT_SRV_FAILED,    nl_logmsg_31);
     (void)nl_lang_add_error(NL_LIB_LOG, NL_LOGMSG_LISTENER_FATAL_MAC,   nl_logmsg_32);
