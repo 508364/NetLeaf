@@ -1,5 +1,27 @@
 # NetLeaf 版本历史
 
+## v3.1.1-12/16-1a（2026-12-16）
+
+### 外部压测报告 P0/P1 修复：本地响应出锁、访问日志异步、accept 空转、TE/CL 走私面（第108轮）
+
+**背景**：外部 Windows 12 核压测与代码审查报告（P0×3 + P1×2）——慢客户端可卡死全服务、默认访问日志拖垮压测吞吐、多线程引擎周期长尾、HTTP 解析存在请求走私面。本批修复跨三平台，能下沉的一律下沉共享层。
+
+**P0-1 慢客户端阻塞全服务（Windows IOCP，报告实测 3.3s 卡死）**：本地响应"发送+收口"整体移出全局 `pr_loop_cs`——新增 `PR_DEFER_LOCAL` 延迟操作：锁内只做 plan 构建/回调/状态快照，锁外执行发送（含 FILE 缓存查询、**锁内读盘装缓存**、WSASend/TransmitFile/send），发完回锁收口（DRAIN/keep/close 校验槽仍 ACTIVE）。慢客户端只卡本消费线程的本连接。溢出兜底（容量 32，单事件至多 1 个，理论不可达）经 CRITICAL_SECTION 递归保持原同步行为。原全局切阻塞删除，快路径（ka=0 CONTENT 锁外发完即关）在执行段自行切阻塞防 EAGAIN 截断。
+
+**P0-2 默认 INFO 访问日志每请求同步 write（共享层，报告实测 QPS 6.6k vs 5.3 万）**：`nl_logsys.c` 新增访问日志异步通道——`nl_log_acc()` 生产侧完成格式化（时间戳/线程 ID 必须是请求发生时刻的）入有界指针环（1024 槽），后台线程 5ms 批量 drain 按当时 sink 写 stderr/文件；ERROR/WARN 及其他 `nl_log` 保持同步（低频、需立即可见），设置了 callback 时访问日志退化为同步分发（既有语义不变）。`nl_log_flush()` 排空（atexit 注册，退出不丢最后 ≤5ms）；POSIX `pthread_atfork` child 处理器清环+懒重启线程（进程模式 fork 硬约束）。`nl__emit` 文件段抽出 `nl__write_file_line` 与后台线程共用（轮转/fflush 语义不变）。
+
+**P0-3 engineThreads>1 周期长尾 200ms~5s（Windows，报告复现）**：`pr_post_accept_slot` 改先查后建——200ms GQCS 超时分支每轮全量补投 16 槽，原实现先 `WSASocket` 再发现槽已占用即建了又销毁，多线程下高频空转 socket 创建/关闭叠加全局锁竞争；现在快速路径一次锁内读跳过已占用槽（零系统调用），claim 双查互斥保留。
+
+**P1-4 HTTP 解析与代理安全（共享层 `nl_proxy_core.c`，三平台同修）**：`nl_px_req_content_length` 与 `nl_px_req_eval` 改为遍历**全部** `Transfer-Encoding` 头——原只查第一个，`TE: identity` + `TE: chunked` 第二个被漏过，chunked 残体绕过 A8 拒绝直接进连接状态机（外部压测实测返回 200 而非 400）；任一 TE 含 chunked、或 TE 头重复出现（合并语义 RFC 7230 §3.3.3 复杂，保守拒绝防走私）一律 -1 → 400。`Connection` 头同轮改全遍历（任一含 close 即不复用）。代理请求重组 `nl_px_build_request` 透传时防御性丢弃 `transfer-encoding`（引擎不支持 chunked，透传会与重组后的 Content-Length 语义冲突）。
+
+**三平台发送超时护栏**：客户端 fd 统一 `SO_SNDTIMEO`（宏 `NL_SEND_TIMEOUT_MS` 默认 10s，可 -D 覆盖）——非阻塞路径不受影响（EAGAIN 立即返回），仅"临时切阻塞发送"路径（101/CONNECT/首包 EAGAIN 补发、legacy `nlfs_write_full`、Windows 锁外发送）生效，对端完全停滞时有界返回；正常慢速传输有进展不触发。Linux/macOS 在 engine+legacy accept 处设置（`set_send_timeout`），Windows 在 `pr_adopt_client_locked` 设置（DWORD 毫秒）。
+
+**迁移日志补齐（TODO 迁移公共要求第 3 条）**：失败路径 ERROR 词条——25 改带参（源/目标引擎+fd）、新增 26 导入挂 epoll 失败（Linux/macOS 检查 `pr_register` 返回值，失败 ERROR+close+failed 计入账目，原先挂失败=僵尸槽静默悬挂）、27 候选项分配失败（源侧 calloc 不再静默进 skipped）；`migration done` 词条 24 增加 `failed` 字段（账目 `pending==moved+skipped+failed` 日志直读）。28-31（通道发送失败回滚/fd 回传失败/进程崩溃恢复/时间基准不一致拒绝）词条注册完毕，阶段三接线时启用。**顺带修复账目缺陷**：原单遍实现在入队时写时点 `skipped`，失败发生在首项之后会丢（验收 skipped=0 未暴露）——改两遍执行（先全部导出账目定稿、再入队），链表可见即数据完整（原"回填"方案有目标线程自检竞态，弃用）。
+
+**验证**（2 核 Linux，构建 0 警告 0 错误）：ctest **14/14**；TE/CL 六用例 6/6（正常 CL 200、chunked 400、**重复 TE 修复点 400**、重复 CL 冲突 400、TE:identity+CL 200、TE:gzip+CL 200）；访问日志异步行数/格式与同步逐字节一致、86251 条压测行零丢失、INFO/WARN/DEBUG 三档吞吐持平（188k~198k，日志不再成瓶颈）；扩容迁移回归——60 条空闲 ka + 86131 短连接风暴 → `migration started (pending 30)` → `done (moved 30, skipped 0, failed 0, 0ms)` 账目闭合、60 条迁移后全部可用；mingw `-fsyntax-only` **error 0**（新警告清零）；macOS 桩头 + `-D__APPLE__` clang 语法 **0 错误**。
+
+**边界**：Windows P0-1/P0-3 实际效果待用户 Windows 环境复测（本机仅语法与逻辑审查；慢客户端专项、多线程长尾、`recv 10060` 对照报告场景回归）；P1 报告中代理路径阻塞 send 已由 SO_SNDTIMEO 有界化（异步化留后续）；chunked 请求体支持仍为 400 拒绝（设计取舍不变，支持解析为独立需求）；P1-5（legacy 开关口径、连接槽上限、缓存边界）按报告建议待核心修复后补测。
+
 ## v3.1.1-12/15-1a（2026-12-15）
 
 ### auto 引擎伸缩两阶段改造：新连接速率信号 + 线程内连接迁移（第103/104轮，Linux+macOS）
