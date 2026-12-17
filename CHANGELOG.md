@@ -2,6 +2,22 @@
 
 ## v3.1.1-12/15-1a（2026-12-15）
 
+### 复测建议四项收尾：访问日志快路径、超长 URI 防 RST、auto 扩容 1s 长尾双防线、默认双消费线程（第109轮）
+
+**背景**：Linux 复测报告（8 逻辑核，基于 c589e60）"建议与待办"共 5 项——4 项需代码处置（第 5 项测试进程已清理，无遗留），其中日志开销为重点。全部并入本版本，不新开编号。
+
+**访问日志开销优化（共享层 `nl_logsys.c`，报告实测 Linux -26% / Windows -45%）**：消融实测格式化占 INFO 档全部开销的 95%，故新增 `nl__format_acc` 手工拼接快路径——parts 数组分段 memcpy（前缀/源/级别/时间戳/正文）+ status/tid 手写十进制，省掉双 snprintf 与 msg 中转，"INFO " 按 5 宽度对齐保持列宽，着色开启时回退原 `nl__format_line` 路径。配套第一批优化：访问日志槽改内联结构（`{unsigned short len; char data[240]}`，4096 槽免逐行 malloc，超 240B 罕见行走同步写退化）；后台唤醒 1ms 节流（锁内比较单调时钟，后台 5ms 超时兜底不丢行）；后台线程 16KB 栈缓冲逐行拼批、一次 write 落盘（轮转/fflush 按批）；启动后 `g_acc_running` 原子快速路径省每行 start 锁。A/B 归一化（2 核 Linux，INFO/WARN 档）：优化前 -37%/-45% → 优化后 **-14%/-18%**；行格式与同步路径逐段正则一致、压测行零丢失。
+
+**超长 URI 的 400 响应被 RST 冲掉（Linux/macOS 两平台）**：错误响应写完立即 close，对端窗口未及读走的字节随 RST 复位，>8KB URI 的 400 到不了客户端。公共层新增 `nl_filesrv_close_graceful(fd)`：`shutdown(SHUT_WR)` 半关 → 非阻塞排空已写数据（256KB 上限）→ 仅当确有在途数据或 poll 发现 pending 时才等 10ms → 二轮排空 → close；无残留错误时零等待。引擎错误响应路径（首行未收齐、parse 失败、CONNECT 403、CONNECT 头满、头满、CL 非法共 6 处）全部接线；长 URI 测试 5 档（含 8200/9000/10000 字节）全部稳定收到 400。
+
+**Windows P0-1 收尾：默认消费线程 ≥2（报告建议）**：`nl_web_start` 中 `engine_threads_cfg <= 0`（默认 auto）时取 2 个 IOCP 完成消费线程——慢客户端卡住其一时另一个照常服务，不再出现单线程下 3.3s 全服务停摆；显式 `nl_web_set_engine_threads(1)` 仍尊重用户选择。mingw `-fsyntax-only` error 0，实机效果待 Windows 环境复测。
+
+**auto 首请求 ~1.0s 长尾（Linux+macOS，报告与 epoll_wait 1000ms 吻合）**：DIAG 实证根因为扩容时新引擎线程 init 尚未建 wake_pipe（初值 0），源实例已被连接事件唤醒并抢先完成导出入队，scaler 迟到的 `write(src_wp)` 只让源二次 flush（n_ok=0 早退）不再通知目标——目标首次 `epoll_wait`/`kevent` 睡满 1000ms 超时才自检导入。双防线修复：①目标线程进事件循环前自检 `mig_head` 有项即导入；②scaler 轮询等目标 pipe 就绪（2000×100µs，上限 200ms）后写 src 的同时**直达写 dst**。本机 4/4 组 worst 9.9~12.6ms（修复前 2/3 扩容轮复现 ~1.01s）；迁移回归账目闭合（pending 15 = moved 15 + skipped 0 + failed 0）。
+
+**验证**（2 核 Linux，构建 0 警告 0 错误）：ctest **14/14**；auto 长尾 4/4 组通过；迁移回归账目闭合、60 条 ka 全程 err=0；长 URI 5 档全过；访问日志格式逐段一致、零丢失；mingw error 0；macOS 桩 clang 语法 0 错误。
+
+**边界**：Windows 默认双消费线程与防 RST 修复的实机效果待用户 Windows 环境复测；日志开销剩余 -14%/-18% 主要落在环锁与 write 系统调用本身，进一步降低应按场景关闭访问日志或降档（`nl_log_set_level`），不再压缩异步通道（有界环存在丢行风险）；auto 多核信号差异与迁移分摊收益待用户 wrk2 复测。
+
 ### 外部压测报告 P0/P1 修复：本地响应出锁、访问日志异步、accept 空转、TE/CL 走私面（第108轮）
 
 **背景**：外部 Windows 12 核压测与代码审查报告（P0×3 + P1×2）——慢客户端可卡死全服务、默认访问日志拖垮压测吞吐、多线程引擎周期长尾、HTTP 解析存在请求走私面。本批修复跨三平台，能下沉的一律下沉共享层。
