@@ -2256,6 +2256,16 @@ static void pr_mac_conn_close(nl_web_macos_engine_t* eng, int idx) {
     pr_free_slot(eng, idx);
 }
 
+/* 第109轮：错误响应（400/403 等）后优雅关闭 —— 接收缓冲可能仍有客户端
+ * 在途的请求头/体，直接 close 会发 RST 冲掉已发响应（超长头场景实测）。
+ * shutdown+排空+close 由共享层提供；close 自动 detach kqueue。 */
+static void pr_mac_conn_close_graceful(nl_web_macos_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    pr_mac_conn_release_up(eng, idx);
+    if (cfd >= 0) nl_filesrv_close_graceful(cfd);
+    pr_free_slot(eng, idx);
+}
+
 /* keep-alive 复用：清 per-请求状态、摘客户端写事件、恢复非阻塞，
  * 保留槽位与连接。hbuf 中的管道化残留（pr_hdr_len）刻意保留 —— 由
  * pr_mac_conn_finish 判定（macOS 解析内联在事件循环，残留按 RFC
@@ -3436,6 +3446,14 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     int flags = fcntl(listen_fd, F_GETFL, 0);
     fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK);
 
+    /* 第109轮：进事件循环前先做一次迁移安全点自检 —— 修复外部复测的
+     * auto 首请求 ~1.01s 长尾：源实例可能在本线程 init（wake_pipe 未建，
+     * dst_wp=0）期间被连接事件唤醒并抢先完成导出入队，此后无人再通知
+     * 本线程（scaler 迟到的 write 只唤醒源二次 flush，n_ok=0 早退），
+     * 本线程首次 kevent(1s) 超时才自检导入。与 Linux 同构。 */
+    if (__atomic_load_n(&eng->mig_head, __ATOMIC_ACQUIRE))
+        pr_mig_dst_drain(eng);
+
     struct kevent events[256];
 
     // P7: 空闲超时（slowloris 防护）。0=默认 30s；<=0 视为默认
@@ -3658,7 +3676,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                                                  path, sizeof(path),
                                                  proto, sizeof(proto)) != 0) {
                         send_http_error(cfd, 400, "Bad Request");
-                        pr_mac_conn_close(eng, idx);   // 第204轮：错误响应固定 close
+                        pr_mac_conn_close_graceful(eng, idx);   /* 第109轮：防 RST */
                         continue;
                     }
                     /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
@@ -3683,7 +3701,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         }
                         if (!allowed) {
                             send_http_error(cfd, 403, "Forbidden");
-                            pr_mac_conn_close(eng, idx);
+                            pr_mac_conn_close_graceful(eng, idx);   /* 第109轮：防 RST */
                             continue;
                         }
                         /* 请求头必须收齐（\r\n\r\n）：否则等更多字节，满 8KB 则 400 */
@@ -3692,7 +3710,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         if (!che) {
                             if (*hlen >= 8192) {
                                 send_http_error(cfd, 400, "Bad Request");
-                                pr_mac_conn_close(eng, idx);
+                                pr_mac_conn_close_graceful(eng, idx);   /* 第109轮：防 RST */
                             }
                             continue;
                         }
@@ -3843,7 +3861,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                             if (*hlen >= 8192) {
                                 // 首包头过大：拒绝，避免无限等待
                                 send_http_error(cfd, 400, "Bad Request");
-                                pr_mac_conn_close(eng, idx);   // 第204轮：错误响应固定 close
+                                pr_mac_conn_close_graceful(eng, idx);   /* 第109轮：超长头主路径，防 RST */
                             }
                             continue;   // 头未收全：保持 *hlen 累积，等下一次可读事件
                         }
@@ -3881,7 +3899,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                              * 一律 400 拒绝并关闭（原 cl=0 继续：非法值回 200、
                              * 残体滞留缓冲被当新请求解析导致挂起）。 */
                             send_http_error(cfd, 400, "Bad Request");
-                            pr_mac_conn_close(eng, idx);
+                            pr_mac_conn_close_graceful(eng, idx);   /* 第109轮：body 残留防 RST */
                             continue;
                         }
                         if (req_ka) eng->pr_state[idx] |= PR_ST_KA;
@@ -5396,14 +5414,32 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
         }
         if (src >= 0 && best > 0) {
             __atomic_store_n(&s->engines[src].mig_to, slot, __ATOMIC_RELEASE);
+            /* 第109轮：先等新引擎线程完成 init（建好 wake_pipe）—— 新线程
+             * init（calloc 槽数组/kqfd/pipe）通常 <10ms。无此同步点时目标
+             * pipe=-1，源 flush 里 write(dst_wp) 跳过（>0 才写），目标线程
+             * 睡在 kevent(1s) 不被唤醒，要到超时才安全点自检导入：
+             * 外部复测的 auto 首请求 ~1.01s 长尾即此路径（与 Linux 同构）。
+             * 轮询上限 200ms（100µs 步进）；超时仍走原自检兜底。 */
+            int dst_wp = -1;
+            for (int wait_i = 0; wait_i < 2000; wait_i++) {
+                dst_wp = __atomic_load_n(&s->engines[slot].wake_pipe[1], __ATOMIC_ACQUIRE);
+                if (dst_wp > 0) break;
+                usleep(100);
+            }
             /* >0：目标/源线程未建 pipe（-1 初值）时靠各自安全点自检兜底，
              * 不 write(0)（0 是 stdin）；跨线程读一律原子 load */
             int src_wp = __atomic_load_n(&s->engines[src].wake_pipe[1], __ATOMIC_ACQUIRE);
-            int dst_wp = __atomic_load_n(&s->engines[slot].wake_pipe[1], __ATOMIC_ACQUIRE);
             if (src_wp > 0 && dst_wp > 0) {
                 char b = 1;
                 ssize_t wn = write(src_wp, &b, 1);
                 (void)wn;           /* 唤醒失败则源引擎下轮自检 mig_to 兜底 */
+                /* 第109轮：scaler 同时直接通知目标 —— 源可能在本等待窗口内
+                 * 已被连接事件唤醒并抢先完成导出入队，其 flush 时 dst pipe
+                 * 未建（0）跳过 write，随后 scaler 迟到的 src write 只会让源
+                 * 二次 flush（n_ok=0 早退）不再通知目标 → 目标睡满 kevent 超时。
+                 * 这里补一发直达通知（目标 init 尾自检为第二道防线）。 */
+                ssize_t wn2 = write(dst_wp, &b, 1);
+                (void)wn2;
             }
         }
     }

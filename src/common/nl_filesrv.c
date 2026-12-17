@@ -33,6 +33,9 @@
     #include <netinet/in.h>
     #include <arpa/inet.h>
     #include <errno.h>
+    #include <fcntl.h>        /* nl_filesrv_close_graceful：非阻塞排空 */
+    #include <poll.h>         /* nl_filesrv_close_graceful：在途字节短等 */
+    #include <unistd.h>       /* close */
     #define NLFS_SOCK(fd) ((int)(fd))
 #endif
 
@@ -487,6 +490,56 @@ int nl_filesrv_acc_take_status(void) {
     int s = g_acc_status;
     g_acc_status = 0;
     return s;
+}
+
+/* 响应后优雅关闭（契约见 nl_filesrv.h，第109轮修复超长头 400 被 RST 冲掉）：
+ * SHUT_WR（响应+FIN 送达）→ 非阻塞排空 → 仅当确有残留时短 poll 等在途 →
+ * 补排空 → close。无残留的错误响应零等待（poll 不进入）；超长头场景队列
+ * 有剩余字节 → 10ms 窗覆盖在途（该路径为异常路径，罕见延迟可接受）。 */
+void nl_filesrv_close_graceful(intptr_t fd) {
+    char sink[1024];
+    size_t drained = 0;
+
+#if defined(_WIN32)
+    SOCKET s = NLFS_SOCK(fd);
+    shutdown(s, SD_SEND);
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    for (int round = 0; round < 2; round++) {
+        while (drained < 256 * 1024) {
+            int r = recv(s, sink, (int)sizeof(sink), 0);
+            if (r > 0) { drained += (size_t)r; continue; }
+            break;   /* SOCKET_ERROR：WOULDBLOCK=队列空 / 对端已关 */
+        }
+        if (round == 0) {
+            /* 有残留（客户端仍在发）→ 等在途字节到达再补一轮；
+             * 队列本空 → 有 pending 数据也补一轮，否则直接收尾 */
+            WSAPOLLFD p; p.fd = s; p.events = POLLIN; p.revents = 0;
+            if (drained == 0 && WSAPoll(&p, 1, 0) <= 0) break;
+            if (WSAPoll(&p, 1, 10) <= 0) break;
+        }
+    }
+    closesocket(s);
+#else
+    int fd_i = (int)fd;
+    shutdown(fd_i, SHUT_WR);
+    int flags = fcntl(fd_i, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd_i, F_SETFL, flags | O_NONBLOCK);
+    for (int round = 0; round < 2; round++) {
+        while (drained < 256 * 1024) {
+            ssize_t r = recv(fd_i, sink, sizeof(sink), 0);
+            if (r > 0) { drained += (size_t)r; continue; }
+            break;   /* EAGAIN=队列已空；0=对端已关 */
+        }
+        if (round == 0) {
+            struct pollfd p; p.fd = fd_i; p.events = POLLIN; p.revents = 0;
+            if (drained == 0 && poll(&p, 1, 0) <= 0) break;   /* 无残留无 pending：零等待收尾 */
+            if (poll(&p, 1, 10) <= 0) break;                  /* 等在途，补一轮排空 */
+        }
+    }
+    if (flags >= 0) fcntl(fd_i, F_SETFL, flags);
+    close(fd_i);
+#endif
 }
 
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {

@@ -2209,7 +2209,8 @@ struct nl_web_server {
     void*  pr_iocp_up_ctx;      // [cap] 上游侧 OVERLAPPED 上下文（pr_iocp_ctx_t*）
     void*  pr_iocp_cw_ctx;      // [cap] 客户端写侧 OVERLAPPED 上下文（补发上游→客户端余量）
     // P6/P7 配置字段（与 Linux 对齐；Windows IOCP 引擎暂不启用多实例，仅记字段不生效）
-    int engine_threads_cfg;   // P6: 引擎实例数（0=自动单实例；Linux SO_REUSEPORT）
+    int engine_threads_cfg;   // P6: 引擎实例数（0=默认 2 个 IOCP 消费线程，第109轮；
+                              // 显式 nl_web_set_engine_threads(n) 按用户值）
     int max_conns_cfg;        // P6: 总连接预算（0=自动 ncpu*64）
     int idle_timeout_ms;      // P7: 空闲超时 ms（0=默认 30000）
     int force_legacy_pool;    // P5: 强制走 legacy worker 池（0=默认引擎）
@@ -2897,8 +2898,14 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     // P6: engine_threads>1 时创建额外 IOCP 消费线程跑同一完成循环。
     // 注：Windows engine_threads=IOCP 消费线程数；当前完成处理经 pr_loop_cs 临界区
     // 串行化，多线程主要提升 GQCS 取包并发（语义正确优先，不做无锁化改造）。
+    // 第109轮（P0-1 收尾，外部复测建议）：默认 cfg==0 起步 2 个消费线程 ——
+    // 单消费线程下本地响应发送（已出 pr_loop_cs，但仍在本线程顺序执行）被
+    // 慢客户端占住即卡死全部完成处理（10MB 慢读实测 3.3s 全站停顿）；2 线程
+    // 下慢连接只占其一。显式 nl_web_set_engine_threads(1) 尊重用户选择。
     {
-        int extra = s->engine_threads_cfg - 1;
+        int eff = s->engine_threads_cfg;
+        if (eff <= 0) eff = 2;
+        int extra = eff - 1;
         if (extra > 0) {
             s->pr_engine_threads = (HANDLE*)calloc((size_t)extra, sizeof(HANDLE));
             if (s->pr_engine_threads) {

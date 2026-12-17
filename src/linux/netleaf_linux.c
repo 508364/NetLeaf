@@ -4308,7 +4308,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (*hlen < 8192) return;
             send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            close(eng->pr_fd_client[idx]);
+            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
             pr_free_slot(eng, idx);
             return;
         }
@@ -4322,7 +4322,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
             if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            close(eng->pr_fd_client[idx]);
+            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
             pr_free_slot(eng, idx);
             return;
         }
@@ -4350,7 +4350,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (!allowed) {
                 send_http_error(eng->pr_fd_client[idx], 403, "Forbidden");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                close(eng->pr_fd_client[idx]);
+                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 403 */
                 pr_free_slot(eng, idx);
                 return;
             }
@@ -4363,7 +4363,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 if (*hlen < 8192) return;
                 send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                close(eng->pr_fd_client[idx]);
+                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
                 return;
             }
@@ -4545,7 +4545,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 if (*hlen < 8192) return;
                 send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                close(eng->pr_fd_client[idx]);
+                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：超长头主路径，防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
                 return;
             }
@@ -4565,7 +4565,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                  * 状态机等不齐余量而挂起。 */
                 send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                close(eng->pr_fd_client[idx]);
+                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：body 残留防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
                 return;
             }
@@ -4940,6 +4940,13 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK);
 
     struct epoll_event events[256];
+    /* 第109轮：进事件循环前先做一次迁移安全点自检 —— 修复外部复测的
+     * auto 首请求 ~1.01s 长尾：源实例可能在本线程 init（wake_pipe 未建，
+     * dst_wp=0）期间被连接事件唤醒并抢先完成导出入队，此后无人再通知
+     * 本线程（scaler 迟到的 write 只唤醒源二次 flush，n_ok=0 早退），
+     * 本线程首次 epoll_wait 睡满 1000ms 超时才自检导入。 */
+    if (__atomic_load_n(&eng->mig_head, __ATOMIC_ACQUIRE))
+        pr_mig_dst_drain(eng);
 
     // P7: 空闲超时（slowloris 防护）。0=默认 30s；<=0 视为默认
     int idle_ms = s->idle_timeout_ms;
@@ -6390,14 +6397,33 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
         }
         if (src >= 0 && best > 0) {
             __atomic_store_n(&s->engines[src].mig_to, slot, __ATOMIC_RELEASE);
+            /* 第109轮：先等新引擎线程完成 init（建好 wake_pipe）—— 新线程
+             * init（calloc 槽数组/epfd/pipe）通常 <10ms。无此同步点时目标
+             * pipe=-1，源 flush 里 write(dst_wp) 跳过（>0 才写），目标线程
+             * 睡在 epoll_wait(1000) 不被唤醒，要到超时才安全点自检导入：
+             * 外部复测的 auto 首请求 ~1.01s 长尾即此路径（阶段一记录的
+             * "pipe 未就绪双峰 ~1000ms"，本机复现 2/3 扩容轮命中）。
+             * 轮询上限 200ms（100µs 步进）；超时仍走原自检兜底。 */
+            int dst_wp = -1;
+            for (int wait_i = 0; wait_i < 2000; wait_i++) {
+                dst_wp = __atomic_load_n(&s->engines[slot].wake_pipe[1], __ATOMIC_ACQUIRE);
+                if (dst_wp > 0) break;
+                usleep(100);
+            }
             /* >0：目标/源线程未建 pipe（-1 初值）时靠各自安全点自检兜底，
              * 不 write(0)（0 是 stdin）；跨线程读一律原子 load */
             int src_wp = __atomic_load_n(&s->engines[src].wake_pipe[1], __ATOMIC_ACQUIRE);
-            int dst_wp = __atomic_load_n(&s->engines[slot].wake_pipe[1], __ATOMIC_ACQUIRE);
             if (src_wp > 0 && dst_wp > 0) {
                 char b = 1;
                 ssize_t wn = write(src_wp, &b, 1);
                 (void)wn;           /* 唤醒失败则源引擎下轮自检 mig_to 兜底 */
+                /* 第109轮：scaler 同时直接通知目标 —— 源可能在本等待窗口内
+                 * 已被连接事件唤醒并抢先完成导出入队，其 flush 时 dst pipe
+                 * 未建（0）跳过 write，随后 scaler 迟到的 src write 只会让源
+                 * 二次 flush（n_ok=0 早退）不再通知目标 → 目标睡满 epoll 超时。
+                 * 这里补一发直达通知（目标 init 尾自检为第二道防线）。 */
+                ssize_t wn2 = write(dst_wp, &b, 1);
+                (void)wn2;
             }
         }
     }

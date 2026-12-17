@@ -181,6 +181,19 @@ void nl_filesrv_log_dispatch(intptr_t fd, const char* method, const char* path,
 void nl_filesrv_acc_emit(const char* line, int status);   /* INFO 级输出一行（level 再判） */
 int  nl_filesrv_acc_take_status(void);                    /* 取走并清零错误状态桥（无则0） */
 
+/**
+ * @brief 响应后优雅关闭：shutdown 写半关 → 非阻塞排空接收缓冲 → close。
+ *
+ * 第109轮（修复超长请求头 400 被 RST 冲掉）：响应发出后直接 close，若接收
+ * 队列仍有未读字节（客户端在途的请求头剩余部分），内核发 RST 可能冲掉对端
+ * 尚未读取的响应 —— 实测请求头 >8KB 时 400 响应被 ConnectionReset 冲掉。
+ * 先 SHUT_WR 让响应+FIN 送达，排空本地队列，poll 短窗等在途字节到达后
+ * 再补一轮排空，最后 close 走正常 FIN 序列。排空限量 256KB 防恶意灌流；
+ * 限内排不干则容忍可能的 RST（尽力语义）。调用前须摘除事件注册，fd 由
+ * 本函数关闭。
+ */
+void nl_filesrv_close_graceful(intptr_t fd);
+
 #ifdef __cplusplus
 }
 #endif
