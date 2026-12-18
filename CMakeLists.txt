@@ -252,6 +252,9 @@ set(NETLEAF_COMMON_SOURCES
     # 访问控制（IP 黑白名单 / Token / HTTP Basic Auth，
     # REST 路由守卫与 nl_server 全局共用；平台无关）
     src/common/nl_access.c
+    # 第112轮合并同类项：JSON/TOML 解析与序列化（原三引擎内嵌同构
+    # 实现约 2190 行收敛为单份；平台无关，含 pretty 序列化与转义输出）
+    src/common/nl_json_toml.c
 )
 
 set(NETLEAF_CORE_SOURCES
