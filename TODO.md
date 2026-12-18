@@ -64,7 +64,7 @@
 - **高危**：chunked 解块十六进制整数溢出 → 堆越界写（`nl_h2_dechunk`/`pl_dechunk` 两份重复实现）——抽公共安全实现 `nl_px_dechunk` 并加固，ASan 复验零报告。
 - **中危**：`h2_send_headers` 容量 `H2_MAX_FRAME_SIZE - offset` 无符号下溢——头块改独立缓冲编码 + 按 16384 拆 HEADERS/CONTINUATION。
 - **低危 6 项**：文件缓存 rc 竞态（死亡标记 CAS 协议）、HPACK 懒构建状态机、WINDOW_UPDATE clamp、PUSH_PROMISE PRIORITY 偏移、HPACK 错误上抛、`hpack_set_max_size` clamp。
-- **未尽事项**：审计仅覆盖约 2 万行（`src/common`/`src/http` 等），三平台引擎/MQTT/QUIC/TLS3 约 6 万行未逐行审计——如需继续，待用户指示。
+- **未尽事项**：~~审计仅覆盖约 2 万行~~ **已补完**——第111轮 5 路并行审计剩余约 5 万行（三平台引擎/MQTT/QUIC/TLS/common+http 剩余），20 余个高价值区域逐行核实，未发现新缺陷，无代码变更（详见 CHANGELOG 第111轮小节与 Project-Record）。至此全量约 7 万行审计完成。
 
 ### auto 模式扩容：阶段一信号 + 阶段二线程迁移 + 阶段三进程迁移 + 模式选择 API
 

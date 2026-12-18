@@ -2,6 +2,21 @@
 
 ## v3.1.1-12/15-1a（2026-12-15）
 
+### 剩余代码全量审计：约 5 万行，未发现新缺陷（第111轮，无代码变更）
+
+**背景**：第110轮审计覆盖约 2 万行后，本轮补齐剩余区域——5 路并行审计（Linux 引擎 / Windows+macOS 引擎 / MQTT / QUIC+TLS2+TLS3 / common+http 剩余），合计约 5 万行，按数据流密集与安全边界选出 20 余个高价值区域逐行核实。
+
+**核实范围与结论**（全部有代码证据，逐行读码判断）：
+
+- **协议解析边界**：MQTT 剩余长度 varint（4 字节上限强制、逐步边界检查）与属性段跳过（64 位下加法不回绕、检查先于跳过）；QUIC varint（1/2/4/8 字节有界）、CRYPTO/STREAM/H3 帧解析（`p+dl>len` 检查先于截断，32 位截断无损因 `quic_hp_remove` 先校验 length ≤ datagram 实际长度）、长包解密路径（`length < pn_len+tag` 与 `pn_offset+pn_len+ct+tag > len` 双重防线）；H2 明文收帧（扩容有界、`memmove` 前移量 ≤ 已消费、协议违规断连）。
+- **内存构造**：MQTT PUBLISH 构造（`props_write` 返回 `size_t` 恒非负、容量检查在每步 memcpy 前、scratch 为复用缓冲）；WS 出帧与上游转发 `memmove`（容量检查先于拷贝、64KB 上限显式判定）；Windows `strcpy(g_pr_pre_path)`（源 `path[4096]` 经 `nl_px_parse_request_line` 保证 NUL+截断，两缓冲同大）。
+- **并发与生命周期**：`g_pr_pre_route/pre_path` 为 TLS（无跨线程覆盖）；Windows 槽位 alloc/free 配对且 free 时递增 conn_id 作废迟到完成事件；IOCP 消费循环全程在 `pr_loop_cs` 临界区（单线程设计）；MQTT `free(c)` 由调用点注释警示、单线程链表稳定；文件迁移两遍账目数学闭合（pending = moved+skipped+failed）。
+- **安全边界**：`nl_access` 凭据恒定时间比较、前缀匹配 fail-safe（截断只致拒绝）、XFF 取最右且校验合法 IP；`nl_uri` 路径遍历防护完整（normalize 拒 `..`/`\0`/控制字符 + 拼接 + realpath 二次校验 + `nl__under` 前缀）；`nl_ws_frame` 掩码 4 字节已计入边界、64 位长度 32 位防护（第4b轮已加固）；`nl_px_pool` 链表摘除与计数配对。
+
+**结论**：第107-110轮修复覆盖充分，本轮未发现新的可利用缺陷，**无代码变更**。备查的边缘观察（不构成缺陷，未改动）：`pr_free_slot` 防重入依赖调用方纪律（conn_id 作废已兜底串台）；MQTT `max_packet_size` 检查在构造后（先构造再丢弃，语义正确）；MQTT topic 来自 2 字节 wire 字段天然 ≤65535，转发长度字段无截断风险。
+
+**验证**：工作区无改动，构建/ctest 状态与第110轮推送一致（14/14、ASan PoC 零报告、三平台语法检查通过）。
+
 ### 外部代码审计修复：chunked 解块整数溢出、H2 头块容量下溢、引用计数竞态等八项（第110轮）
 
 **背景**：外部代码审计与压力测试报告（WSL 环境，ASan 动态复现 + 静态走查），结论摘要为高危 1 项（已 ASan 复现）、中危 1 项、低危/健壮性 6 项；回归基线 ctest 14/14。全部修复并入本版本。
