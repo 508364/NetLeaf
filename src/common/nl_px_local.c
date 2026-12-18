@@ -206,38 +206,8 @@ static int pl_chunk_complete(const char* d, size_t n) {
     }
 }
 
-static char* pl_dechunk(const char* d, size_t n, size_t* out_len) {
-    char* out = (char*)malloc(n ? n : 1);
-    if (!out) return NULL;
-    size_t off = 0, w = 0;
-    for (;;) {
-        size_t i = off;
-        while (i + 1 < n && !(d[i] == '\r' && d[i + 1] == '\n')) i++;
-        if (i + 1 >= n) break;
-        unsigned long long sz = 0;
-        int any = 0;
-        for (size_t k = off; k < i; k++) {
-            char c = d[k];
-            int v = -1;
-            if (c >= '0' && c <= '9') v = c - '0';
-            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
-            else break;
-            sz = sz * 16 + (unsigned)v;
-            any = 1;
-        }
-        if (!any) break;
-        off = i + 2;
-        if (sz == 0) break;
-        if (off + (size_t)sz > n) break;
-        memcpy(out + w, d + off, (size_t)sz);
-        w += (size_t)sz;
-        off += (size_t)sz;
-        if (off + 2 <= n) off += 2;
-    }
-    *out_len = w;
-    return out;
-}
+/* 第110轮：pl_dechunk（与 nl_h2_dechunk 逐字重复且有整数溢出越界写）
+ * 收敛到公共层 nl_px_dechunk（nl_proxy_core.c），此处仅留调用。 */
 
 static int pl_read_http1(pl_fd fd, int idle_ms, int is_head,
                          int* out_status, char** out_hdrs, size_t* out_hlen,
@@ -337,7 +307,7 @@ static int pl_read_http1(pl_fd fd, int idle_ms, int is_head,
             body = (char*)malloc(1);
             blen = 0;
         } else if (chunked) {
-            body = pl_dechunk(buf + body_off, bl, &blen);
+            body = nl_px_dechunk(buf + body_off, bl, &blen);
         } else {
             size_t take = (cl >= 0 && (size_t)cl < bl) ? (size_t)cl : bl;
             body = (char*)malloc(take ? take : 1);

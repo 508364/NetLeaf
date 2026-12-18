@@ -126,8 +126,10 @@ static void test_shortname_accessors(void) {
 
 /* ============================================================
  * mock io：捕获最后一次写入的帧（不触网）
+ * 第110轮：64 → 64KB —— h2_send_headers 超长头块分帧回归需要
+ * 捕获 >16KB 的整批写出（原 64B 会截断）。
  * ============================================================ */
-static uint8_t g_captured[64];
+static uint8_t g_captured[65536];
 static size_t  g_captured_len;
 
 static int mock_write(struct nl_http_io* io, nl_http_handle_t handle,
@@ -609,6 +611,110 @@ static void test_http1_boundaries(void) {
     }
 }
 
+/* ============================================================
+ * 第110轮（外部审计）：dechunk 整数溢出 PoC + 超长头块分帧回归
+ * ============================================================ */
+
+/* nl_px_dechunk 位于 src/common/nl_proxy_core.c（netleaf_core 提供），
+ * 本测试 include 路径不含 src/common，此处按同签名 extern 声明。 */
+extern char* nl_px_dechunk(const char* d, size_t n, size_t* out_len);
+
+static void test_dechunk_safety(void) {
+    printf("\n[用例] nl_px_dechunk 整数溢出防护（第110轮高危 PoC）\n");
+    size_t out_len = 0;
+    char* out;
+
+    /* 正常解块回归 */
+    const char* ok = "5\r\nHELLO\r\n0\r\n\r\n";
+    out = nl_px_dechunk(ok, strlen(ok), &out_len);
+    expect("正常块长度", (int)out_len, 5);
+    expect("正常块内容", out && memcmp(out, "HELLO", 5) == 0 ? 1 : 0, 1);
+    free(out);
+
+    /* 多块 + 大小写混合十六进制（RFC 7541 无关，纯 chunked 样例） */
+    const char* multi = "4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n";
+    out = nl_px_dechunk(multi, strlen(multi), &out_len);
+    expect("多块长度", (int)out_len, 23);
+    expect("多块内容", out && memcmp(out, "Wikipedia in\r\n\r\nchunks.", 23) == 0 ? 1 : 0, 1);
+    free(out);
+
+    /* PoC 1：FFFFFFFFFFFFFFFF —— sz*16+v 回绕 + off+sz 回绕绕过检查，
+     * 原实现 memcpy 近 SIZE_MAX（ASan negative-size-param 已复现） */
+    const char* evil1 = "FFFFFFFFFFFFFFFF\r\nAAAA";
+    out = nl_px_dechunk(evil1, strlen(evil1), &out_len);
+    expect("PoC FFFF.. 不崩溃", out != NULL ? 1 : 0, 1);
+    expect("PoC FFFF.. 长度 0", (int)out_len, 0);
+    free(out);
+
+    /* PoC 2：10000000000000000（2^64，17 位十六进制） */
+    const char* evil2 = "10000000000000000\r\nAAAA";
+    out = nl_px_dechunk(evil2, strlen(evil2), &out_len);
+    expect("PoC 2^64 不崩溃", out != NULL ? 1 : 0, 1);
+    expect("PoC 2^64 长度 0", (int)out_len, 0);
+    free(out);
+
+    /* 声明长度超过剩余数据：减法比较截断，不越界 */
+    const char* trunc = "100\r\nABC";
+    out = nl_px_dechunk(trunc, strlen(trunc), &out_len);
+    expect("声明超量不崩溃", out != NULL ? 1 : 0, 1);
+    expect("声明超量长度 0", (int)out_len, 0);
+    free(out);
+
+    /* 截断在 chunk 行中间 */
+    const char* cut = "ABC";
+    out = nl_px_dechunk(cut, strlen(cut), &out_len);
+    expect("截断行长度 0", (int)out_len, 0);
+    free(out);
+}
+
+static void test_h2_send_headers_split(void) {
+    printf("\n[用例] h2_send_headers 超长头块分帧（第110轮中危）\n");
+
+    struct nl_http2_connection conn;
+    h2_connection_init(&conn, 0);
+
+    static nl_http_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.status = 200;
+    /* 24 个头 × 1000B value ≈ 24KB > 16384 → 必须拆 HEADERS+CONTINUATION。
+     * 原实现容量传 H2_MAX_FRAME_SIZE - offset，offset 达 16384 后 size_t
+     * 下溢 → hpack 越界写（ASan 级问题），且截断成残缺 HPACK。 */
+    static char vals[MAX_HEADERS][1200];
+    resp.header_count = 24;
+    for (int i = 0; i < resp.header_count; i++) {
+        snprintf(resp.headers[i].name, MAX_HEADER_NAME, "x-custom-%d", i);
+        memset(vals[i], 'a' + (i % 26), 1000);
+        vals[i][1000] = '\0';
+        resp.headers[i].value = vals[i];
+    }
+
+    struct nl_http2_stream* stream = h2_find_or_create_stream(&conn, 1);
+    expect("建流", stream != NULL ? 1 : 0, 1);
+
+    g_captured_len = 0;
+    int rc = h2_send_headers(&g_mock_io, 0, &conn, stream, &resp);
+    expect("send_headers 返回 0", rc, 0);
+    expect("捕获两帧整批", g_captured_len > H2_MAX_FRAME_SIZE + 9 ? 1 : 0, 1);
+
+    /* 首帧：HEADERS、满帧 16384、无 END_HEADERS、带 END_STREAM（无正文） */
+    int f1_len = g_captured[0] | (g_captured[1] << 8) | (g_captured[2] << 16);
+    expect("首帧 HEADERS", g_captured[3] == NL_H2_FRAME_HEADERS ? 1 : 0, 1);
+    expect("首帧满帧 16384", f1_len == H2_MAX_FRAME_SIZE ? 1 : 0, 1);
+    expect("首帧无 END_HEADERS", (g_captured[4] & 0x04) ? 0 : 1, 1);
+    expect("首帧带 END_STREAM", (g_captured[4] & 0x01) ? 1 : 0, 1);
+
+    /* 次帧：CONTINUATION、带 END_HEADERS、有长度 */
+    size_t o2 = 9 + (size_t)H2_MAX_FRAME_SIZE;
+    int f2_len = g_captured[o2] | (g_captured[o2 + 1] << 8) | (g_captured[o2 + 2] << 16);
+    expect("次帧 CONTINUATION", g_captured[o2 + 3] == NL_H2_FRAME_CONTINUATION ? 1 : 0, 1);
+    expect("次帧带 END_HEADERS", (g_captured[o2 + 4] & 0x04) ? 1 : 0, 1);
+    expect("次帧长度>0", f2_len > 0 ? 1 : 0, 1);
+    /* 头块完整（两帧 payload 之和 > 单帧上限，未被截断） */
+    expect("头块未截断", (f2_len > 0 && f1_len == H2_MAX_FRAME_SIZE) ? 1 : 0, 1);
+
+    h2_connection_cleanup(&conn);
+}
+
 int main(void) {
     printf("=== HTTP/2 帧回环回归测试 ===\n");
 
@@ -620,6 +726,8 @@ int main(void) {
     test_frame_state_machine();
     test_send_frames();
     test_http1_boundaries();
+    test_dechunk_safety();
+    test_h2_send_headers_split();
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
            g_total - g_fail, g_total, g_fail);

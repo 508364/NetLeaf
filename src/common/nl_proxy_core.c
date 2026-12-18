@@ -767,6 +767,48 @@ static int px_token_has(const char* v, size_t n, const char* tok) {
     return 0;
 }
 
+/* 安全 chunked 解块（第110轮，外部审计高危）：
+ * 原 nl_h2_dechunk / pl_dechunk 两份逐字相同实现的十六进制长度解析
+ * 无溢出检查——FFFFFFFFFFFFFFFF 使 sz*16+v 回绕，随后 off+sz 检查被
+ * off+sz 加法回绕绕过，memcpy 以近 SIZE_MAX 越界读写（ASan 已复现）。
+ * 加固三处：①解析循环与 chunk_complete 同阈值 1<<40 上限；②长度
+ * 比较改减法形式（先确保 off<=n）；③memcpy 前对输出游标 w 再做
+ * 界内双重防线。输出缓冲为 n 字节（解块结果恒 <= 输入）。 */
+char* nl_px_dechunk(const char* d, size_t n, size_t* out_len) {
+    char* out = (char*)malloc(n ? n : 1);
+    if (!out) return NULL;
+    size_t off = 0, w = 0;
+    for (;;) {
+        size_t i = off;
+        while (i + 1 < n && !(d[i] == '\r' && d[i + 1] == '\n')) i++;
+        if (i + 1 >= n) break;
+        unsigned long long sz = 0;
+        int any = 0, bad = 0;
+        for (size_t k = off; k < i; k++) {
+            char c = d[k];
+            int v = -1;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else break;
+            sz = sz * 16 + (unsigned)v;
+            any = 1;
+            if (sz > (1ull << 40)) { bad = 1; break; }   /* 与 chunk_complete 同阈值 */
+        }
+        if (bad || !any) break;
+        off = i + 2;
+        if (sz == 0) break;
+        if (off > n || (size_t)sz > n - off) break;      /* 减法比较，防 off+sz 回绕 */
+        if (w > n || (size_t)sz > n - w) break;          /* 输出界内双重防线 */
+        memcpy(out + w, d + off, (size_t)sz);
+        w += (size_t)sz;
+        off += (size_t)sz;
+        if (off + 2 <= n) off += 2;
+    }
+    *out_len = w;
+    return out;
+}
+
 long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len) {
     if (!hdrs) return 0;
     /* A7：行遍历收集全部 Content-Length —— 重复且值不一致 → 非法（RFC 7230

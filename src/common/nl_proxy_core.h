@@ -253,6 +253,12 @@ int nl_px_req_keepalive(const char* proto, const char* hdrs, size_t hdrs_len);
 /* 解析请求 Content-Length：>=0 长度（无该头为 0）；-1 = chunked 或非法
  *（调用方应按不可复用处理）。 */
 long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len);
+/* 安全 chunked 解块（第110轮，外部审计高危修复）：d/n 为完整 chunked
+ * 响应体切片，输出 malloc 缓冲（调用方 free），长度写入 *out_len，
+ * 输出恒 <= n。畸形/超长 chunk 行按已解析部分返回（不再回绕越界），
+ * NULL 仅当 malloc 失败。原 nl_h2_dechunk / pl_dechunk 两份重复实现
+ * 收敛于此。 */
+char* nl_px_dechunk(const char* d, size_t n, size_t* out_len);
 /* 第211轮：单次行遍历同时得出 keep-alive 与 Content-Length（语义与上两函数
  * 组合一致，热路径每请求省 2 次完整头扫描）。ka_out 可为 NULL。 */
 long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,

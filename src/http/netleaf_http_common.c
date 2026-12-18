@@ -709,15 +709,25 @@ static const struct { uint32_t code; uint8_t bits; } hpack_huff_code[257] = {
     { 0x3fffffff, 30 }
 };
 
-/* 解码树（懒构建）：内部节点 symbol=-1；构建内容确定幂等，
- * 并发首次调用最多重复写入相同值，无正确性影响。 */
+/* 解码树（懒构建）：内部节点 symbol=-1。
+ * 第110轮（外部审计低危）：原实现"重复构建幂等、无正确性影响"的注释
+ * 不成立 —— hpack_huff_tree_nodes++ 是读-改-写，两线程并发首次调用
+ * 会交错分配节点、互相覆盖 child 指针，hpack_huff_built 也无发布序。
+ * 改原子状态机（0=未建 1=构建中 2=已建成）：CAS 抢到者独占构建，
+ * 其余线程自旋等待建成（构建为微秒级纯内存操作）。 */
 struct hpack_huff_node { int child[2]; int symbol; };
 static struct hpack_huff_node hpack_huff_tree[514]; /* 257 叶 + 内部节点 ≤ 256 */
 static int hpack_huff_tree_nodes = 0;
-static int hpack_huff_built = 0;
+static int hpack_huff_state = 0;   /* 0=未建 1=构建中 2=已建成 */
 
 static void hpack_huffman_build(void) {
-    if (hpack_huff_built) return;
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&hpack_huff_state, &expect, 1, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        /* 他线程构建中：等其完成 */
+        while (__atomic_load_n(&hpack_huff_state, __ATOMIC_ACQUIRE) != 2) { /* 微秒级 */ }
+        return;
+    }
 
     hpack_huff_tree[0].child[0] = -1;
     hpack_huff_tree[0].child[1] = -1;
@@ -749,7 +759,7 @@ static void hpack_huffman_build(void) {
             }
         }
     }
-    hpack_huff_built = 1;
+    __atomic_store_n(&hpack_huff_state, 2, __ATOMIC_RELEASE);
 }
 
 /* Huffman 编码（MSB-first 位流，末尾以 EOS 前缀位填充）。成功返回 0。 */
@@ -882,7 +892,10 @@ static int hpack_find_dynamic(struct hpack_context* ctx, uint64_t index, char* n
 /* 动态表容量变更（对端 SETTINGS 的 HEADER_TABLE_SIZE）。收缩时立即淘汰。 */
 static void hpack_set_max_size(struct hpack_context* ctx, uint32_t max_size) {
     if (!ctx) return;
-    ctx->max_dynamic_table_size = (int)max_size;
+    /* 第110轮：uint32→int 强转 clamp —— max_size > INT32_MAX 时原实现
+     * 变负数（表容量负值后 evict 行为异常）。 */
+    ctx->max_dynamic_table_size = (max_size > 0x7FFFFFFFu)
+                                ? 0x7FFFFFFF : (int)max_size;
     hpack_table_evict(ctx);
 }
 
@@ -1344,6 +1357,34 @@ static void h2_release_stream(struct nl_http2_connection* conn, struct nl_http2_
     free(stream);
 }
 
+/* 第110轮（外部审计中危）：把一个头字段编码追加到动态头块缓冲。
+ * hpack 编码器放不下时返回 0（不产生部分写），故容量不足翻倍重试；
+ * 字段本身被拒（名超长/为空）任何容量都返回 0，与编码器拒绝条件
+ * 预检后直接跳过。容量上限 256KB 与接收侧 pending 头块上限对齐
+ * （超限时跳过该字段，已有头块照常发送）。返回 0 有进展或跳过，
+ * -1 仅 malloc 失败。 */
+static int h2_enc_append(struct hpack_context* ctx, uint8_t** blk,
+                         size_t* cap, size_t* len,
+                         const char* name, const char* value) {
+    size_t nl = strlen(name);
+    if (nl == 0 || nl >= MAX_HEADER_NAME) return 0;   /* 与编码器拒绝条件一致 */
+    for (;;) {
+        size_t room = *cap - *len;
+        int w = hpack_encode_header(ctx, *blk + *len, room, name, value);
+        if (w > 0) {
+            if ((size_t)w > room) return -1;          /* 防御：编码器自报越界 */
+            *len += (size_t)w;
+            return 0;
+        }
+        if (*cap >= (size_t)256 * 1024) return 0;     /* 与接收侧上限对齐，跳过字段 */
+        size_t ncap = *cap * 2;
+        uint8_t* nb = (uint8_t*)realloc(*blk, ncap);
+        if (!nb) return -1;
+        *blk = nb;
+        *cap = ncap;
+    }
+}
+
 int h2_send_headers(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_connection* conn, struct nl_http2_stream* stream, nl_http_response_t* resp) {
     /* 攒批发帧：HEADERS 与后续 DATA 帧先写入同一批缓冲，攒满或结束时
      * 一次写出——把"每请求多次小写"合并成一次 TLS 写，降低记录头/
@@ -1355,6 +1396,10 @@ int h2_send_headers(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_
     size_t len = 0;
     int rc = -1;
     FILE* fp = NULL;
+    /* 第110轮：头块独立动态缓冲（done 统一释放） */
+    uint8_t* hblk = (uint8_t*)malloc(4096);
+    size_t hcap = 4096, hlen = 0;
+    if (!hblk) return -1;
 
     /* 文件响应（nlh_resp_file）：先打开文件决定是否有正文；
      * 打不开则降级为无正文响应（HEADERS 直接 END_STREAM，避免挂住）。 */
@@ -1364,10 +1409,14 @@ int h2_send_headers(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_
 
     int has_body = (resp->body && resp->body_size > 0) || (fp != NULL);
 
-    /* HEADERS 帧：头块编码进 buf+9（前 H2_MAX_FRAME_SIZE 区域） */
+    /* 头块编码进独立动态缓冲（:status + 全部响应头），随后按 16384
+     * 拆帧发送。原实现直接编码进帧缓冲、容量传 H2_MAX_FRAME_SIZE -
+     * offset：offset 达到 16384 后 size_t 下溢成巨大值传给 hpack
+     * （内部 len-offset 同步越界）→ 堆越界写；事后的截断检查在写入
+     * 之后，救不了，且截断成残缺 HPACK 会让对端解压失步。 */
     char status[8];
     snprintf(status, sizeof(status), "%d", resp->status);
-    size_t offset = hpack_encode_header(&conn->hpack_enc, buf + 9, H2_MAX_FRAME_SIZE, ":status", status);
+    h2_enc_append(&conn->hpack_enc, &hblk, &hcap, &hlen, ":status", status);
 
     for (int i = 0; i < resp->header_count; i++) {
         /* RFC 7540 §8.1.2：h2 字段名必须全小写。公共 API 按 HTTP/1 习惯
@@ -1379,21 +1428,38 @@ int h2_send_headers(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_
             lname[n] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
         }
         lname[n] = '\0';
-        offset += hpack_encode_header(&conn->hpack_enc, buf + 9 + offset, H2_MAX_FRAME_SIZE - offset,
-                                     lname, resp->headers[i].value);
+        h2_enc_append(&conn->hpack_enc, &hblk, &hcap, &hlen,
+                      lname, resp->headers[i].value);
     }
 
-    /* 头块过长（超出 H2 单帧上限）截断以保护帧结构；正常响应头远小于此值。 */
-    if (offset > H2_MAX_FRAME_SIZE) offset = H2_MAX_FRAME_SIZE;
-
+    /* 头块分帧写入攒批缓冲：首帧 HEADERS（无正文时带 END_STREAM），
+     * 后续 CONTINUATION，最后一帧带 END_HEADERS（RFC 7540 §6.10）。 */
     struct nl_h2_frame_header frame_header = {0};
-    frame_header.length = (uint32_t)offset;
-    frame_header.type = NL_H2_FRAME_HEADERS;
-    /* 无响应体：HEADERS 直接携带 END_STREAM */
-    frame_header.flags = has_body ? 0x04 : (0x04 | 0x01);
-    frame_header.stream_id = stream->id;
-    h2_frame_header_write(buf, &frame_header);
-    len = 9 + offset;
+    {
+        size_t sent = 0;
+        int first = 1;
+        for (;;) {
+            size_t chunk = hlen - sent;
+            if (chunk > H2_MAX_FRAME_SIZE) chunk = H2_MAX_FRAME_SIZE;
+            int last = (sent + chunk >= hlen);
+            if (len + 9 + chunk > cap) {   /* 攒批放不下：先整批写出 */
+                if (io->write_h2_frame(io, fd, buf, len) < 0) goto done;
+                len = 0;
+            }
+            frame_header.length = (uint32_t)chunk;
+            frame_header.type = first ? NL_H2_FRAME_HEADERS : NL_H2_FRAME_CONTINUATION;
+            frame_header.flags = 0;
+            if (first && !has_body) frame_header.flags |= 0x01;   /* END_STREAM 随 HEADERS */
+            if (last) frame_header.flags |= 0x04;                 /* END_HEADERS */
+            frame_header.stream_id = stream->id;
+            h2_frame_header_write(buf + len, &frame_header);
+            memcpy(buf + len + 9, hblk + sent, chunk);
+            len += 9 + chunk;
+            sent += chunk;
+            first = 0;
+            if (last) break;
+        }
+    }
 
     int release = 0;
     if (!has_body) {
@@ -1473,6 +1539,7 @@ int h2_send_headers(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_
 
 done:
     if (fp) fclose(fp);
+    free(hblk);
     free(buf);
     /* 流释放放在最后：调用方（h2_process_frame）此后不再触碰 stream */
     if (rc == 0 && release) h2_release_stream(conn, stream);
@@ -1528,7 +1595,10 @@ int h2_apply_header_block(struct nl_http2_connection* conn, struct nl_http2_stre
                 }
             }
         } else {
-            break;
+            /* 第110轮（外部审计低危）：解压失败原为静默 break 后
+             * return 0（成功）——坏头块被吞掉，流带着半截请求继续。
+             * 返回 -1 让调用方按连接错误处理（COMPRESSION_ERROR 语义）。 */
+            return -1;
         }
         offset += consumed;
     }
@@ -1748,11 +1818,14 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
              * 禁止 PUSH（本地 enable_push=0）则忽略。 */
             if (!conn->local_settings.enable_push) break;
 
-            if (header.length < 4) break;
-            /* PRIORITY 标志时 payload 首 4 字节为依赖流/优先级 */
+            /* PRIORITY 标志时 payload 前 4 字节为依赖流/优先级，
+             * promised_stream_id 从其后读（第110轮审计：原恒从
+             * payload[0] 读，带 PRIORITY 时解析错位拿到依赖流 ID；
+             * 长度检查也须按 offset+4 校验）。 */
             size_t offset = (header.flags & 0x02) ? 4 : 0;
-            uint32_t promised_stream = ((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
-                                       ((uint32_t)payload[2] << 8) | payload[3];
+            if (header.length < offset + 4) break;
+            uint32_t promised_stream = ((uint32_t)payload[offset] << 24) | ((uint32_t)payload[offset + 1] << 16) |
+                                       ((uint32_t)payload[offset + 2] << 8) | payload[offset + 3];
             offset += 4;
 
             struct nl_http2_stream* stream = h2_find_or_create_stream(conn, promised_stream);
@@ -1818,16 +1891,22 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
 
         case NL_H2_FRAME_WINDOW_UPDATE:
             if (header.length >= 4) {
+                /* RFC 7540 §6.9.1：增量最大 2^31-1（最高位为保留位，
+                 * 按 0 屏蔽），窗口封顶 2^31-1。原实现直接 += int：
+                 * 恶意大增量可致有符号溢出 UB 与窗口负数（第110轮审计）。
+                 * 64 位求和后 clamp，永不溢出。 */
+                uint32_t inc = (((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
+                               ((uint32_t)payload[2] << 8) | payload[3]) & 0x7FFFFFFFu;
                 if (header.stream_id == 0) {
-                    conn->connection_window_size += ((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
-                                                    ((uint32_t)payload[2] << 8) | payload[3];
+                    int64_t nw = (int64_t)conn->connection_window_size + (int64_t)inc;
+                    conn->connection_window_size = (nw > INT32_MAX) ? INT32_MAX : (int)nw;
                 } else {
                     /* 只查不建：迟到的窗口更新不为已释放流重新分配内存 */
                     struct nl_http2_stream* stream = conn->streams;
                     while (stream && stream->id != header.stream_id) stream = stream->next;
                     if (stream) {
-                        stream->window_size += ((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) |
-                                               ((uint32_t)payload[2] << 8) | payload[3];
+                        int64_t nw = (int64_t)stream->window_size + (int64_t)inc;
+                        stream->window_size = (nw > INT32_MAX) ? INT32_MAX : (int)nw;
                     }
                 }
             }

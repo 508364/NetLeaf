@@ -292,11 +292,32 @@ int nl_file_cache_stat(const char* path, uint64_t* key_out, long long* size_out)
 #endif
 }
 
+/* 第110轮（外部审计低危）：引用计数引入"死亡标记"协议 —— rc == -1
+ * 表示已进入释放流程。释放方必须先把 rc 从 0 CAS 成 -1 才能 free
+ *（成功者负责释放）；占位方（hit）把 rc 从 >=0 CAS 成 +1，占位成功
+ * 即对象必然存活。两动作都以 rc==0 为前置条件，原子互斥：
+ * 原"先查 retired 再 rc++"两步之间，retire 线程可能判定 rc==0 并
+ * free，本线程随后对已释放对象递增引用（理论 UAF）。 */
+static int nl__file_cache_die(nl_file_cache_t* c) {
+    int expect = 0;
+    return __atomic_compare_exchange_n(&c->rc, &expect, -1, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 int nl_file_cache_hit(nl_file_cache_t* c, uint64_t key) {
     if (!c || !c->buf) return 0;
-    if (__atomic_load_n(&c->retired, __ATOMIC_ACQUIRE)) return 0;
-    if (c->mtime_key != key) return 0;
-    __atomic_add_fetch(&c->rc, 1, __ATOMIC_RELAXED);
+    int rc = __atomic_load_n(&c->rc, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (rc < 0) return 0;   /* 已死亡，绝不触碰后续字段 */
+        if (__atomic_compare_exchange_n(&c->rc, &rc, rc + 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            break;              /* 占位成功（rc>=1）：对象必然存活 */
+        /* CAS 失败：rc 已被并发方刷新，循环重试 */
+    }
+    if (__atomic_load_n(&c->retired, __ATOMIC_ACQUIRE) || c->mtime_key != key) {
+        nl_file_cache_release(c);   /* 归还占位；若因此归零且已退役则释放 */
+        return 0;
+    }
     return 1;
 }
 
@@ -318,17 +339,20 @@ nl_file_cache_t* nl_file_cache_install(nl_file_cache_t** slot,
 
 void nl_file_cache_release(nl_file_cache_t* c) {
     if (!c) return;
-    if (__atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) == 0 &&
-        __atomic_load_n(&c->retired, __ATOMIC_ACQUIRE)) {
+    int old = __atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL);
+    if (old == 0 &&
+        __atomic_load_n(&c->retired, __ATOMIC_ACQUIRE) &&
+        nl__file_cache_die(c)) {
         free(c->buf);
         free(c);
     }
+    /* old==0 但 die 失败：占位方恰好并发 +1，由其回退时的 release 收尾 */
 }
 
 void nl_file_cache_retire(nl_file_cache_t* c) {
     if (!c) return;
     __atomic_store_n(&c->retired, 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == 0) {
+    if (nl__file_cache_die(c)) {   /* rc==0 才能取得死亡标记；>0 则等最后 release */
         free(c->buf);
         free(c);
     }
