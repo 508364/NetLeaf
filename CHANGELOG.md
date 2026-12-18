@@ -2,6 +2,28 @@
 
 ## v3.1.1-12/15-1a（2026-12-15）
 
+### 外部代码审计修复：chunked 解块整数溢出、H2 头块容量下溢、引用计数竞态等八项（第110轮）
+
+**背景**：外部代码审计与压力测试报告（WSL 环境，ASan 动态复现 + 静态走查），结论摘要为高危 1 项（已 ASan 复现）、中危 1 项、低危/健壮性 6 项；回归基线 ctest 14/14。全部修复并入本版本。
+
+**高危：chunked 解块十六进制整数溢出 → 堆越界写（已 ASan 复现）**：`nl_px_h2.c` 的 `nl_h2_dechunk` 与 `nl_px_local.c` 的 `pl_dechunk` 两份逐字相同的实现，chunk-size 十六进制解析 `sz = sz*16+v` 无溢出检查——`FFFFFFFFFFFFFFFF` 回绕后 `off+sz` 加法回绕绕过边界检查，`memcpy` 以近 SIZE_MAX 越界读写（同文件的 `chunk_complete` 早有 `1<<40` 上限，恰是 dechunk 漏了）。修复按报告建议抽公共实现：`nl_proxy_core.c` 新增 `nl_px_dechunk`，加固三处——①解析循环与 `chunk_complete` 同阈值 `1<<40` 上限；②长度比较改减法形式（先确保 `off<=n`）；③`memcpy` 前对输出游标 `w` 再做界内双重防线；两处重复实现删除、调用点接线。ASan 复验（报告同款 PoC 输入）零报告，正常/多块解块回归不变。
+
+**中危：H2 响应头编码容量无符号下溢（`h2_send_headers`）**：容量传 `H2_MAX_FRAME_SIZE - offset`，`offset` 达 16384 后 `size_t` 下溢成巨大值传入 hpack（其内部 `len-offset` 同步越界）→ 堆越界写；事后的截断检查在写入之后救不了，且截断成残缺 HPACK 会让对端解压失步。修复：头块先编码进独立动态缓冲（`h2_enc_append`，容量不足翻倍、256KB 上限与接收侧对齐），再按 16384 拆 **HEADERS + CONTINUATION** 序列（首帧带 END_STREAM 依有无正文，末帧带 END_HEADERS，RFC 7540 §6.10）——超长头块不再越界也不再被截断。
+
+**低危/健壮性六项**：
+1. **文件缓存引用计数竞态**（`nl_filesrv.c`）：引入"死亡标记"协议——`rc==-1` 表示已进入释放流程，释放方必须把 `rc` 从 0 CAS 成 -1 才能 free，占位方（hit）把 `rc` 从 ≥0 CAS 成 +1，两动作以 `rc==0` 为前置原子互斥；消除原"先查 retired 再 rc++"两步之间 retire 判定 `rc==0` 并释放的理论 UAF。
+2. **HPACK 霍夫曼树懒初始化竞态**：原注释"并发重复写入相同值无正确性影响"不成立——`hpack_huff_tree_nodes++` 读-改-写会交错分配节点、覆盖 child 指针。改原子状态机（0/1/2），CAS 抢到者独占构建，其余线程自旋等待（微秒级）。
+3. **WINDOW_UPDATE 窗口计数溢出**：增量按保留位屏蔽（`& 0x7FFFFFFF`）后 64 位求和再 clamp 到 `INT32_MAX`，恶意大增量不再触发有符号溢出 UB 与窗口负数。
+4. **PUSH_PROMISE 带 PRIORITY 标志解析错位**：promised_stream_id 原恒从 `payload[0]` 读（拿到依赖流 ID），改为按标志偏移读取，长度检查同步改 `offset+4`。
+5. **HPACK 解压错误静默吞掉**：`h2_apply_header_block` 解码失败原 `break` 后返回 0（成功），改返回 -1 上抛，调用方按连接错误处理。
+6. **`hpack_set_max_size` 强转**：`uint32→int` 前 clamp 到 `INT32_MAX`，对端宣告超大表容量不再变负。
+
+**PoC 纳入回归（报告建议 5）**：`test_http_frames` 新增两组用例——dechunk 安全回归 6 断言（报告 PoC `FFFFFFFFFFFFFFFF`、`10000000000000000`、声明超量、截断行、正常/多块解块）与 `h2_send_headers` 超长头块分帧 9 断言（24×1000B 头 → 首帧 16384 无 END_HEADERS、次帧 CONTINUATION 带 END_HEADERS、头块未截断）；mock 捕获缓冲 64B→64KB。**94/94 全过**。
+
+**验证**（2 核 Linux）：构建 0 错误 0 警告；ctest **14/14**；ASan PoC 零报告；mingw `-fsyntax-only` error 0 且警告数与改动前逐文件一致（零新增）；clang `-D__APPLE__` 桩 0 错误。
+
+**边界**：审计覆盖 `src/common`、`src/http` 等约 2 万行，其余三平台引擎/MQTT/QUIC/TLS3（约 6 万行）未逐行审计，报告建议后续补齐；H2 头块 256KB 上限与接收侧一致，超限字段跳过而非整响应失败；`nl_access`/`nl_rest`/`nl_ws_*` 审计结论为无可利用高危，未改动。
+
 ### 复测建议四项收尾：访问日志快路径、超长 URI 防 RST、auto 扩容 1s 长尾双防线、默认双消费线程（第109轮）
 
 **背景**：Linux 复测报告（8 逻辑核，基于 c589e60）"建议与待办"共 5 项——4 项需代码处置（第 5 项测试进程已清理，无遗留），其中日志开销为重点。全部并入本版本，不新开编号。
