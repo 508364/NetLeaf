@@ -2,6 +2,20 @@
 
 ## v3.1.1-12/15-1a（2026-12-15）
 
+### 合并同类项：JSON+TOML 解析器与错误页渲染收敛公共层、Windows set_reuseport 隐患修复（第112轮）
+
+**背景**：全库重复探测——全部 .c/.h 函数体归一化哈希比对 + difflib 差异量化（跨文件同构函数组 256 组、同名跨文件函数 379 个），按收益排序逐块提取；第三块探测完成后按指示停止合并，仅修复探测中发现的隐患。
+
+**块1——JSON+TOML 解析器收敛**：三引擎各内嵌一份（合计约 2190 行，Linux/Windows 逐字同、macOS 为旧版且 `nl_json_escape` 容量少算），收敛为 `src/common/nl_json_toml.c` 单份 821 行。30 个 API 均已在 netleaf.h 声明，引擎删本地副本后调用点零改动接回，macOS 随之升级到统一实现。
+
+**块2——变量替换与错误页渲染收敛**：`substitute_variables` 五份同构（三引擎 + errorpage/vue 两套实现）与错误页三件套（`get_error_code_string` / `nl_render_error_page` / `nl_make_error_response`，三引擎逐字同）收敛为 `src/common/nl_render.c` 单份，errorpage/vue 经 NL_API 导出调用，容量计算与 HTML 转义行为三平台一致。
+
+**隐患修复——Windows `set_reuseport` 传未初始化变量**：`netleaf_windows.c` 的 `set_reuseport` 将未初始化的栈变量 `opt` 传给 `setsockopt`——SO_REUSEPORT 被工具链定义时选项取值取决于栈上随机值，开关不可控（mingw 未定义该宏走空实现不受影响，定义了该宏的工具链会命中）。修复为 `int opt = 1`（与 Linux/macOS 版一致），分支整理后两路均无未使用变量告警。
+
+**验证**：构建 0 错误 0 警告；ctest **14/14**；mingw `-fsyntax-only` 警告数 82 与改动前逐文件基线一致（零新增）；块1/块2 收敛时已过 clang macOS/Linux 方言检查（0 错误）。
+
+**边界**：块3（socket 选项 set_* ×9，L/M 逐字同、W 差异仅 SOCKET 类型与 const char* cast）按指示不再合并，草稿头文件已撤销未入库；`pr_mig_*`（两平台差异 0.78~0.94 属实质差异）与 optimize 层两平台同构项（Windows API 不同）维持原状。
+
 ### 剩余代码全量审计：约 5 万行，未发现新缺陷（第111轮，无代码变更）
 
 **背景**：第110轮审计覆盖约 2 万行后，本轮补齐剩余区域——5 路并行审计（Linux 引擎 / Windows+macOS 引擎 / MQTT / QUIC+TLS2+TLS3 / common+http 剩余），合计约 5 万行，按数据流密集与安全边界选出 20 余个高价值区域逐行核实。

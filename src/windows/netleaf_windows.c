@@ -163,13 +163,14 @@ static int set_reuseaddr(SOCKET fd) {
 }
 
 static int set_reuseport(SOCKET fd) {
-    (void)fd;
-    int opt;
-    (void)opt;
     // SO_REUSEPORT is not available on older Windows versions
 #ifdef SO_REUSEPORT
+    // 原实现 opt 未初始化即传给 setsockopt：SO_REUSEPORT 被 SDK 定义时
+    // 内核读到栈上随机值，选项开/关不可控。必须显式置 1（与 L/M 版一致）。
+    int opt = 1;
     return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&opt, sizeof(opt));
 #else
+    (void)fd;
     return 0;
 #endif
 }
