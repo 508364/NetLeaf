@@ -2,6 +2,7 @@
 #include "netleaf_errorpage.h"
 #include "netleaf_module.h"
 #include "netleaf_errorpage_lang.h"
+#include "netleaf.h"              // nl_substitute_variables（第112轮收敛公共层）
 #include "nl_util.h"
 #include <stdlib.h>
 #include <string.h>
@@ -323,93 +324,6 @@ int nl_errorpage_validate_template(const char* template_content) {
 // Unified Variable Substitution
 // =========================================
 
-static char* substitute_variables(const char* template, const char** vars, const char** values, int count) {
-    if (!template) {
-        char* result = (char*)malloc(1);
-        if (result) result[0] = '\0';
-        return result;
-    }
-    if (!vars || !values || count <= 0) {
-        char* result = (char*)malloc(strlen(template) + 1);
-        if (result) strcpy(result, template);
-        return result;
-    }
-    
-    // 第一遍：完整扫描模板，精确计算替换后所需总长度。
-    // 旧实现仅保证“当前替换点”装得下，未给替换点之后的字面量预留空间，
-    // 且逐字符拷贝分支无边界检查，故改为先扫描计算总长再一次性分配。
-    size_t total_len = 0;
-    const char* scan = template;
-    while (*scan) {
-        if (strncmp(scan, "{{<var>", 7) == 0) {
-            const char* var_start = scan + 7;
-            const char* var_end = strstr(var_start, "</var>}}");
-            if (var_end) {
-                size_t var_len = var_end - var_start;
-                char var_name[256];
-                if (var_len >= sizeof(var_name)) var_len = sizeof(var_name) - 1;
-                strncpy(var_name, var_start, var_len);
-                var_name[var_len] = '\0';
-                const char* replacement = "";
-                for (int i = 0; i < count; i++) {
-                    if (strcmp(vars[i], var_name) == 0) {
-                        replacement = values[i] ? values[i] : "";
-                        break;
-                    }
-                }
-                total_len += strlen(replacement);
-                scan = var_end + 8;
-                continue;
-            }
-        }
-        total_len++;
-        scan++;
-    }
-    
-    // 一次性分配精确容量（+1 存放结尾 '\0'），从根本上杜绝堆越界
-    char* result = (char*)malloc(total_len + 1);
-    if (!result) return NULL;
-    
-    // 第二遍：按同样规则拷贝，逐字符分支同样受剩余容量约束
-    char* ptr = result;
-    const char* src = template;
-    size_t remaining = total_len;
-    while (*src) {
-        if (strncmp(src, "{{<var>", 7) == 0) {
-            const char* var_start = src + 7;
-            const char* var_end = strstr(var_start, "</var>}}");
-            if (var_end) {
-                size_t var_len = var_end - var_start;
-                char var_name[256];
-                if (var_len >= sizeof(var_name)) var_len = sizeof(var_name) - 1;
-                strncpy(var_name, var_start, var_len);
-                var_name[var_len] = '\0';
-                const char* replacement = "";
-                for (int i = 0; i < count; i++) {
-                    if (strcmp(vars[i], var_name) == 0) {
-                        replacement = values[i] ? values[i] : "";
-                        break;
-                    }
-                }
-                size_t rep_len = strlen(replacement);
-                if (rep_len > remaining) rep_len = remaining;
-                if (rep_len > 0) {
-                    memcpy(ptr, replacement, rep_len);
-                    ptr += rep_len;
-                    remaining -= rep_len;
-                }
-                src = var_end + 8;
-                continue;
-            }
-        }
-        if (remaining == 0) break;
-        *ptr++ = *src++;
-        remaining--;
-    }
-    *ptr = '\0';
-    return result;
-}
-
 // =========================================
 // Template Rendering
 // =========================================
@@ -471,7 +385,7 @@ static char* render_template(const char* template_content, nl_errorpage_vars_t* 
         vars->timestamp ? vars->timestamp : ""
     };
     
-    return substitute_variables(tmpl, vars_list, values_list, 6);
+    return nl_substitute_variables(tmpl, vars_list, values_list, 6);
 }
 
 // =========================================

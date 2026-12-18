@@ -1254,6 +1254,12 @@ NL_API char* nl_render_error_page(const char* template_content, nl_error_page_va
  */
 NL_API char* nl_make_error_response(int status_code, const char* error_message, const char* requested_path, const char* suggestion);
 
+/**
+ * @brief 模板变量替换：把 {{<var>name</var>}} 占位符替换为对应值
+ *        （两遍扫描精确容量；调用方 free；template 为 NULL 时返回空串）
+ */
+NL_API char* nl_substitute_variables(const char* template, const char** vars, const char** values, int count);
+
 // =========================================
 // File Server API
 // =========================================

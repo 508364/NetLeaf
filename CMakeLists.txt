@@ -255,6 +255,9 @@ set(NETLEAF_COMMON_SOURCES
     # 第112轮合并同类项：JSON/TOML 解析与序列化（原三引擎内嵌同构
     # 实现约 2190 行收敛为单份；平台无关，含 pretty 序列化与转义输出）
     src/common/nl_json_toml.c
+    # 第112轮合并同类项：模板变量替换 + 错误页三件套（原三引擎与
+    # errorpage 扩展各内嵌一份同构实现；平台无关，localtime 差异条件编译）
+    src/common/nl_render.c
 )
 
 set(NETLEAF_CORE_SOURCES
