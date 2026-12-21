@@ -288,14 +288,14 @@ typedef int (*nl_http_write_fn)(void* ctx, const char* data, size_t len);
 /* 单个 HTTP/1 请求上限：防御恶意超大 Content-Length 把内存吃光 */
 #define NL_HTTP_MAX_REQUEST (64u * 1024u * 1024u)
 
-/* 读取一个完整 HTTP/1 请求（头部 + Content-Length 指定的 body）。
+/* 读取完整 HTTP/1 请求（单一 chunked 解码后改写为 Content-Length）。
  * 内部按需扩容，最大 max_cap 字节；成功返回 malloc 的缓冲（NUL 结尾），
  * 由调用方 free；连接提前关闭且无任何数据时返回 NULL。
  * continue_cb/continue_ctx 可为 NULL；非 NULL 且请求带
  * "Expect: 100-continue" 时，在收 body 前经该回调发出
  * "HTTP/1.1 100 Continue\r\n\r\n"（v3.1.0，消除客户端上传白等）。
  * 请求超 max_cap 时返回已读的部分（头部完整、body 不全）。
- * out_bc 输出请求完整性判定：-1 非法（dup-CL 冲突 / chunked / 坏 CL 值，
+ * out_bc 输出请求完整性判定：-1 非法（CL/TE 冲突 / 分块错误 / 坏 CL 值，
  * 上层回 400）、0 未收满或头未齐（上层回 413 / 继续读）、1 完整。
  * 本函数内部已扫描过，调用方直接用它判定即可，无需返回后再把同一
  * 缓冲扫一遍头（第214轮消除该重复扫描）。可传 NULL。 */

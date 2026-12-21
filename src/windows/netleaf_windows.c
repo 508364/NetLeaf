@@ -357,7 +357,7 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
             nl_http_method_t method = NL_METHOD_GET;
             const char* body = NULL;
             size_t body_size = 0;
-            int prc = parse_http_request(c->buf, c->len,
+            int prc = parse_http_request(c->buf, &c->len, BUFFER_SIZE,
                                          path, sizeof(path), &method, &body, &body_size);
             if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
                 /* 未收齐：保留 c->len 等下一次 WSARecv 追加（半截不再立即响应，
@@ -3890,6 +3890,31 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
                  * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
                 pr_acc_begin(s, idx, method, path);
+                int upload = nl_px_prepare_upload(hbuf, hlen);
+                if (upload > 0) {
+                    pr_iocp_ctx_t* next = &((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[idx];
+                    WSABUF ws = {(ULONG)(8192 - *hlen), hbuf + *hlen};
+                    DWORD flags = 0, bytes = 0;
+                    memset(next, 0, sizeof(*next));
+                    next->idx = idx;
+                    next->conn_id = s->pr_conn_id[idx];
+                    next->ev = IOCP_EV_CLIENT_READ;
+                    next->sock = cfd;
+                    next->buf = ws.buf;
+                    next->buflen = (int)ws.len;
+                    if (WSARecv(cfd, &ws, 1, &bytes, &flags, (LPOVERLAPPED)next, NULL) == SOCKET_ERROR &&
+                        WSAGetLastError() != WSA_IO_PENDING) {
+                        closesocket(cfd);
+                        pr_free_slot(s, idx);
+                    }
+                    return;
+                }
+                if (upload < 0) {
+                    send_http_error(cfd, 400, "Bad Request");
+                    closesocket(cfd);
+                    pr_free_slot(s, idx);
+                    return;
+                }
                 /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
                  * path 是 authority（host:port，无 '/'），查路由表必 404 —— 必须
                  * 在 pr_lookup_route_idx 之前分发。空名单 = 拒绝所有 CONNECT

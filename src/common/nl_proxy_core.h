@@ -146,14 +146,16 @@ int nl_px_parse_request_line(const char* line, size_t len,
  * 手写匹配消除，三平台共用同一实现。 */
 
 /* 解析返回码：0=完整可处理；1=头未收齐（继续等）；2=头已齐但 body 未收齐
- *（继续等）；-1=非法（dup-CL 冲突/非法 CL/chunked/坏首行，调用方 400）。 */
+ *（继续等）；-1=非法（CL/TE 冲突、分块错误、坏首行等，调用方 400）。 */
 #define NL_PARSE_INCOMPLETE_HDR  1
 #define NL_PARSE_INCOMPLETE_BODY 2
 #define NL_PARSE_BAD            (-1)
 
-/* 解析完整请求：提取 method/path + 定位 body 切片（不复制、不修改入参，
- * path NUL 结尾）。栈缓冲优先，仅超长首行才 malloc。 */
-int nl_px_parse_request_full(const char* data, size_t len,
+/* 8 KiB engine input: 0 ready/no TE, 1 wait for chunks, -1 reject. */
+int nl_px_prepare_upload(char* data, int* length);
+
+/* 完整 chunked 请求就地规范化为 CL，并同步更新有效长度；半包不修改。 */
+int nl_px_parse_request_full(char* data, size_t* length, size_t capacity,
                              char* path, size_t path_size,
                              nl_http_method_t* method,
                              const char** body, size_t* body_size);
@@ -244,13 +246,13 @@ int nl_px_connect_allowed(char (*allow_host)[256], int* allow_port, int cnt,
  * 返回 1 = 响应完成后可复用连接，0 = 必须关闭。
  *   HTTP/1.1 默认持久，请求头 Connection: close 则关；
  *   HTTP/1.0 默认关闭，请求头 Connection: keep-alive 才复用；
- *   Transfer-Encoding: chunked 请求体（状态机只按 Content-Length 消费）、
+ *   规范化后仍残留 Transfer-Encoding（状态机只按 Content-Length 消费）、
  *   Content-Length 非法、非 HTTP/1.x 一律关闭。
  * proto 来自 nl_px_parse_request_line（NUL 结尾）；hdrs 为请求头原始切片
  * （请求行之后到 \r\n\r\n，可不含结尾空行），不要求 NUL 结尾。
  */
 int nl_px_req_keepalive(const char* proto, const char* hdrs, size_t hdrs_len);
-/* 解析请求 Content-Length：>=0 长度（无该头为 0）；-1 = chunked 或非法
+/* 解析请求 Content-Length：>=0 长度（无该头为 0）；-1 = 仍有 TE 或非法
  *（调用方应按不可复用处理）。 */
 long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len);
 /* 安全 chunked 解块（第110轮，外部审计高危修复）：d/n 为完整 chunked

@@ -21,6 +21,9 @@
 
 /* 直接包含实现以访问内部纯逻辑函数（h2_frame_roundtrip）。 */
 #include "netleaf_http_common.c"
+#ifndef _WIN32
+#include "../src/common/nl_proxy_core.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -491,6 +494,76 @@ static int fake_write(void* ctx, const char* data, size_t len) {
 
 static void test_http1_boundaries(void) {
     printf("\n[用例] HTTP/1 v3.1.0 边界（100-continue / 413 / 431 / 404）\n");
+
+    static const char upload[] = "POST /u HTTP/1.1\r\nTransfer-Encoding: ChUnKeD\r\n"
+        "Expect: 100-continue\r\n\r\n3\r\na\0b\r\n2\r\ncd\r\n0\r\n\r\n";
+    static const char normalized[] = "POST /u HTTP/1.1\r\nContent-Length: 5\r\n"
+        "Expect: 100-continue\r\n\r\na\0bcd";
+    struct fake_src u = {upload, sizeof(upload)-1, 0, 1};
+    struct wcap cap = {{0}, 0};
+    size_t length = 0;
+    int bc_upload = 0;
+    char *result = nl_http_read_request_full(fake_recv, &u, fake_write, &cap,
+                                             1024, 4096, &length, &bc_upload);
+    expect("chunked binary, one-byte reads", result && bc_upload == 1 &&
+           length == sizeof(normalized)-1 && !memcmp(result, normalized, sizeof(normalized)), 1);
+    expect("chunked 100 Continue once", (int)cap.len, 25);
+    free(result);
+    const char *big = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n800\r\n";
+    char large[2300];
+    size_t head = strlen(big);
+    memcpy(large, big, head);
+    memset(large + head, 'A', 2048);
+    memcpy(large + head + 2048, "\r\n0\r\n\r\n", 7);
+    struct fake_src big_src = {large, head + 2048 + 7, 0, 37};
+    result = nl_http_read_request_full(fake_recv, &big_src, NULL, NULL, 1024, 4096, &length, &bc_upload);
+    expect("chunked across realloc", result && bc_upload == 1 && length > 2048 &&
+           strstr(result, "Content-Length: 2048\r\n\r\n") && !memcmp(result+length-2048, large+head, 2048), 1);
+    free(result);
+    big_src.off = 0;
+    result = nl_http_read_request_full(fake_recv, &big_src, NULL, NULL, 1024, 1024, NULL, &bc_upload);
+    expect("chunked wire limit -> 413", bc_upload, 0);
+    free(result);
+#ifndef _WIN32
+    char raw[512], path[64];
+    const char *body = NULL;
+    size_t body_size = 0;
+    nl_http_method_t method;
+    memcpy(raw, upload, sizeof(upload));
+    length = sizeof(upload)-2;
+    expect("legacy waits for final LF", nl_px_parse_request_full(raw, &length, sizeof(raw),
+           path, sizeof(path), &method, &body, &body_size), NL_PARSE_INCOMPLETE_BODY);
+    expect("legacy partial unchanged", !memcmp(raw, upload, sizeof(upload)), 1);
+    ++length;
+    expect("legacy complete", nl_px_parse_request_full(raw, &length, sizeof(raw),
+           path, sizeof(path), &method, &body, &body_size), 0);
+    expect("legacy binary body", body && body_size == 5 && !memcmp(body, "a\0bcd", 5) &&
+           length == sizeof(normalized)-1 && !memcmp(raw, normalized, sizeof(normalized)), 1);
+#endif
+    const char *invalid[] = {
+        "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc",
+        "transfer-encoding: gzip\r\ncontent-length: 0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n1;x=y\r\na\r\n0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\nX: y\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\ntail",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\nxyz",
+        "Transfer-Encoding: chunked\r\n\r\n10000000000000000\r\n"
+    };
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) {
+        char wire[512];
+        length = (size_t)snprintf(wire, sizeof(wire), "POST / HTTP/1.1\r\n%s", invalid[i]);
+        struct fake_src src = {wire, length, 0, 0};
+        result = nl_http_read_request_full(fake_recv, &src, NULL, NULL, 1024, 4096, NULL, &bc_upload);
+        expect("HTTP invalid upload -> 400", bc_upload, -1);
+        free(result);
+#ifndef _WIN32
+        expect("legacy invalid upload -> 400", nl_px_parse_request_full(wire, &length, sizeof(wire),
+               path, sizeof(path), &method, &body, &body_size), NL_PARSE_BAD);
+#endif
+    }
 
     /* --- 1. 带 Expect: 100-continue：先回 100 再收 body --- */
     {

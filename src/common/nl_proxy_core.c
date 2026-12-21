@@ -4,6 +4,7 @@
  * pr_up_parse_chunked / pr_parse_upstream_bytes（已修好的版本），三平台共用。
  */
 #include "nl_proxy_core.h"
+#include "nl_upload.h"
 #include "nl_uri.h"
 /* 第206轮去重：nl_px_parse_method 需要 nl_http_method_t（NL_METHOD_*）。
  * netleaf.h 只含标准头与 netleaf_module.h，不会回包含本头，无循环。 */
@@ -125,10 +126,26 @@ static const char* nlpx_memmem(const char* h, size_t hn,
     return NULL;
 }
 
-int nl_px_parse_request_full(const char* data, size_t len,
+int nl_px_prepare_upload(char* data, int* length) {
+    size_t len = (size_t)*length;
+    const char *end = nl_px_find_hdr_end(data, len);
+    if (!end) return 0; /* existing header accumulation / TCP handling */
+    nl_upload_t u = {0};
+    int framing = nl_upload_headers(&u, data, (size_t)(end - data) + 4);
+    if (framing <= 0) return framing;
+    int rc = nl_upload_scan(&u, data, len, 8192);
+    if (!rc && len < 8192) return 1;
+    if (rc != 1 || nl_upload_commit(&u, data, &len)) return -1;
+    *length = (int)len;
+    return 0;
+}
+
+int nl_px_parse_request_full(char* data, size_t* length, size_t capacity,
                              char* path, size_t path_size,
                              nl_http_method_t* method,
                              const char** body, size_t* body_size) {
+    size_t len = *length;
+    if (len > capacity) return NL_PARSE_BAD;
     if (!data || len == 0) return NL_PARSE_INCOMPLETE_HDR;
 
     // Find end of headers (double CRLF)
@@ -140,7 +157,20 @@ int nl_px_parse_request_full(const char* data, size_t len,
     }
     /* 半截头不再当完整请求处理（原实现找不到分隔符时以 data+len 兜底，
      * 静默/半截连接会立即被误解析并响应，A4 的根源之一）。 */
-    if (!header_end) return NL_PARSE_INCOMPLETE_HDR;
+    if (!header_end) return len >= capacity ? NL_PARSE_BAD : NL_PARSE_INCOMPLETE_HDR;
+
+    if (sep == 4) {
+        nl_upload_t upload = {0};
+        int framing = nl_upload_headers(&upload, data, (size_t)(header_end - data) + 4);
+        if (framing < 0) return NL_PARSE_BAD;
+        if (framing > 0) {
+            int rc = nl_upload_scan(&upload, data, len, capacity);
+            if (!rc && len < capacity) return NL_PARSE_INCOMPLETE_BODY;
+            if (rc != 1 || nl_upload_commit(&upload, data, length)) return NL_PARSE_BAD;
+            len = *length;
+            header_end = data + len - upload.decoded - 4;
+        }
+    }
 
     // Parse first line: METHOD PATH VERSION
     // 只复制首行而非整个头部，且优先用栈缓冲：消除每请求一次 malloc + 全头部 memcpy
@@ -175,13 +205,12 @@ int nl_px_parse_request_full(const char* data, size_t len,
         strncpy(path, space1 + 1, path_size - 1);
         path[path_size - 1] = '\0';
 
-        /* Content-Length / chunked 判定复用公共层（A7 dup-CL 冲突、A8 chunked、
-         * A9 非法 CL 在此统一返回 NL_PARSE_BAD → 调用方 400，而非照常 200）。 */
+        /* 合法分块已规范化；仍有 TE、CL 冲突或长度超出缓冲时拒绝。 */
         const char* line_nl = memchr(data, '\n', header_len);   /* 头区 = 首行之后到空行 */
         const char* hdrs = line_nl ? line_nl + 1 : (const char*)header_end;
         size_t hdrs_len = (size_t)(header_end - hdrs);
         long long cl = nl_px_req_content_length(hdrs, hdrs_len);
-        if (cl < 0) {
+        if (cl < 0 || (unsigned long long)cl > capacity - header_len - sep) {
             rc = NL_PARSE_BAD;
         } else {
             // Body starts after headers

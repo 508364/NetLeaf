@@ -28,6 +28,7 @@
 #include "../include/netleaf.h"
 #include "../include/nl_util.h"
 #include "../common/nl_proxy_core.h"
+#include "../common/nl_legacy_pending.h"
 #include "../common/nl_uri.h"
 #include "../common/nl_filesrv.h"
 #include "../common/nl_px_pool.h"
@@ -235,6 +236,7 @@ static void* listener_thread(void* arg) {
     signal(SIGPIPE, SIG_IGN);   /* A1 同构：half-open 对端首帧 write 不再杀死进程 */
     // 第205轮性能：legacy 单线程路径的请求缓冲线程本地复用（仅 EVFILT_READ 分支用）。
     nl_buffer_t* legacy_req = NULL;
+    nl_pending_t *pending = NULL;
     /* 高可用：kevent 连续失败计数（同 Linux 路径的分级重试策略） */
     int kq_consecutive_err = 0;
 
@@ -380,17 +382,20 @@ static void* listener_thread(void* arg) {
                 }
             } else {
                 if (server->handler && (server->events[i].filter == EVFILT_READ)) {
-                    // 第205轮性能：请求缓冲线程本地复用 —— listener 线程内单线程
-                    // 顺序处理事件，入口清空等价于旧的每事件 nl_buffer_create，
-                    // 消除每连接 calloc+malloc+mutex init/destroy。
+                    nl_buffer_t *partial = nl_pending_take(&pending, fd);
+                    if (partial) {
+                        nl_buffer_destroy(legacy_req);
+                        legacy_req = partial;
+                    }
                     if (!legacy_req) legacy_req = nl_buffer_create(BUFFER_SIZE);
                     nl_buffer_t* req = legacy_req;
-                    /* 入口不再清缓冲：半截头/半截 body 保留等下一次可读事件追加
-                     * （原入口即清 + 旧"半截当完整"解析会造成误响应）；跨连接残留
-                     * 由各关闭路径的 clear 兜底。 */
+                    if (!req) {
+                        close(fd);
+                        continue;
+                    }
 
                     char buf[BUFFER_SIZE];
-                    ssize_t n = read(fd, buf, BUFFER_SIZE);
+                    ssize_t n = read(fd, buf, req->capacity - req->length);
                     if (n > 0 && req) {
                         nl_buffer_write(req, buf, (size_t)n);
 
@@ -399,11 +404,13 @@ static void* listener_thread(void* arg) {
                         const char* body = NULL;
                         size_t body_size = 0;
 
-                        int prc = parse_http_request(req->data, nl_buffer_size(req),
+                        int prc = parse_http_request(req->data, &req->length, req->capacity,
                                                      path, sizeof(path), &method, &body, &body_size);
                         if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
-                            /* 未收齐：保留缓冲等下一事件（半截不再立即响应）；
-                             * 对端随后 FIN 时由 n==0 分支按"半开连接"警报 */
+                            if (nl_pending_save(&pending, fd, &legacy_req)) {
+                                nl_buffer_clear(req);
+                                close(fd);
+                            }
                         } else if (prc == NL_PARSE_BAD) {
                             /* 非法请求（A7/A8/A9 同构）：400 后关闭，不再当 GET 照常 200。
                              * 垃圾请求警报由共享层统一出口打（状态码 + 预览 + 对端）。 */
@@ -475,7 +482,10 @@ static void* listener_thread(void* arg) {
                         close(fd);
                     } else if (n < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            // 非阻塞，下次再来（缓冲保留：半截请求等追加）
+                            if (nl_buffer_size(req) && nl_pending_save(&pending, fd, &legacy_req)) {
+                                nl_buffer_clear(req);
+                                close(fd);
+                            }
                         } else {
                             if (req) nl_buffer_clear(req);
                             close(fd);
@@ -489,6 +499,7 @@ static void* listener_thread(void* arg) {
         }
     }
 
+    nl_pending_clear(&pending);
     nl_buffer_destroy(legacy_req);  // 第205轮性能：线程本地复用缓冲退出时释放
     return NULL;
 }
@@ -524,7 +535,7 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
         }
 
         if (have_data) {
-            ssize_t n = read(fd, buf, BUFFER_SIZE);
+            ssize_t n = read(fd, buf, req->capacity - req->length);
             if (n > 0) {
                 nl_buffer_write(req, buf, (size_t)n);
             } else if (n == 0) {
@@ -540,7 +551,7 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             const char* body = NULL;
             size_t body_size = 0;
 
-            int prc = parse_http_request(req->data, nl_buffer_size(req),
+            int prc = parse_http_request(req->data, &req->length, req->capacity,
                                          path, sizeof(path), &method, &body, &body_size);
             if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
                 /* 未收齐：保留缓冲继续等（下轮 poll；30s 超时兜底，A4/A7/A8 同构） */
@@ -3681,6 +3692,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
                      * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
                     pr_acc_begin(eng, idx, method, path);
+                    int upload = nl_px_prepare_upload(hbuf, hlen);
+                    if (upload > 0) continue;
+                    if (upload < 0) {
+                        send_http_error(cfd, 400, "Bad Request");
+                        pr_mac_conn_close_graceful(eng, idx);
+                        continue;
+                    }
                     /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
                      * path 是 authority（host:port，无 '/'），查路由表必 404 ——
                      * 必须在 pr_lookup_route_idx 之前分发。空名单 = 拒绝所有

@@ -114,8 +114,7 @@ static long nl_http_find_terminator(const char* buf, size_t total) {
     return -1;
 }
 
-/* 第113轮：ci 前缀比较已上移至 nl_http_find_terminator 之后（parse_request
- * 与 scan 都要用），此处不再重复定义。 */
+#include "../common/nl_upload.h"
 
 nlh_http_method_t nl_http_parse_method(const char* method) {
     if (strcmp(method, "GET") == 0) return NL_HTTP_GET;
@@ -217,6 +216,13 @@ int nl_http_parse_request(nl_http_request_t* req, const char* data, size_t len) 
 
         char* colon = strchr(line, ':');
         if (colon) {
+            /* Dispatch only accepts normalized requests. The reader removes
+             * TE after validating the whole body; raw TE must not reach a handler. */
+            if (colon - line == 17 && nl_upload_eq(line, 17, "transfer-encoding")) {
+                free(buffer);
+                nl_http_headers_free(req->headers, req->header_count);
+                return -1;
+            }
             /* v3.1.0：头字段超限（名字 ≥128B、值 >4096B、条目 >64）
              * 不再静默截断/丢弃，返回 -2 让上层回 431（RFC 6585）。
              * 值上限 4096 为规范要求；头值改为动态分配（第200轮）。 */
@@ -257,7 +263,11 @@ int nl_http_parse_request(nl_http_request_t* req, const char* data, size_t len) 
     if (hlen < len) {
         size_t body_len = len - hlen;
         req->body = malloc(body_len + 1);
-        if (req->body) {
+        if (!req->body) {
+            free(buffer);
+            nl_http_headers_free(req->headers, req->header_count);
+            return -1;
+        } else {
             memcpy(req->body, data + hlen, body_len);
             req->body[body_len] = '\0';
             req->body_size = body_len;
@@ -364,7 +374,8 @@ static inline int nl_http_ci_prefix(const char* s, size_t len,
 
 /* 扫描请求头：返回 -1 头部未齐，0 头部已齐但 body 未收满，1 视为完整。
  * need_total 输出"完整请求所需的缓冲字节数（含结尾 NUL）"，未知时为 0。 */
-static int nl_http_scan_request(const char* buf, size_t total, size_t* need_total) {
+static int nl_http_scan_request(const char* buf, size_t total, size_t* need_total,
+                                nl_upload_t* upload) {
     *need_total = 0;
     long term = nl_http_find_terminator(buf, total);
     if (term < 0) return -1;
@@ -372,7 +383,9 @@ static int nl_http_scan_request(const char* buf, size_t total, size_t* need_tota
     size_t header_len = (size_t)term + 4;
     size_t content_len = 0;
     int has_len = 0;
-    int chunked = 0;
+    int framing = nl_upload_headers(upload, buf, header_len);
+    if (framing < 0) return -2;
+    if (framing > 0) return 0; /* reader tracks chunk boundaries separately */
 
     /* eoh 指向最后一个头行的 \r\n 之后（term+2），而非 term：
      * term 处是"最后一行的 \r"，其 \n 在 term+1。原先 eoh=buf+term 会让
@@ -433,39 +446,14 @@ static int nl_http_scan_request(const char* buf, size_t total, size_t* need_tota
                 has_len = 1;
                 }
             }
-        } else if ((fc == 'T' || fc == 't') &&
-                   NL_CI_PREFIX(p, line_len, "Transfer-Encoding")) {
-            const char* colon = memchr(p, ':', line_len);
-            if (colon) {
-                /* 同上：头名须精确等于 Transfer-Encoding */
-                const char* te = colon;
-                while (te > p && (te[-1] == ' ' || te[-1] == '\t')) te--;
-                if ((size_t)(te - p) != sizeof("Transfer-Encoding") - 1) {
-                    /* 非同名头：不当作 TE */
-                } else {
-                const char* send = p + line_len;
-                for (const char* q = colon + 1; q + 7 <= send; q++) {
-                    unsigned char qc = (unsigned char)*q;
-                    if ((qc == 'c' || qc == 'C') &&
-                        NL_CI_PREFIX(q, (size_t)(send - q), "chunked")) {
-                        chunked = 1;
-                        break;
-                    }
-                }
-                }
-            }
         }
         p = eol + 1;
     }
 
-    /* A8：chunked 请求体本层不解码——返回 -2（非法）→ 上层 400 关闭。
-     * 原实现 return 1（当完整 → 200），chunk 残体滞留缓冲被当成下一请求
-     * 解析，读取循环挂起。无 Content-Length 的请求按无 body 处理。 */
-    if (chunked) return -2;
     if (!has_len) return 1;
 
+    if (content_len >= SIZE_MAX - header_len) return -2;
     size_t need = header_len + content_len;
-    if (need < header_len) need = header_len;    /* 防 content_len 溢出 */
     *need_total = need + 1;                      /* 预留 NUL */
     return total >= need ? 1 : 0;
 }
@@ -525,6 +513,7 @@ char* nl_http_read_request_full(nl_http_recv_fn recv_fn, void* ctx,
     size_t need = 0;
     int have_need = 0;
     int cont_sent = 0;
+    nl_upload_t upload = {0};
     buf[0] = '\0';
 
     for (;;) {
@@ -542,8 +531,7 @@ char* nl_http_read_request_full(nl_http_recv_fn recv_fn, void* ctx,
             /* 头部过长撑满缓冲：扩容后继续读（上限 max_cap） */
             if (total >= cap - 1) {
                 if (cap >= max_cap) break;
-                size_t ncap = cap * 2;
-                if (ncap > max_cap) ncap = max_cap;
+                size_t ncap = cap > max_cap / 2 ? max_cap : cap * 2;
                 char* nb = (char*)realloc(buf, ncap);
                 if (!nb) break;
                 buf = nb;
@@ -554,12 +542,21 @@ char* nl_http_read_request_full(nl_http_recv_fn recv_fn, void* ctx,
         if (want == 0) break;
 
         long n = recv_fn(ctx, buf + total, want);
-        if (n <= 0) break;           /* 连接关闭 / 出错 */
+        if (n <= 0) {
+            if (upload.header && out_bc) *out_bc = -1; /* truncated chunk */
+            break;
+        }
         total += (size_t)n;
         buf[total] = '\0';
 
         size_t next_need = 0;
-        int st = nl_http_scan_request(buf, total, &next_need);
+        int st = upload.header ? 0 : nl_http_scan_request(buf, total, &next_need, &upload);
+        if (st == 0 && upload.header) {
+            int rc = nl_upload_scan(&upload, buf, total, max_cap - 1);
+            if (rc == -2 || (!rc && total == max_cap - 1)) break; /* 413 */
+            if (rc == 1 && nl_upload_commit(&upload, buf, &total)) rc = -1;
+            st = rc < 0 ? -2 : rc;
+        }
         /* 据此给出完整性判定供调用方直接使用：原先返回后调用方还要拿同一
          * 缓冲再扫一遍头才能判定 400/413（第214轮消除该重复扫描）。 */
         if (out_bc) *out_bc = (st == -2) ? -1 : (st == 1);
@@ -570,7 +567,7 @@ char* nl_http_read_request_full(nl_http_recv_fn recv_fn, void* ctx,
         if (st < 0) continue;        /* 头部未齐，继续读 */
 
         /* 头部已齐、body 未收满 */
-        have_need = 1;
+        have_need = !upload.header;
         need = next_need;
         if (need > max_cap) break;   /* 超出上限：返回已读部分，由上层回 413 */
 

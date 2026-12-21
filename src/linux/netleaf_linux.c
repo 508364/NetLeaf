@@ -27,6 +27,7 @@
 #include "../include/netleaf.h"
 #include "../include/nl_util.h"
 #include "../common/nl_proxy_core.h"
+#include "../common/nl_legacy_pending.h"
 #include "../common/nl_uri.h"
 #include "../common/nl_filesrv.h"
 #include "../common/nl_px_pool.h"
@@ -255,10 +256,12 @@ static int64_t legacy_now_ms(void) {
 }
 static void legacy_idle_touch(int fd) {
     int64_t now = legacy_now_ms();
+    int empty = -1;
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
         if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].ms = now; return; }
-        if (g_legacy_idle[i].fd_p1 == 0) { g_legacy_idle[i].fd_p1 = fd + 1; g_legacy_idle[i].ms = now; g_legacy_idle[i].seen = 0; return; }
+        if (empty < 0 && g_legacy_idle[i].fd_p1 == 0) empty = i;
     }
+    if (empty >= 0) g_legacy_idle[empty] = (legacy_idle_ent_t){fd + 1, now, 0};
 }
 static void legacy_idle_mark_seen(int fd) {
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
@@ -274,12 +277,13 @@ static void legacy_idle_del(int fd) {
         if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].fd_p1 = 0; return; }
 }
 /* 每轮 epoll_wait（100ms）后调用：踢掉超时未活动的静默连接 */
-static void legacy_idle_sweep(nl_server_t* server) {
+static void legacy_idle_sweep(nl_server_t* server, nl_pending_t **pending) {
     int64_t now = legacy_now_ms();
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
         int cfd = g_legacy_idle[i].fd_p1;
         if (cfd > 0 && now - g_legacy_idle[i].ms > LEGACY_IDLE_MS) {
             epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, cfd - 1, NULL);
+            nl_buffer_destroy(nl_pending_take(pending, cfd - 1));
             close(cfd - 1);
             if (server->active_count) server->active_count--;   /* 观测计数配对递减 */
             g_legacy_idle[i].fd_p1 = 0;
@@ -291,6 +295,7 @@ static void* listener_thread(void* arg) {
     nl_server_t* server = (nl_server_t*)arg;
     // 第205轮性能：legacy 单线程路径的请求缓冲线程本地复用（仅 EPOLLIN 分支用）。
     nl_buffer_t* legacy_req = NULL;
+    nl_pending_t *pending = NULL;
 
 #if !defined(_WIN32)
     // A1：half-open 对端首帧 write 即触发 SIGPIPE 杀死进程，全局忽略
@@ -309,7 +314,7 @@ static void* listener_thread(void* arg) {
          * 随后事件分支会对已关闭的 fd 再递减一次 active_count、再 close 一次；
          * 若该 fd 号在同轮 accept 中已被新连接复用，还会 read/close 到新连接上。
          * 放在 wait 之前，被踢的 fd 已从 epoll 摘除，不会再进入本批 events。 */
-        legacy_idle_sweep(server);
+        legacy_idle_sweep(server, &pending);
 
         int nfds = epoll_wait(server->epoll_fd, server->events, MAX_EVENTS, 100);
         if (nfds == -1) {
@@ -485,15 +490,18 @@ static void* listener_thread(void* arg) {
                     char tbuf[BUFFER_SIZE];
                     ssize_t rn;
                     size_t fresh = 0;
-                    while ((rn = read(fd, tbuf, sizeof(tbuf))) > 0) fresh += (size_t)rn;
-                    size_t total = fresh + (legacy_req ? nl_buffer_size(legacy_req) : 0);
+                    while (fresh < sizeof(tbuf) &&
+                           (rn = read(fd, tbuf + fresh, sizeof(tbuf) - fresh)) > 0) fresh += (size_t)rn;
+                    nl_buffer_t *partial = nl_pending_take(&pending, fd);
+                    size_t total = fresh + (partial ? nl_buffer_size(partial) : 0);
+                    nl_buffer_destroy(partial);
                     int seen = legacy_idle_seen(fd);
                     if (fresh > 0) {
                         char hpath[1024] = {0};
                         nl_http_method_t hmethod = NL_METHOD_GET;
                         const char* hbody = NULL;
                         size_t hbody_size = 0;
-                        int hprc = parse_http_request(tbuf, fresh, hpath, sizeof(hpath),
+                        int hprc = parse_http_request(tbuf, &fresh, sizeof(tbuf), hpath, sizeof(hpath),
                                                        &hmethod, &hbody, &hbody_size);
                         char peer[64];
                         if (hprc == NL_PARSE_BAD) {
@@ -532,23 +540,26 @@ static void* listener_thread(void* arg) {
                 }
 
                 if (server->handler && (server->events[i].events & EPOLLIN)) {
-                    // 第205轮性能：请求缓冲线程本地复用 —— listener 线程内单线程
-                    // 顺序处理事件，入口清空等价于旧的每事件 nl_buffer_create，
-                    // 消除每连接 calloc+malloc+mutex init/destroy。
-                    // 语义不变：容量同为 BUFFER_SIZE，写满截断行为一致；分配失败时
-                    // nl_buffer_write/size 对 NULL 安全（写丢弃、size=0），与旧一致。
+                    nl_buffer_t *partial = nl_pending_take(&pending, fd);
+                    if (partial) {
+                        nl_buffer_destroy(legacy_req);
+                        legacy_req = partial;
+                    }
                     if (!legacy_req) legacy_req = nl_buffer_create(BUFFER_SIZE);
                     nl_buffer_t* req = legacy_req;
-                    /* 入口不再清缓冲：半截头/半截 body 必须保留等下一次 EPOLLIN
-                     * 追加（原入口即清，配合旧的"半截当完整"解析造成 A4 误响应）；
-                     * 跨连接残留由 accept 处的 clear 兜底。 */
+                    if (!req) {
+                        legacy_idle_del(fd);
+                        if (server->active_count) server->active_count--;
+                        close(fd);
+                        continue;
+                    }
 
                     char buf[BUFFER_SIZE];
                     int done = 0;
                     int peer_closed = 0;   /* 对端 FIN：缓冲里可能已有完整请求，先处理再关 */
                     int fd_alive = 1;      /* 读出错路径会自行关闭 fd，置 0 阻断后续处理 */
-                    while (!done) {
-                        ssize_t n = read(fd, buf, BUFFER_SIZE);
+                    while (!done && req->length < req->capacity) {
+                        ssize_t n = read(fd, buf, req->capacity - req->length);
                         if (n > 0) {
                             nl_buffer_write(req, buf, (size_t)n);
                             legacy_idle_touch(fd);   /* A4：收到数据刷新空闲时间戳 */
@@ -581,12 +592,12 @@ static void* listener_thread(void* arg) {
                         const char* body = NULL;
                         size_t body_size = 0;
 
-                        int prc = parse_http_request(req->data, nl_buffer_size(req),
+                        int prc = parse_http_request(req->data, &req->length, req->capacity,
                                                      path, sizeof(path), &method, &body, &body_size);
                         if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
                             /* 未收齐：保留缓冲等下一次 EPOLLIN 追加，静默由 idle 扫描兜底（A4）。
                              * 但对端已 FIN，不会再有数据 → 半截请求只能丢弃并回收 fd。 */
-                            if (peer_closed) {
+                            if (peer_closed || nl_pending_save(&pending, fd, &legacy_req)) {
                                 /* 半开连接警报：收到部分请求后对端 FIN，请求无法完成 */
                                 nl_filesrv_log_half_open(fd, nl_buffer_size(req));
                                 int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
@@ -698,6 +709,7 @@ static void* listener_thread(void* arg) {
         }
     }
 
+    nl_pending_clear(&pending);
     nl_buffer_destroy(legacy_req);  // 第205轮性能：线程本地复用缓冲退出时释放
     return NULL;
 }
@@ -736,7 +748,7 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
         }
 
         if (have_data) {
-            ssize_t n = read(fd, buf, BUFFER_SIZE);
+            ssize_t n = read(fd, buf, req->capacity - req->length);
             if (n > 0) {
                 nl_buffer_write(req, buf, (size_t)n);
             } else if (n == 0) {
@@ -753,7 +765,7 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             const char* body = NULL;
             size_t body_size = 0;
 
-            int prc = parse_http_request(req->data, nl_buffer_size(req),
+            int prc = parse_http_request(req->data, &req->length, req->capacity,
                                          path, sizeof(path), &method, &body, &body_size);
             if (prc == NL_PARSE_INCOMPLETE_HDR || prc == NL_PARSE_INCOMPLETE_BODY) {
                 /* 未收齐：保留缓冲继续等（下轮 poll；30s 超时兜底，A4/A7/A8） */
@@ -4329,6 +4341,16 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
          * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
         pr_acc_begin(eng, idx, method, path);
+
+        int upload = nl_px_prepare_upload(hbuf, hlen);
+        if (upload > 0) return;
+        if (upload < 0) {
+            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);
+            pr_free_slot(eng, idx);
+            return;
+        }
 
         /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
          * path 是 authority（host:port，无 '/'），查路由表必 404 —— 必须在

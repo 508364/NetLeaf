@@ -5,7 +5,7 @@
 #       本文件仅负责核心库、模块装配（add_subdirectory）以及示例与测试。
 
 cmake_minimum_required(VERSION 3.14)
-project(netleaf VERSION 3.1.0 DESCRIPTION "NetLeaf - A Modern High-Performance Network Library" HOMEPAGE_URL "https://github.com/508364/netleaf" LANGUAGES C)
+project(netleaf VERSION 3.1.1 DESCRIPTION "NetLeaf - A Modern High-Performance Network Library" HOMEPAGE_URL "https://github.com/508364/netleaf" LANGUAGES C)
 
 # Allow overriding the C compiler via CC environment variable or cmake -DCMAKE_C_COMPILER=...
 # This supports LLVM-MinGW (clang.exe) and GCC/MinGW toolchains.
@@ -17,7 +17,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}")
+set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/21-1b")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -528,7 +528,7 @@ endif()
 # ============================================================
 
 message(STATUS "")
-message(STATUS "NetLeaf ${PROJECT_VERSION} Build Configuration")
+message(STATUS "NetLeaf ${NETLEAF_VERSION_STRING} Build Configuration")
 message(STATUS "===========================================")
 message(STATUS "Core Library:     libnetleaf.dll/.so")
 message(STATUS "Extensions:")

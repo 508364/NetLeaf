@@ -1202,6 +1202,17 @@ static void case_post_drain_reuse(void) {
     int n2 = http_recv_full(fd, buf, sizeof(buf));
     expect("drain 后同连接 GET 200", n2 > 0 && http_status(buf) == 200);
     expect("drain 后 body 匹配", n2 > 0 && strstr(buf, "post-ok") != NULL);
+    const char* chunks = "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na";
+    expect("chunked 发送首片", nl_sock_send(fd, chunks, (int)strlen(chunks), 0) > 0);
+    nl_sleep_ms(50);
+    const char* last = "bc\r\n0\r\n\r\n";
+    expect("chunked 发送末片", nl_sock_send(fd, last, (int)strlen(last), 0) > 0);
+    expect("chunked 200", http_recv_full(fd, buf, sizeof(buf)) > 0 && http_status(buf) == 200);
+    expect("chunked 后复用", nl_sock_send(fd, req2, (int)strlen(req2), 0) > 0 &&
+           http_recv_full(fd, buf, sizeof(buf)) > 0 && http_status(buf) == 200);
+    const char* conflict = "POST /p HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n";
+    expect("CL+TE 400", nl_sock_send(fd, conflict, (int)strlen(conflict), 0) > 0 &&
+           http_recv_full(fd, buf, sizeof(buf)) > 0 && http_status(buf) == 400);
     nl_sock_close(fd);
     engine_stop(s);
 }
