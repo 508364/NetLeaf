@@ -22,6 +22,29 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# Ubuntu ARM64 的 musl-gcc 默认链接面向 glibc 编译的 libgcc，其中
+# lse-init.o 引用 musl 动态库不导出的 __getauxval。关闭 outline atomics
+# 可避免拉入该对象；仅在 Linux/ARM64 且宿主 C 库不是 glibc 时启用，
+# 不影响 glibc、x86 或常规交叉编译。
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+      #include <features.h>
+      #ifndef __GLIBC__
+      #error non-glibc
+      #endif
+      int main(void) { return 0; }" NETLEAF_HOST_GLIBC)
+    if(NOT NETLEAF_HOST_GLIBC
+       AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag("-mno-outline-atomics" NETLEAF_HAS_NO_OUTLINE_ATOMICS)
+        if(NETLEAF_HAS_NO_OUTLINE_ATOMICS)
+            add_compile_options(-mno-outline-atomics)
+            message(STATUS "NetLeaf: musl/ARM64 detected, disabling outline atomics for libgcc compatibility")
+        endif()
+    endif()
+endif()
+
 # The bundled mbedTLS 2.28 declares cmake_minimum_required(VERSION 2.8.12).
 # Raise the effective policy floor to 3.10 so modern CMake neither errors out
 # (CMake >= 4.0 rejects < 3.5) nor emits the "< 3.10 will be removed"

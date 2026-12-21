@@ -6,7 +6,7 @@ High-performance cross-platform network library (Windows/Linux/macOS/Android) bu
 
 **Platform Support:**
 - ✅ Windows (IOCP) - Full support
-- ✅ Linux (epoll) - Full support
+- ✅ Linux (epoll) - Full support on glibc and musl libc
 - ✅ macOS (kqueue) - Full support
 - ✅ Android - Core library (arm64-v8a / armeabi-v7a / x86_64)
 
@@ -56,7 +56,7 @@ NetLeaf/
 
 - CMake 3.20+
 - C compiler: Clang / GCC (Windows: MSYS2/MinGW or LLVM-MinGW only; MSVC removed in v3.1.0-11/28-4, see CHANGELOG)
-- Android: NDK r25+ (cross-compile, see [docs/android_build.md](docs/android_build.md))
+- Linux: GCC/Clang with glibc or musl (install `musl-tools` and use `musl-gcc` on Debian/Ubuntu); Android: NDK r25+ (cross-compile, see [docs/android_build.md](docs/android_build.md))
 - mbedTLS sources are bundled in `third-party/mbedtls/` and `third-party/mbedtls3/` — no extra install needed
 
 ## Building
@@ -90,6 +90,12 @@ ctest --test-dir build --output-on-failure
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build --output-on-failure
+
+# Linux musl (install musl-tools on Debian/Ubuntu)
+cmake -B build-musl -DCMAKE_C_COMPILER=musl-gcc \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+cmake --build build-musl -j
+ctest --test-dir build-musl --output-on-failure
 
 # macOS one-shot script
 chmod +x build_macos.sh && ./build_macos.sh

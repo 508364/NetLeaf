@@ -2,6 +2,13 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### Linux 热路径系统调用收敛、glibc/musl 双兼容与 MQTT 启动失败修复（第114轮）
+
+- **热路径系统调用收敛**：Linux 通用/worker/Web worker 路径统一使用 `accept4` 取得所需阻塞模式，移除 accept 后的冗余 `fcntl`（每连接省 2 次系统调用）；删除 `close()` 前多余的 `epoll_ctl(DEL)`（内核在 close 时自动摘除，覆盖 legacy 及引擎正常关闭/上游断开/销毁路径）；legacy 客户端 fd 由边沿触发改为水平触发，每事件只读一次后先解析，避免每次读空再触发一次 `EAGAIN read`。
+- **glibc / musl 双兼容**：`src/mqtt/netleaf_mqtt.c` 补齐 `<sys/select.h>`、`<sys/time.h>`，修复 musl 下 `timeval`/`fd_set` 未定义；CMake 在 Linux ARM64 且非 glibc 环境自动检测并添加 `-mno-outline-atomics`，避免 Ubuntu `musl-gcc` 链接 glibc 目标 `libgcc` 的 `lse-init.o` 引用 `__getauxval` 而导致链接失败（不改变 glibc/x86 构建）。
+- **MQTT 服务端启动失败修复**：`nl_mqtt_server_start` 在落盘路径分配失败或独占锁获取失败时补齐解锁，修复返回失败后销毁服务端对已加锁互斥量执行 `pthread_mutex_destroy` 的未定义行为（musl 下表现为后续堆破坏/`free` 段错误）。
+- **验证**：Linux ARM64 glibc 4.39 构建与 `ctest` **14/14** 通过；musl-gcc（Release，自动启用 `-mno-outline-atomics`）构建与 `ctest` **14/14** 通过。`strace` 对比（含 proot 重复计数）显示：每新建连接减少 2 次 fcntl、1 次 epoll DEL、1 次读空 read，keep-alive 每请求减少 1 次读空 read。
+
 ### HTTP/1.1 分块上传与请求边界（第113轮）
 
 - legacy、Web 事件引擎和 nlh HTTP/1 接收路径拒绝 `Content-Length` 与 `Transfer-Encoding` 同现，返回 **400 并关闭连接**，不按其中任一个头继续分发。重复 TE、未知编码、编码链同样拒绝。

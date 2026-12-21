@@ -146,12 +146,6 @@ static int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static int set_blocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags == -1) return -1;
-    return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-}
-
 static int set_reuseaddr(int fd) {
     int opt = 1;
     return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -282,7 +276,6 @@ static void legacy_idle_sweep(nl_server_t* server, nl_pending_t **pending) {
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
         int cfd = g_legacy_idle[i].fd_p1;
         if (cfd > 0 && now - g_legacy_idle[i].ms > LEGACY_IDLE_MS) {
-            epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, cfd - 1, NULL);
             nl_buffer_destroy(nl_pending_take(pending, cfd - 1));
             close(cfd - 1);
             if (server->active_count) server->active_count--;   /* 观测计数配对递减 */
@@ -389,7 +382,9 @@ static void* listener_thread(void* arg) {
                     while (server->running) {
                         struct sockaddr_in client_addr;
                         socklen_t client_len = sizeof(client_addr);
-                        int client_fd = accept(fd, (struct sockaddr*)&client_addr, &client_len);
+                        /* 第114轮：accept4 显式取得阻塞 fd，Linux 上无需再 fcntl
+                         * 设置阻塞模式（省 2 次系统调用；glibc/musl 均提供）。 */
+                        int client_fd = accept4(fd, (struct sockaddr*)&client_addr, &client_len, 0);
                         if (client_fd == -1) {
                             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
                                 break;
@@ -399,7 +394,6 @@ static void* listener_thread(void* arg) {
                             }
                             break;
                         }
-                        set_blocking(client_fd);
                         // 第205轮性能：accept 后新连接默认启用 Nagle，小响应包会
                         // 与未发完的请求 ACK 粘连引入约 40ms 延迟；nl_server 通用
                         // 路径统一关闭 Nagle（与 Windows AcceptEx 完成处语义对齐）。
@@ -441,7 +435,8 @@ static void* listener_thread(void* arg) {
                     for (;;) {
                         struct sockaddr_in client_addr;
                         socklen_t client_len = sizeof(client_addr);
-                        int client_fd = accept(fd, (struct sockaddr*)&client_addr, &client_len);
+                        /* 第114轮：accept4 一次拿到非阻塞 fd（省 2 次 fcntl） */
+                        int client_fd = accept4(fd, (struct sockaddr*)&client_addr, &client_len, SOCK_NONBLOCK);
                         if (client_fd == -1) {
                             if (errno != EAGAIN && errno != EWOULDBLOCK &&
                                 errno != ECONNABORTED && errno != EINTR) {
@@ -449,7 +444,6 @@ static void* listener_thread(void* arg) {
                             }
                             break;
                         }
-                        set_nonblocking(client_fd);
                         // 第205轮性能：legacy 单线程路径同样关闭 Nagle（同 worker 池路径）。
                         set_tcp_nodelay(client_fd, 1);
                         /* 达到上限：立即拒绝，不占 fd、不入事件队列，
@@ -465,7 +459,10 @@ static void* listener_thread(void* arg) {
                             continue;
                         }
                         struct epoll_event ev;
-                        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLET;
+                        /* 第114轮：客户端 fd 改水平触发 —— 每事件只 read 一次（请求通常一包到达），
+                         * 省掉边触发下"读到 EAGAIN"的额外一次 syscall；内核仍有数据时水平触发
+                         * 会立即再报事件，半包语义不变。监听 fd 仍为边触发（排空 backlog）。 */
+                        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
                         ev.data.fd = client_fd;
                         /* 高负载下 fd/事件资源耗尽时 epoll_ctl 会失败。
                          * 原实现忽略返回值：该 fd 既不进 epoll 也不会被读，
@@ -529,10 +526,6 @@ static void* listener_thread(void* arg) {
                     } else if (!seen) {
                         nl_filesrv_log_empty(fd);
                     }
-                    int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                    if (ret == -1 && errno != EBADF) {
-                        nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on hangup fd %d failed: %s", fd, strerror(errno));
-                    }
                     legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
                     close(fd);
                     if (legacy_req) nl_buffer_clear(legacy_req);
@@ -561,6 +554,7 @@ static void* listener_thread(void* arg) {
                     while (!done && req->length < req->capacity) {
                         ssize_t n = read(fd, buf, req->capacity - req->length);
                         if (n > 0) {
+                            done = 1;   /* 水平触发：一次 read 后先解析，余量由下一次事件驱动 */
                             nl_buffer_write(req, buf, (size_t)n);
                             legacy_idle_touch(fd);   /* A4：收到数据刷新空闲时间戳 */
                         } else if (n == 0) {
@@ -573,10 +567,6 @@ static void* listener_thread(void* arg) {
                             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                                 done = 1;
                             } else {
-                                int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                                if (ret == -1 && errno != EBADF) {
-                                    nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) failed for fd %d: %s", fd, strerror(errno));
-                                }
                                 legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
                                 if (req) nl_buffer_clear(req);
                                 close(fd);
@@ -600,10 +590,6 @@ static void* listener_thread(void* arg) {
                             if (peer_closed || nl_pending_save(&pending, fd, &legacy_req)) {
                                 /* 半开连接警报：收到部分请求后对端 FIN，请求无法完成 */
                                 nl_filesrv_log_half_open(fd, nl_buffer_size(req));
-                                int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                                if (ret == -1 && errno != EBADF) {
-                                    nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on half-request failed for fd %d: %s", fd, strerror(errno));
-                                }
                                 legacy_idle_del(fd); if (server->active_count) server->active_count--;
                                 nl_buffer_clear(req);
                                 close(fd);
@@ -616,10 +602,6 @@ static void* listener_thread(void* arg) {
                                 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
                                 "Connection: close\r\n\r\n";
                             if (write(fd, bad, strlen(bad)) < 0) { /* best-effort */ }
-                            int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                            if (ret == -1 && errno != EBADF) {
-                                nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) after bad request failed for fd %d: %s", fd, strerror(errno));
-                            }
                             legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
                             nl_buffer_clear(req);
                             close(fd);
@@ -673,10 +655,6 @@ static void* listener_thread(void* arg) {
                         }
 
                         if (close_conn) {
-                            int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                            if (ret == -1 && errno != EBADF) {
-                                nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) after write failed for fd %d: %s", fd, strerror(errno));
-                            }
                             legacy_idle_del(fd); if (server->active_count) server->active_count--;  /* 观测计数配对递减 */
                             nl_buffer_clear(req);
                             close(fd);
@@ -692,10 +670,6 @@ static void* listener_thread(void* arg) {
                          * 未服务过请求即关 → 空连接警报；正常 keep-alive 结束静默。 */
                         if (!legacy_idle_seen(fd)) {
                             nl_filesrv_log_empty(fd);
-                        }
-                        int ret = epoll_ctl(server->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                        if (ret == -1 && errno != EBADF) {
-                            nl_log(NL_LOG_ERROR, "Linux: epoll_ctl(DEL) on peer-closed fd %d: %s", fd, strerror(errno));
                         }
                         legacy_idle_del(fd); if (server->active_count) server->active_count--;
                         nl_buffer_clear(req);
@@ -3671,8 +3645,7 @@ static void pr_conn_release_up(nl_web_engine_t* eng, int idx) {
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
         nl_px_pool_put(eng->up_pool, eng->pr_up_key[idx], ufd);
     } else {
-        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
-        close(ufd);
+        close(ufd);   /* 第114轮：close 自动摘除 epoll（原先 DEL 为冗余 syscall） */
     }
     eng->pr_fd_upstream[idx] = 0;
 }
@@ -4393,7 +4366,6 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             int ufd = pr_connect_direct(thost, tport);
             if (ufd < 0) {
                 send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 close(eng->pr_fd_client[idx]);
                 pr_free_slot(eng, idx);
                 return;
@@ -5126,8 +5098,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                  * fd 泄漏累积到 EMFILE 后 accept 永久失败（缺陷3 死锁）。 */
                 int hup_u = eng->pr_fd_upstream[idx];
                 int hup_c = eng->pr_fd_client[idx];
-                if (hup_u > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, hup_u, NULL); close(hup_u); }
-                if (hup_c >= 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, hup_c, NULL); close(hup_c); }
+                if (hup_u > 0) close(hup_u);
+                if (hup_c >= 0) close(hup_c);
                 pr_free_slot(eng, idx);
                 continue;
             }
@@ -5385,8 +5357,6 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 if (rc == 0) eng->pr_state[idx] |= PR_ST_UP_EOF;
                 int ufd = eng->pr_fd_upstream[idx];
                 int cfd = eng->pr_fd_client[idx];
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
                 close(ufd); close(cfd);
                 pr_free_slot(eng, idx);
                 continue;
@@ -6056,10 +6026,9 @@ static int web_worker_accept(nl_web_server_t* server) {
     pfd.revents = 0;
     int rc = poll(&pfd, 1, 200);
     if (rc <= 0) return -1;              /* 超时/出错：回循环头检查 running */
-    int c = accept(server->sock, NULL, NULL);
-    if (c >= 0) {
-        set_blocking(c);       /* 非阻塞 listen 上 accept 的新 fd 显式恢复阻塞 */
-        /* 与 nl_server 路径（第205轮）/engine（第211轮）对齐：web worker 池
+        int c = accept4(server->sock, NULL, NULL, 0);
+        if (c >= 0) {
+            /* 与 nl_server 路径（第205轮）/engine（第211轮）对齐：web worker 池
          * 此前漏关 Nagle，keep-alive 连接上响应分段发送时第二段被扣住等
          * 对端 delayed-ACK（约 40ms/请求），小响应 QPS 断崖。 */
         set_tcp_nodelay(c, 1);

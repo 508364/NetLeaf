@@ -3298,12 +3298,13 @@ int nl_mqtt_server_start(nl_mqtt_server_t* server,
     if (config && config->session_store_path && *config->session_store_path) {
         free(server->session_store_path);
         server->session_store_path = nl_strdup(config->session_store_path);
-        if (!server->session_store_path) return -5;
+        if (!server->session_store_path) { NL_SRV_UNLOCK(server); return -5; }
     }
     if (server->session_store_path && !server->store_lock.held) {
         if (nl_mqtt_server_store_lock(server) != 0) {
             free(server->session_store_path);
             server->session_store_path = NULL;
+            NL_SRV_UNLOCK(server);
             return NL_MQTT_SERVER_ERR_STORE_LOCKED;   // 落盘文件已被其他实例独占
         }
     }

@@ -14,7 +14,7 @@
 
 - **NL扩展系统** - 动态模块加载、依赖管理、生命周期管理与热重载
 
-- **跨平台** - Windows (x86\_64/i686/arm64), Linux, macOS, Android（核心库，arm64-v8a/armeabi-v7a/x86\_64）
+- **跨平台** - Windows (x86\_64/i686/arm64), Linux（glibc / musl）, macOS, Android（核心库，arm64-v8a/armeabi-v7a/x86\_64）
 
 - **多协议** - TCP, UDP, HTTP/1.1, HTTP/2, WebSocket, MQTT v3.1.1/v5.0（HTTP/3 QUIC 为独立可选 `quic` 扩展，**已停止支持，不再更新**）
 
@@ -103,7 +103,7 @@ flowchart TD
 
 - C 编译器：Clang / GCC（Windows 仅支持 MSYS2/MinGW 或 LLVM-MinGW；v3.1.0-11/28-4 起移除 MSVC，原因见 CHANGELOG）
 
-- Linux/macOS: GCC/Clang；Android: NDK r25+（交叉编译，见 [docs/android_build.md](docs/android_build.md)）
+- Linux/macOS: GCC/Clang；Linux 支持 glibc 与 musl（Ubuntu/Debian 可安装 `musl-tools` 后使用 `musl-gcc`）；Android: NDK r25+（交叉编译，见 [docs/android_build.md](docs/android_build.md)）
 
 - mbedTLS 已内置于 `third-party/mbedtls/`（2.28.10，tls2）与 `third-party/mbedtls3/`（3.6.x，tls3），无需额外安装
 
@@ -139,6 +139,12 @@ ctest --test-dir build --output-on-failure
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build --output-on-failure
+
+# Linux musl（Ubuntu/Debian 先安装 musl-tools）
+cmake -B build-musl -DCMAKE_C_COMPILER=musl-gcc \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+cmake --build build-musl -j
+ctest --test-dir build-musl --output-on-failure
 
 # macOS 一键脚本
 chmod +x build_macos.sh && ./build_macos.sh
