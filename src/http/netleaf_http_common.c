@@ -114,6 +114,9 @@ static long nl_http_find_terminator(const char* buf, size_t total) {
     return -1;
 }
 
+/* 第113轮：ci 前缀比较已上移至 nl_http_find_terminator 之后（parse_request
+ * 与 scan 都要用），此处不再重复定义。 */
+
 nlh_http_method_t nl_http_parse_method(const char* method) {
     if (strcmp(method, "GET") == 0) return NL_HTTP_GET;
     if (strcmp(method, "POST") == 0) return NL_HTTP_POST;
