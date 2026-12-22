@@ -1,5 +1,8 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "netleaf.h"
+#include "netleaf_optimize.h"
 #include "netleaf_lang.h"
 #include "netleaf_autocomplete.h"
 #include "netleaf_autoroute.h"
@@ -75,7 +78,33 @@ int main(void) {
     printf("\nTest 10: Encoding\n");
     const char* enc = nl_encoding_detect("hello", 5);
     printf("  detected: %s\n", enc ? enc : "(null)");
-    CHECK(enc != NULL, "nl_encoding_detect 有结果");
+    CHECK(enc != NULL && strcmp(enc, "US-ASCII") == 0,
+          "nl_encoding_detect 识别 ASCII");
+
+    const char* utf8_text = "你好";
+    const char* utf8_enc = nl_encoding_detect(utf8_text, strlen(utf8_text));
+    printf("  detected UTF-8: %s\n", utf8_enc ? utf8_enc : "(null)");
+    CHECK(utf8_enc != NULL && strcmp(utf8_enc, "UTF-8") == 0,
+          "nl_encoding_detect 识别 UTF-8");
+
+    char* html_conv = nl_encoding_html_convert("<p>你好</p>", strlen("<p>你好</p>"), "UTF-8");
+    CHECK(html_conv != NULL && strcmp(html_conv, "<p>你好</p>") == 0,
+          "nl_encoding_html_convert 保留 UTF-8 正文");
+    free(html_conv);
+    CHECK(nl_encoding_is_simplified_chinese("简体中文", strlen("简体中文")) != 0,
+          "nl_encoding_is_simplified_chinese 识别简体中文");
+
+    nl_iot_config_t iot_cfg;
+    nl_iot_apply_minimum_config(&iot_cfg);
+    CHECK(iot_cfg.enable_memory_pool == 0 && iot_cfg.max_connections == 2,
+          "IoT minimum config applies");
+    nl_slice_t* slice = nl_slice_create("abc", 3);
+    nl_slice_t* sub = nl_slice_sub(slice, 1, 2);
+    CHECK(sub != NULL && nl_slice_length(sub) == 2 &&
+          memcmp(nl_slice_data(sub), "bc", 2) == 0,
+          "nl_slice_sub shares the expected range");
+    nl_slice_destroy(sub);
+    nl_slice_destroy(slice);
 
     printf("\nTest 11: System Info\n");
     const char* os = nl_sys_info_get_os_name();

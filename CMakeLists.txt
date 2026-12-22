@@ -174,7 +174,8 @@ if(WIN32)
 elseif(APPLE)
     set(NETLEAF_PLATFORM_SOURCES
         src/macos/netleaf_macos.c
-        src/macos/netleaf_encoding_macos.c
+        src/common/nl_encoding_posix.c
+        src/common/nl_encoding_iconv.c
         src/macos/netleaf_lazy_macos.c
         src/macos/netleaf_sysinfo_macos.c
     )
@@ -187,7 +188,7 @@ elseif(APPLE)
         src/http/netleaf_http_tls_macos.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
-        src/macos/optimize/netleaf_optimize_macos.c
+        src/common/nl_optimize_posix.c
         src/macos/optimize/netleaf_websocket_macos.c
     )
 elseif(ANDROID)
@@ -198,7 +199,7 @@ elseif(ANDROID)
     #   - netleaf_sysinfo_version_bionic.c  运行库版本串（Bionic）
     set(NETLEAF_PLATFORM_SOURCES
         src/linux/netleaf_linux.c
-        src/linux/netleaf_encoding_linux.c
+        src/common/nl_encoding_posix.c
         src/android/netleaf_encoding_bionic.c
         src/linux/netleaf_lazy_linux.c
         src/linux/netleaf_sysinfo_linux.c
@@ -213,7 +214,7 @@ elseif(ANDROID)
         src/http/netleaf_http_tls_linux.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
-        src/linux/optimize/netleaf_optimize_linux.c
+        src/common/nl_optimize_posix.c
         src/linux/optimize/netleaf_websocket_linux.c
     )
 elseif(UNIX)
@@ -221,8 +222,8 @@ elseif(UNIX)
     # （安卓专属版本在 src/android/，见上方 ANDROID 分支）
     set(NETLEAF_PLATFORM_SOURCES
         src/linux/netleaf_linux.c
-        src/linux/netleaf_encoding_linux.c
-        src/linux/netleaf_encoding_iconv.c
+        src/common/nl_encoding_posix.c
+        src/common/nl_encoding_iconv.c
         src/linux/netleaf_lazy_linux.c
         src/linux/netleaf_sysinfo_linux.c
         src/linux/netleaf_sysinfo_version_libc.c
@@ -236,7 +237,7 @@ elseif(UNIX)
         src/http/netleaf_http_tls_linux.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
-        src/linux/optimize/netleaf_optimize_linux.c
+        src/common/nl_optimize_posix.c
         src/linux/optimize/netleaf_websocket_linux.c
     )
 endif()
@@ -281,6 +282,11 @@ set(NETLEAF_COMMON_SOURCES
     # 第112轮合并同类项：模板变量替换 + 错误页三件套（原三引擎与
     # errorpage 扩展各内嵌一份同构实现；平台无关，localtime 差异条件编译）
     src/common/nl_render.c
+    # 编码模块公共层：编码探测、中文判断/转换与各响应类型转换包装，
+    # 平台文件只保留转码后端/控制台输出/系统默认编码查询
+    src/common/nl_encoding_common.c
+    # 优化层全平台公共实现：slice 视图与 IoT 配置（三平台同构）
+    src/common/nl_optimize_common.c
 )
 
 set(NETLEAF_CORE_SOURCES

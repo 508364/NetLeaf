@@ -1,18 +1,18 @@
 /*
- * 编码转码后端：glibc/musl 的 iconv 实现。
+ * 编码转码后端：POSIX iconv 实现（Linux glibc/musl、macOS）。
  *
- * 从原 netleaf_encoding_linux.c 抽出，供 Linux（非 Android）构建编译；
- * Android 构建改用 src/android/netleaf_encoding_bionic.c。
+ * Android 构建改用 src/android/netleaf_encoding_bionic.c；Windows 使用
+ * Win32 MultiByteToWideChar/WideCharToMultiByte，不编译本文件。
  */
-#ifndef __linux__
-#error "This file should only be compiled on Linux"
+#if defined(_WIN32)
+#error "This file should only be compiled on POSIX platforms"
 #endif
 
 #include <iconv.h>
 #include <langinfo.h>
 #include <stdlib.h>
 
-#include "common/netleaf_encoding_backend.h"
+#include "netleaf_encoding_backend.h"
 
 void* nl_encoding_backend_open(const char* from, const char* to) {
     iconv_t cd = iconv_open(to, from);

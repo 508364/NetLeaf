@@ -8,7 +8,7 @@
  *   - 否则（minSdk 21 默认）：无 iconv 回退——转码按"不支持"返回失败，
  *     上层回退原文本；系统编码默认 UTF-8（由调用方兜底）。
  *
- * 本文件替代原 netleaf_encoding_linux.c 中的 __ANDROID__ 分支。
+ * 与 Linux/macOS 共用的 POSIX 编码实现见 src/common/nl_encoding_posix.c。
  */
 #include <stdlib.h>
 

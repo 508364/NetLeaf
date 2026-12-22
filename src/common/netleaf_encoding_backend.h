@@ -1,9 +1,8 @@
 /*
  * 编码转码后端接口（平台钩子）。
  *
- * netleaf_encoding_linux.c 中原先内嵌 iconv 调用与 __ANDROID__ 分支，
- * 现把平台差异收敛到本接口，实现按平台由 CMake 选择编译：
- *   - src/linux/netleaf_encoding_iconv.c    glibc/musl：真实 iconv + nl_langinfo
+ * 编码模块的原平台差异已收敛到本接口，实现按平台由 CMake 选择编译：
+ *   - src/common/nl_encoding_iconv.c      Linux/macOS：iconv + nl_langinfo
  *   - src/android/netleaf_encoding_bionic.c Bionic（minSdk 21）：无 iconv 回退
  *
  * 约定：

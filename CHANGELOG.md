@@ -2,6 +2,12 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### 编码与优化层公共化去重
+
+- **编码模块公共层**：Linux/macOS/Windows 重复的编码探测、ASCII 判定、中文判断/转换、HTML/JSON/TOML/Vue/内联/日志响应转换包装及模块加载状态收敛到 `src/common/nl_encoding_common.c`；Linux/macOS/Android 共用的 POSIX 转码实现收敛到 `src/common/nl_encoding_posix.c`，iconv 后端移入 `src/common/nl_encoding_iconv.c`。Windows 仅保留 Win32 转码后端与控制台/系统编码查询，并把三份重复的 codepage 转换分支合并为统一路径；删除 `netleaf_encoding_linux.c` 与 `netleaf_encoding_macos.c` 重复文件。
+- **优化层公共化**：Linux/macOS 几乎逐字相同的优化层合并为 `src/common/nl_optimize_posix.c`，仅保留 Linux `sendfile`/macOS 降级分支的平台差异；slice 视图与 IoT 配置三平台同构，统一收敛到 `src/common/nl_optimize_common.c`。删除 Linux/macOS 重复优化源文件，Windows 去除重复 slice/IoT 实现。
+- **回归测试**：`FullTest` 补充编码探测、HTML 转换、简繁中文判断、slice 共享区间与 IoT 最小配置断言；glibc 与 musl 全量 `ctest` **15/15** 通过。
+
 ### 每请求访问日志归属缓存与异步化
 
 - **对端地址连接级缓存**：Linux legacy 监听路径在 `accept4` 时格式化客户端地址并保存到空闲连接表，正常请求访问日志直接复用，移除每请求 `getpeername`；worker 池队列项同时携带 fd 和对端地址，worker 处理连接时不再重复查询。旧共享日志接口保留，缺少缓存时仍回退实时 `getpeername`。
