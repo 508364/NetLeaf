@@ -37,6 +37,14 @@
 /* 高压场景：Web 服务（含反向代理）worker 池默认值，受 MAX_CONCURRENCY 约束。 */
 #define WEB_WORKER_DEFAULT 16
 #define MAX_CONCURRENCY 64
+/* 与 Linux/macOS 同步：套接字默认收发缓冲 64KB（监听口会被 accept 继承），
+ * 线程栈缩小为 512KB 以降低虚拟内存占用。均可用宏覆盖。 */
+#ifndef NL_DEFAULT_SOCK_BUF
+#define NL_DEFAULT_SOCK_BUF 65536
+#endif
+#ifndef NL_THREAD_STACK_BYTES
+#define NL_THREAD_STACK_BYTES (512 * 1024)
+#endif
 // ---- 通用服务器（TCP/HTTP/WEBSOCKET）全 IOCP 化 ----
 // 取代旧 worker 池（彻底废弃）：AcceptEx 预 post + 每连接 OVERLAPPED WSARecv +
 // GetQueuedCompletionStatus 完成线程驱动 handler（模式同 Web 引擎 IOCP 先例）。
@@ -203,6 +211,12 @@ static int set_buffer_sizes(SOCKET fd, int sndbuf, int rcvbuf) {
 static int set_broadcast(SOCKET fd, int enable) {
     int opt = enable ? 1 : 0;
     return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char*)&opt, sizeof(opt));
+}
+
+static HANDLE nl_win_thread_create(LPTHREAD_START_ROUTINE fn, LPVOID arg) {
+    HANDLE h = CreateThread(NULL, (SIZE_T)NL_THREAD_STACK_BYTES, fn, arg, 0, NULL);
+    if (!h) h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    return h;
 }
 
 /* legacy 请求解析与 keep-alive 判定已收敛 src/common/nl_proxy_core（三平台
@@ -692,7 +706,7 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
                      ? server->concurrency : DEFAULT_CONCURRENCY;
         server->io_threads = (HANDLE*)calloc((size_t)target, sizeof(HANDLE));
         for (int t = 1; server->io_threads && t < target; t++) {
-            HANDLE th = CreateThread(NULL, 0, nl_server_iocp_consumer, server, 0, NULL);
+            HANDLE th = nl_win_thread_create(nl_server_iocp_consumer, server);
             if (!th) {
                 nl_log(NL_LOG_ERROR, "Windows: failed to create IOCP thread %d", t);
                 break;
@@ -818,7 +832,7 @@ nl_server_t* nl_server_create(nl_protocol_t protocol, int port) {
         set_tcp_keepalive(server->fd, 1, 7200, 75, 9);
     }
     
-    set_buffer_sizes(server->fd, 262144, 262144);
+    set_buffer_sizes(server->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -906,7 +920,7 @@ int nl_server_start(nl_server_t* server) {
     }
 
     InterlockedExchange(&server->running, 1);
-    server->thread_handle = CreateThread(NULL, 0, listener_thread, server, 0, NULL);
+    server->thread_handle = nl_win_thread_create(listener_thread, server);
     if (!server->thread_handle) {
         InterlockedExchange(&server->running, 0);
         server_iocp_cleanup(server);
@@ -1081,7 +1095,7 @@ nl_client_t* nl_client_create(nl_protocol_t protocol) {
         set_tcp_nodelay(client->fd, 1);
     }
     
-    set_buffer_sizes(client->fd, 262144, 262144);
+    set_buffer_sizes(client->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     nl_log(NL_LOG_DEBUG, "Windows: Client created (socket=%lu)", (ULONG)client->fd);
     return client;
 }
@@ -1672,7 +1686,7 @@ int nl_file_server_start(nl_file_server_t* server) {
     }
     
     InterlockedExchange(&server->running, 1);
-    server->thread = CreateThread(NULL, 0, file_server_thread, server, 0, NULL);
+    server->thread = nl_win_thread_create(file_server_thread, server);
     if (!server->thread) {
         InterlockedExchange(&server->running, 0);
         closesocket(server->sock);
@@ -1985,7 +1999,7 @@ int nl_router_serve(nl_router_t* router, int port) {
     }
     
     rs->running = 1;
-    rs->thread = CreateThread(NULL, 0, router_server_thread, rs, 0, NULL);
+    rs->thread = nl_win_thread_create(router_server_thread, rs);
     if (!rs->thread) {
         rs->running = 0;
         closesocket(rs->sock);
@@ -2911,7 +2925,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
             s->pr_engine_threads = (HANDLE*)calloc((size_t)extra, sizeof(HANDLE));
             if (s->pr_engine_threads) {
                 for (int t = 0; t < extra; t++) {
-                    HANDLE th = CreateThread(NULL, 0, nl_web_iocp_consumer_thread, s, 0, NULL);
+                    HANDLE th = nl_win_thread_create(nl_web_iocp_consumer_thread, s);
                     if (!th) {
                         nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_THREAD_FAIL,
                                          "IOCP: creating consumer thread %d failed gle=%lu",
@@ -5145,7 +5159,7 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
     s->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
 
     InterlockedIncrement(&s->pr_tls_threads);
-    HANDLE th = CreateThread(NULL, 0, pr_tls_tunnel_thread, a, 0, NULL);
+    HANDLE th = nl_win_thread_create(pr_tls_tunnel_thread, a);
     if (!th) {
         InterlockedDecrement(&s->pr_tls_threads);
         free(a->init);
@@ -5226,7 +5240,7 @@ static int pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
 
     s->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
     InterlockedIncrement(&s->pr_tls_threads);
-    HANDLE th = CreateThread(NULL, 0, pr_h2_thread, a, 0, NULL);
+    HANDLE th = nl_win_thread_create(pr_h2_thread, a);
     if (!th) {
         InterlockedDecrement(&s->pr_tls_threads);
         free(a->init);
@@ -6142,7 +6156,7 @@ int nl_web_start(nl_web_server_t* server) {
     LeaveCriticalSection(&server->mutex);
     if (server->force_legacy_pool) has_proxy = 0;
     if (has_proxy) {
-        server->thread = CreateThread(NULL, 0, nl_web_proxy_engine_thread, server, 0, NULL);
+        server->thread = nl_win_thread_create(nl_web_proxy_engine_thread, server);
         if (!server->thread) {
             server->running = 0;
             closesocket(server->sock);
@@ -6172,7 +6186,7 @@ int nl_web_start(nl_web_server_t* server) {
         server->worker_capacity = 64;
     }
     server->worker_count = target;
-    server->thread = CreateThread(NULL, 0, web_server_thread, server, 0, NULL);
+    server->thread = nl_win_thread_create(web_server_thread, server);
     if (!server->thread) {
         server->running = 0;
         closesocket(server->sock);
@@ -6184,7 +6198,7 @@ int nl_web_start(nl_web_server_t* server) {
 #else
     // 默认构建：不含 legacy worker 池，本地路由 + 代理路由统一由 IOCP 引擎处理
     // （引擎内置 PR_ROLE_LOCAL，见 pr_iocp_handle_completion 的 CONTENT/FILE/REDIRECT 分支）。
-    server->thread = CreateThread(NULL, 0, nl_web_proxy_engine_thread, server, 0, NULL);
+    server->thread = nl_win_thread_create(nl_web_proxy_engine_thread, server);
     if (!server->thread) {
         server->running = 0;
         closesocket(server->sock);

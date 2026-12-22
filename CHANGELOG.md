@@ -2,6 +2,14 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### 资源占用优化三平台同步
+
+- **macOS**：`nl_server` 监听口与 `nl_client` 默认收发缓冲同步由 256KB 降至 64KB（`NL_DEFAULT_SOCK_BUF` 可覆盖）；新增 `nl_thread_create()` 以 512KB 栈创建监听/worker/引擎/TLS 隧道/文件服务/router 线程（`NL_THREAD_STACK_BYTES` 可覆盖，失败回退默认栈）；Web 引擎每连接 8KB 请求缓冲改为首次 kevent 读事件收到数据时分配，迁移导出尚未收数据的空闲连接时补分配空缓冲。
+- **Windows**：`nl_server` 与 `nl_client` 默认收发缓冲同步由 256KB 降至 64KB（`NL_DEFAULT_SOCK_BUF` 可覆盖）；新增 `nl_win_thread_create()` 以 512KB 栈创建核心线程（`NL_THREAD_STACK_BYTES` 可覆盖，创建失败回退默认栈），覆盖监听/IOCP 消费线程/引擎/TLS 隧道/文件服务/router。IOCP 引擎首包缓冲需在 accept 后立即投递 WSARecv，保持原有分配时机；普通 IOCP 服务端接收缓冲已为惰性分配。
+- **Android**：复用 Linux 平台源码，自动继承内核缓冲、线程栈与引擎请求缓冲懒分配优化。
+- **平台差异说明**：Linux legacy 空闲表为 epoll 单线程路径特有，macOS kqueue legacy 无对应空闲表，Windows 使用 IOCP 连接槽位空闲扫描，无需同步该表结构；三平台默认缓冲、线程栈与引擎请求缓冲行为保持一致。
+- **验证**：Linux glibc 与 musl `ctest` **16/16** 通过；macOS/Windows 本机无工具链，按代码与平台 API 对照检查，未做对应实机编译。
+
 ### 硬件资源占用优化（Linux）
 
 - **套接字内核缓冲默认值下调**：`nl_server` 监听口与 `nl_client` 默认 `SO_SNDBUF`/`SO_RCVBUF` 由 256KB 降至 64KB（编译期可用 `NL_DEFAULT_SOCK_BUF` 覆盖，运行时可用 `nl_server_set_option` / `nl_client_set_option` 调大）。监听口缓冲会被 `accept` 出的每条连接继承，高连接数场景可显著降低内核缓冲预算。

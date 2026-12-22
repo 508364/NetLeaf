@@ -47,6 +47,17 @@
 #define WEB_WORKER_DEFAULT 16
 #define MAX_CONCURRENCY 64
 #define MAX_WORKER_QUEUE 1024
+/* 与 Linux 同步：监听口与客户端套接字默认收发缓冲（accept 连接继承监听口
+ * 缓冲）。64KB 满足常规 HTTP/低延迟收发，高吞吐场景可用
+ * nl_server_set_option / nl_client_set_option 显式调大。 */
+#ifndef NL_DEFAULT_SOCK_BUF
+#define NL_DEFAULT_SOCK_BUF 65536
+#endif
+/* 与 Linux 同步：线程默认栈缩小到 512KB（macOS 默认 8MB 虚拟空间）。
+ * 可用 NL_THREAD_STACK_BYTES 覆盖；属性设置失败回退默认栈。 */
+#ifndef NL_THREAD_STACK_BYTES
+#define NL_THREAD_STACK_BYTES (512 * 1024)
+#endif
 
 /* ---- 第188轮：Web 引擎实例自动伸缩（auto 模式，engine_threads_cfg<=0）----
  * 与 Linux 同构：高负载自动增实例、持续空闲自动减实例，区间
@@ -221,6 +232,19 @@ static int set_buffer_sizes(int fd, int sndbuf, int rcvbuf) {
 static int set_broadcast(int fd, int enable) {
     int opt = enable ? 1 : 0;
     return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+}
+
+static int nl_thread_create(pthread_t* th, void* (*fn)(void*), void* arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, NL_THREAD_STACK_BYTES) == 0) {
+            int rc = pthread_create(th, &attr, fn, arg);
+            pthread_attr_destroy(&attr);
+            return rc;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return pthread_create(th, NULL, fn, arg);
 }
 
 /* legacy 请求解析与 keep-alive 判定已收敛 src/common/nl_proxy_core（三平台
@@ -736,7 +760,7 @@ nl_server_t* nl_server_create(nl_protocol_t protocol, int port) {
         set_tcp_keepalive(server->fd, 1, 7200, 75, 9);
     }
     
-    set_buffer_sizes(server->fd, 262144, 262144);
+    set_buffer_sizes(server->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -807,7 +831,7 @@ int nl_server_start(nl_server_t* server) {
             pool_created = 1;
             server->running = 1;
             for (int i = 0; i < server->num_workers; i++) {
-                if (pthread_create(&server->workers[i], NULL, worker_thread, server) != 0) {
+                if (nl_thread_create(&server->workers[i], worker_thread, server) != 0) {
                     cleanup_start_failure(server);
                     nl_log(NL_LOG_ERROR, "macOS: failed to create worker thread %d", i);
                     return NL_ERROR;
@@ -829,7 +853,7 @@ int nl_server_start(nl_server_t* server) {
     // pool_created 恒为 0，若包在 if 内，listener_thread 的 while(server->running)
     // 会立即退出，事件循环永远进不去（UDP 收包 0）。与 Windows 版行为对齐。
     server->running = 1;
-    if (pthread_create(&server->thread_id, NULL, listener_thread, server) != 0) {
+    if (nl_thread_create(&server->thread_id, listener_thread, server) != 0) {
         server->running = 0;
         if (pool_created) stop_worker_pool(server);
         return NL_ERROR;
@@ -994,7 +1018,7 @@ nl_client_t* nl_client_create(nl_protocol_t protocol) {
         set_tcp_nodelay(client->fd, 1);
     }
     
-    set_buffer_sizes(client->fd, 262144, 262144);
+    set_buffer_sizes(client->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     nl_log(NL_LOG_DEBUG, "macOS: Client created (socket=%d)", client->fd);
     return client;
 }
@@ -1549,7 +1573,7 @@ int nl_file_server_start(nl_file_server_t* server) {
     }
     
     server->running = 1;
-    pthread_create(&server->thread, NULL, file_server_thread, server);
+    nl_thread_create(&server->thread, file_server_thread, server);
     return 0;
 }
 
@@ -1778,7 +1802,7 @@ int nl_router_serve(nl_router_t* router, int port) {
     }
     
     rs->running = 1;
-    pthread_create(&rs->thread, NULL, router_server_thread, rs);
+    nl_thread_create(&rs->thread, router_server_thread, rs);
     g_router_server = rs;
     return 0;
 }
@@ -2511,7 +2535,7 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
 
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
-    if (pthread_create(&th, NULL, pr_tls_tunnel_thread_macos, a) != 0) {
+    if (nl_thread_create(&th, pr_tls_tunnel_thread_macos, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         free(a->init);
         free(a);
@@ -2721,7 +2745,7 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
 
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
-    if (pthread_create(&th, NULL, pr_h2_thread_macos, a) != 0) {
+    if (nl_thread_create(&th, pr_h2_thread_macos, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         free(a->init);
         free(a);
@@ -2782,7 +2806,13 @@ static int pr_mig_export(nl_web_macos_engine_t* eng, int idx, pr_mig_item_t* it)
     if (eng->pr_tls_done && eng->pr_tls_done[idx]) return -1;
     if (eng->pr_acc && eng->pr_acc[idx]) return -1;                   /* 有在途请求日志行 */
     if (eng->pr_hbuf_out[idx] || eng->pr_up_buf[idx]) return -1;      /* proxy 缓冲残留（等价 role==LOCAL 判定） */
-    if (!eng->pr_hbuf[idx]) return -1;
+    if (!eng->pr_hbuf[idx]) {
+        /* 与 Linux 同步：尚未收到任何数据的空闲连接，迁移时补分配空缓冲，
+         * 保持延迟分配前“所有空闲 LOCAL 连接都可迁”的行为。 */
+        eng->pr_hbuf[idx] = (char*)malloc(8193);
+        if (!eng->pr_hbuf[idx]) return -1;
+        eng->pr_hdr_len[idx] = 0;
+    }
 
     it->cfd = eng->pr_fd_client[idx];
     it->src_slot = idx;
@@ -3647,6 +3677,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                 // 客户端侧：收请求
                 char*  hbuf = eng->pr_hbuf[idx];
                 int*   hlen = &eng->pr_hdr_len[idx];
+                if (!hbuf) {
+                    /* 与 Linux 同步：首次收到数据才分配 8KB 首包缓冲（懒分配） */
+                    hbuf = (char*)malloc(8193);
+                    if (!hbuf) { pr_mac_conn_close(eng, idx); continue; }
+                    eng->pr_hbuf[idx] = hbuf;
+                    *hlen = 0;
+                }
                 int maxsz = 8192;
                 ssize_t nread = recv(cfd, hbuf + *hlen, (size_t)(maxsz - *hlen), 0);
                 if (nread <= 0) {
@@ -4424,20 +4461,15 @@ static void pr_engine_accept_all(nl_web_macos_engine_t* eng, int listen_fd) {
             (void)nl_px_sockaddr_ip((const struct sockaddr*)&pss, eng->pr_peer_ip[si], 48);
         }
         eng->pr_state[si] = PR_ST_ACTIVE;
-        // 第190轮：accept 只分配必需的 8KB 首包缓冲；
-        // hbuf_out(8KB)/up_buf(64KB)/up_key(576B) 全部延迟到 proxy 路由分发时按需分配
-        eng->pr_hbuf[si]     = (char*)malloc(8193);
+        // 与 Linux 同步：8KB 首包缓冲延迟到首次 kevent 读事件收到数据时分配，
+        // 空闲连接不再白占 8KB/连接；hbuf_out/up_buf/up_key 同样按需分配
+        eng->pr_hbuf[si]     = NULL;
         eng->pr_hdr_len[si]  = 0;
         eng->pr_remain[si]   = 0;
         // P7: 空闲超时（slowloris 防护）
         eng->pr_last_active_ms[si] = pr_pool_now_ms();
         // 重置上游响应 framing 状态
         nl_px_upstate_reset(&eng->pr_up[si]);
-        if (!eng->pr_hbuf[si]) {
-            close(cfd);
-            pr_free_slot(eng, si);
-            continue;
-        }
         struct kevent ev;
         EV_SET(&ev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(si, 0));
         kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
@@ -5128,7 +5160,7 @@ static void worker_maybe_grow(nl_web_server_t* server) {
     if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) &&
         server->worker_count < server->worker_capacity) {
         int slot = server->worker_count;
-        if (pthread_create(&server->workers[slot], NULL, nl_worker_thread, server) == 0) {
+        if (nl_thread_create(&server->workers[slot], nl_worker_thread, server) == 0) {
             server->worker_count++;
         }
     }
@@ -5157,7 +5189,7 @@ static void* web_server_thread(void* arg) {
 
     // 启动 worker 线程池
     for (int i = 0; i < server->worker_count; i++) {
-        if (pthread_create(&server->workers[i], NULL, nl_worker_thread, server) != 0) {
+        if (nl_thread_create(&server->workers[i], nl_worker_thread, server) != 0) {
             server->worker_count = i;
             break;
         }
@@ -5410,8 +5442,7 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
     a->listen_fd = sk;
     a->ring_cap = per_cap;
     a->index = slot;
-    if (pthread_create(&s->engine_threads[slot], NULL,
-                       nl_web_proxy_engine_thread_multi, a) != 0) {
+    if (nl_thread_create(&s->engine_threads[slot], nl_web_proxy_engine_thread_multi, a) != 0) {
         free(a); close(sk); e->sock = -1; e->scale_state = 0;
         return -1;
     }
@@ -5673,8 +5704,7 @@ int nl_web_start(nl_web_server_t* server) {
             a->listen_fd = listen_fds[i];
             a->ring_cap = per_cap;
             a->index = i;
-            if (pthread_create(&server->engine_threads[i], NULL,
-                               nl_web_proxy_engine_thread_multi, a) != 0) {
+            if (nl_thread_create(&server->engine_threads[i], nl_web_proxy_engine_thread_multi, a) != 0) {
                 free(a);
                 for (int j = i; j < sock_cnt; j++) {
                     close(listen_fds[j]);
@@ -5708,8 +5738,7 @@ int nl_web_start(nl_web_server_t* server) {
         }
         if (autoscale) {
             // 第188轮：伸缩监督线程（auto 模式）
-            if (pthread_create(&server->scaler_thread, NULL,
-                               nl_web_engine_scaler, server) == 0) {
+            if (nl_thread_create(&server->scaler_thread, nl_web_engine_scaler, server) == 0) {
                 server->scaler_alive = 1;
             } else {
                 nl_log_localized(NL_LOG_WARN, NL_LOGMSG_SUPERVISOR_FAIL,
@@ -5746,7 +5775,7 @@ int nl_web_start(nl_web_server_t* server) {
         server->worker_capacity = 64;
     }
     server->worker_count = target;
-    pthread_create(&server->thread, NULL, web_server_thread, server);
+    nl_thread_create(&server->thread, web_server_thread, server);
     nl_log(NL_LOG_INFO, "Web server started on port %d", server->port);
     return 0;
 }
