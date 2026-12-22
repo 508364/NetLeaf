@@ -337,8 +337,10 @@ static int nl__format_line(char* buf, size_t cap, nl_log_level_t level,
  * 但消除两次 snprintf 的格式解析与 2048B msg 中转 —— 消融实测"仅格式化"
  * 即占 INFO 档全部开销（-16.4%，与完整通道 -16% 相同，锁与写几乎不占）。
  * 手工分段 memcpy + 十进制手写；着色路径（控制台 stderr）回退原实现。
- * 与 nl__format_line 同：超 cap 截断（不追加换行时由调用方补）。 */
-static int nl__format_acc(char* buf, size_t cap, const char* line, int status) {
+ * with_status 为 0 时 line 视为完整正文（legacy 访问日志含方法/路径/字节/
+ * 对端），不再追加状态码；输出均超 cap 截断（不追加换行时由调用方补）。 */
+static int nl__format_acc(char* buf, size_t cap, const char* line,
+                          int status, int with_status) {
     char ts[40];
     char num[12];
     nl__timestamp(ts, sizeof(ts));
@@ -346,14 +348,16 @@ static int nl__format_acc(char* buf, size_t cap, const char* line, int status) {
 
     /* status 十进制（访问行状态码，0-599） */
     int nl = 0;
-    unsigned u = (unsigned)status;
-    if (u == 0) {
-        num[nl++] = '0';
-    } else {
-        char tmp[12];
-        int ti = 0;
-        while (u) { tmp[ti++] = (char)('0' + u % 10); u /= 10; }
-        while (ti) num[nl++] = tmp[--ti];
+    if (with_status) {
+        unsigned u = (unsigned)status;
+        if (u == 0) {
+            num[nl++] = '0';
+        } else {
+            char tmp[12];
+            int ti = 0;
+            while (u) { tmp[ti++] = (char)('0' + u % 10); u /= 10; }
+            while (ti) num[nl++] = tmp[--ti];
+        }
     }
 
     /* tid 十进制（线程局部缓存值，恒非 0 时至多 10 位） */
@@ -369,9 +373,9 @@ static int nl__format_acc(char* buf, size_t cap, const char* line, int status) {
         while (ti) tbuf[tl++] = tmp[--ti];
     }
 
-    /* 分段： '[' src '] [' 'INFO ' '] [T' tid '] [' ts '] ' line ' ' status */
-    const char* parts[11];
-    size_t lens[11];
+    /* 分段： '[' src '] [' 'INFO ' '] [T' tid '] [' ts '] ' line [' ' status] */
+    const char* parts[12];
+    size_t lens[12];
     int np = 0;
 #define NL__ACC_P(s, n) do { parts[np] = (s); lens[np] = (n); np++; } while (0)
     NL__ACC_P("[", 1);
@@ -384,13 +388,14 @@ static int nl__format_acc(char* buf, size_t cap, const char* line, int status) {
     NL__ACC_P(ts, strlen(ts));
     NL__ACC_P("] ", 2);
     NL__ACC_P(line, strlen(line));
-    NL__ACC_P(" ", 1);
-    /* status 段：parts 已 11 段（10 段+空格），num 单独追加 */
+    if (with_status) {
+        NL__ACC_P(" ", 1);
+        NL__ACC_P(num, (size_t)nl);
+    }
 #undef NL__ACC_P
 
     size_t total = 0;
     for (int i = 0; i < np; i++) total += lens[i];
-    total += (size_t)nl;                    /* status 数字 */
     if (total + 1 >= cap) {                 /* 超长：按原语义截断到 cap-1 */
         total = 0;
         for (int i = 0; i < np; i++) {
@@ -406,8 +411,6 @@ static int nl__format_acc(char* buf, size_t cap, const char* line, int status) {
         memcpy(buf + off, parts[i], lens[i]);
         off += lens[i];
     }
-    memcpy(buf + off, num, (size_t)nl);
-    off += (size_t)nl;
     return (int)off;
 }
 
@@ -758,26 +761,8 @@ NL_API void nl_log_error(const char* format, ...) {
 
 /* ---- 访问日志异步通道（第108轮，P0-2，实现见上文通道段）---- */
 
-NL_API void nl_log_acc(const char* line, int status) {
-    if (!line || g_level != NL_LOG_INFO) return;
-    if (g_callback) { nl_log(NL_LOG_INFO, "%s %d", line, status); return; }  /* callback 保持同步分发 */
-
-    /* 生产侧格式化完整行：时间戳与线程 ID 必须是请求发生时刻的
-     *（后台线程补格式会拿错 tid/时间）。无色走手工快路径（第109轮，
-     * 消融实测格式化占 INFO 档全部开销）；控制台着色回退原实现。 */
-    char buf[2300];
-    int n;
-    if (nl__color_enabled()) {
-        char msg[2048];
-        if (snprintf(msg, sizeof(msg), "%s %d", line, status) <= 0) return;
-        n = nl__format_line(buf, sizeof(buf), NL_LOG_INFO, msg, 1);
-    } else {
-        n = nl__format_acc(buf, sizeof(buf), line, status);
-    }
-    if (n <= 0) return;
-    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-    buf[n++] = '\n';
-
+/* 已完成前缀/时间戳/换行的访问日志行入环（或按既有语义同步退化）。 */
+static void nl__acc_enqueue(char* buf, int n) {
     /* 启动快速路径（第109轮）：原子读 running，常规请求不再走 start 加锁 */
     if (!__atomic_load_n(&g_acc_running, __ATOMIC_ACQUIRE))
         nl__acc_start();
@@ -816,6 +801,45 @@ NL_API void nl_log_acc(const char* line, int status) {
         }
     }
     nl__acc_unlock();
+}
+
+NL_API void nl_log_acc(const char* line, int status) {
+    if (!line || g_level != NL_LOG_INFO) return;
+    if (g_callback) { nl_log(NL_LOG_INFO, "%s %d", line, status); return; }  /* callback 保持同步分发 */
+
+    /* 生产侧格式化完整行：时间戳与线程 ID 必须是请求发生时刻的
+     *（后台线程补格式会拿错 tid/时间）。无色走手工快路径（第109轮，
+     * 消融实测格式化占 INFO 档全部开销）；控制台着色回退原实现。 */
+    char buf[2300];
+    int n;
+    if (nl__color_enabled()) {
+        char msg[2048];
+        if (snprintf(msg, sizeof(msg), "%s %d", line, status) <= 0) return;
+        n = nl__format_line(buf, sizeof(buf), NL_LOG_INFO, msg, 1);
+    } else {
+        n = nl__format_acc(buf, sizeof(buf), line, status, 1);
+    }
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    buf[n++] = '\n';
+    nl__acc_enqueue(buf, n);
+}
+
+NL_API void nl_log_acc_line(const char* line) {
+    if (!line || g_level > NL_LOG_INFO) return;
+    if (g_callback) { nl_log(NL_LOG_INFO, "%s", line); return; }  /* callback 保持同步分发 */
+
+    char buf[2300];
+    int n;
+    if (nl__color_enabled()) {
+        n = nl__format_line(buf, sizeof(buf), NL_LOG_INFO, line, 1);
+    } else {
+        n = nl__format_acc(buf, sizeof(buf), line, 0, 0);
+    }
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    buf[n++] = '\n';
+    nl__acc_enqueue(buf, n);
 }
 
 NL_API void nl_log_flush(void) {

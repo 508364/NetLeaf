@@ -99,6 +99,9 @@ int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);
  * 对端地址格式化为 "ip:port" 写入 buf（日志上下文用）。
  * 对端不可用时写 "?"。返回 buf（绝不为 NULL）。
  */
+struct sockaddr;
+const char* nl_filesrv_sockaddr_str(const struct sockaddr* sa,
+                                    char* buf, size_t cap);
 const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap);
 
 /* 418 彩蛋页。恒返回 0。 */
@@ -150,6 +153,12 @@ int nl_filesrv_is_teapot_day(void);
  * （状态码取响应首行 "HTTP/1.1 NNN"，非 HTTP 响应记 0；method 为 NL_METHOD_* 枚举） */
 void nl_filesrv_log_request(intptr_t fd, int method, const char* path,
                             const char* resp, size_t resp_len);
+
+/* 同上，但使用连接建立时缓存的对端地址（accept4/accept 已带出），
+ * 避免每请求一次 getpeername；peer 为 NULL/空时回退实时查询。 */
+void nl_filesrv_log_request_peer(intptr_t fd, const char* peer,
+                                 int method, const char* path,
+                                 const char* resp, size_t resp_len);
 
 /* 垃圾请求 WARN：400 + 首行预览（64B，控制字符转 '.'）+ 对端 */
 void nl_filesrv_log_bad_request(intptr_t fd, const char* buf, size_t len);

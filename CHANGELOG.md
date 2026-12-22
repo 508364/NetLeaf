@@ -2,12 +2,19 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### 每请求访问日志归属缓存与异步化
+
+- **对端地址连接级缓存**：Linux legacy 监听路径在 `accept4` 时格式化客户端地址并保存到空闲连接表，正常请求访问日志直接复用，移除每请求 `getpeername`；worker 池队列项同时携带 fd 和对端地址，worker 处理连接时不再重复查询。旧共享日志接口保留，缺少缓存时仍回退实时 `getpeername`。
+- **访问日志异步化**：新增 `nl_log_acc_line()` 接纳完整访问日志正文，沿用现有有界环与后台批量写入；legacy 与 worker 的正常请求访问日志不再在请求线程同步写 stderr。INFO 过滤与 callback 同步分发语义保持不变。
+- **串请求回归测试**：新增 `LegacyAccessLogIsolationTest`，覆盖同连接连续 20 请求、40 个短连接 fd 回收复用、16 个客户端 × 8 请求在 4 个 worker 交错处理；按唯一路径、响应字节数和客户端源端口逐条核对访问日志，并校验访问行总数，检测重复、残留和串连接。
+- **验证**：Linux glibc 4.39 与 musl-gcc 构建通过；`ctest` **15/15** 通过（glibc 与 musl 均通过）。keep-alive 请求的固定系统调用从 `epoll_wait`、`read`、`getpeername`、响应 `write`、同步日志 `write` 收敛为 `epoll_wait`、`read`、响应 `write`（`epoll_wait` 可被批处理摊销）。
+
 ### Linux 热路径系统调用收敛、glibc/musl 双兼容与 MQTT 启动失败修复
 
 - **热路径系统调用收敛**：Linux 通用/worker/Web worker 路径统一使用 `accept4` 取得所需阻塞模式，移除 accept 后的冗余 `fcntl`（每连接省 2 次系统调用）；删除 `close()` 前多余的 `epoll_ctl(DEL)`（内核在 close 时自动摘除，覆盖 legacy 及引擎正常关闭/上游断开/销毁路径）；legacy 客户端 fd 由边沿触发改为水平触发，每事件只读一次后先解析，避免每次读空再触发一次 `EAGAIN read`。
 - **glibc / musl 双兼容**：`src/mqtt/netleaf_mqtt.c` 补齐 `<sys/select.h>`、`<sys/time.h>`，修复 musl 下 `timeval`/`fd_set` 未定义；CMake 在 Linux ARM64 且非 glibc 环境自动检测并添加 `-mno-outline-atomics`，避免 Ubuntu `musl-gcc` 链接 glibc 目标 `libgcc` 的 `lse-init.o` 引用 `__getauxval` 而导致链接失败（不改变 glibc/x86 构建）。
 - **MQTT 服务端启动失败修复**：`nl_mqtt_server_start` 在落盘路径分配失败或独占锁获取失败时补齐解锁，修复返回失败后销毁服务端对已加锁互斥量执行 `pthread_mutex_destroy` 的未定义行为（musl 下表现为后续堆破坏/`free` 段错误）。
-- **验证**：Linux ARM64 glibc 4.39 构建与 `ctest` **14/14** 通过；musl-gcc（Release，自动启用 `-mno-outline-atomics`）构建与 `ctest` **14/14** 通过。`strace` 对比（含 proot 重复计数）显示：每新建连接减少 2 次 fcntl、1 次 epoll DEL、1 次读空 read，keep-alive 每请求减少 1 次读空 read。
+- **验证**：Linux ARM64 glibc 4.39 构建与 `ctest` **15/15** 通过；musl-gcc（Release，自动启用 `-mno-outline-atomics`）构建与 `ctest` **15/15** 通过。`strace` 对比（含 proot 重复计数）显示：每新建连接减少 2 次 fcntl、1 次 epoll DEL、1 次读空 read，keep-alive 每请求减少 1 次读空 read。
 
 ### HTTP/1.1 分块上传与请求边界
 

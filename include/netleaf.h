@@ -813,6 +813,16 @@ NL_API void nl_log_close_file(void);
 NL_API void nl_log_acc(const char* line, int status);
 
 /**
+ * @brief 异步输出一条已格式化的 INFO 访问日志正文（不含前缀/时间戳）。
+ *
+ * 与 nl_log(INFO, "%s", line) 的正文输出一致，但走访问日志有界环，
+ * 由后台线程批量落盘。用于 legacy/worker 等自带完整访问行字段的路径
+ * （方法/路径/状态码/字节数/对端地址），避免每请求同步 write。
+ * 当前级别高于 INFO 时忽略；回调模式下退化为同步分发。
+ */
+NL_API void nl_log_acc_line(const char* line);
+
+/**
  * @brief 排空异步访问日志缓冲（测试断言前 / 进程退出钩子）。
  * 返回时调用时刻前写入的访问日志行已全部落到 sink。
  */

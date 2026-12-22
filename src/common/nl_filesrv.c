@@ -121,35 +121,29 @@ static int nlfs_write_full(intptr_t fd, const char* a, size_t alen,
 }
 
 /* 对端地址格式化 "ip:port"（日志上下文用）。
- * 失败（对端已断开/非法 fd）写 "?"，绝不返回 NULL。
+ * 失败/地址族不支持写 "?"，绝不返回 NULL。
  * 第81轮：按 ss_family 分派——旧实现固定用 sockaddr_in 接收，AF_INET6
  * socket 的 sockaddr_in6 被误解析（salen=28 通过 16 字节校验，
  * flowinfo=0 恰好打印成 0.0.0.0，端口字段布局相同所以端口看似正确）。
  * v4-mapped（::ffff:a.b.c.d，双栈监听常见形态）显示为纯 v4。 */
-const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap) {
+const char* nl_filesrv_sockaddr_str(const struct sockaddr* sa,
+                                    char* buf, size_t cap) {
     if (!buf || cap == 0) return "?";
     buf[0] = '\0';
-    struct sockaddr_storage ss;
-    memset(&ss, 0, sizeof(ss));
-#if defined(_WIN32)
-    int salen = (int)sizeof(ss);
-#else
-    socklen_t salen = (socklen_t)sizeof(ss);
-#endif
-    if (getpeername(NLFS_SOCK(fd), (struct sockaddr*)&ss, &salen) != 0) {
+    if (!sa) {
         snprintf(buf, cap, "?");
         return buf;
     }
     char ip[INET6_ADDRSTRLEN] = {0};
-    if (ss.ss_family == AF_INET) {
-        const struct sockaddr_in* in = (const struct sockaddr_in*)&ss;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in* in = (const struct sockaddr_in*)sa;
         if (!inet_ntop(AF_INET, &in->sin_addr, ip, (socklen_t)sizeof(ip))) {
             snprintf(buf, cap, "?");
             return buf;
         }
         snprintf(buf, cap, "%s:%u", ip, (unsigned)ntohs(in->sin_port));
-    } else if (ss.ss_family == AF_INET6) {
-        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)&ss;
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)sa;
         if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
             struct in_addr v4;
             memcpy(&v4, &in6->sin6_addr.s6_addr[12], sizeof(v4));
@@ -169,6 +163,23 @@ const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap) {
         snprintf(buf, cap, "?");
     }
     return buf;
+}
+
+const char* nl_filesrv_peer_str(intptr_t fd, char* buf, size_t cap) {
+    if (!buf || cap == 0) return "?";
+    buf[0] = '\0';
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+#if defined(_WIN32)
+    int salen = (int)sizeof(ss);
+#else
+    socklen_t salen = (socklen_t)sizeof(ss);
+#endif
+    if (getpeername(NLFS_SOCK(fd), (struct sockaddr*)&ss, &salen) != 0) {
+        snprintf(buf, cap, "?");
+        return buf;
+    }
+    return nl_filesrv_sockaddr_str((const struct sockaddr*)&ss, buf, cap);
 }
 
 void nl_filesrv_ext(const char* filename, char* ext, size_t cap) {
@@ -652,13 +663,29 @@ int nl_filesrv_is_teapot_day(void) {
 
 void nl_filesrv_log_request(intptr_t fd, int method, const char* path,
                             const char* resp, size_t resp_len) {
+    nl_filesrv_log_request_peer(fd, NULL, method, path, resp, resp_len);
+}
+
+void nl_filesrv_log_request_peer(intptr_t fd, const char* peer,
+                                 int method, const char* path,
+                                 const char* resp, size_t resp_len) {
+    /* WARN 及以上完全静默（与旧 nl_log INFO 过滤一致）：先判级别再取
+     * 对端/格式化，避免关日志时仍付 getpeername 或 snprintf 开销。 */
+    if (nl_log_get_level() > NL_LOG_INFO) return;
     int status = 0;
     if (resp && resp_len >= 12 && memcmp(resp, "HTTP/", 5) == 0)
         status = atoi(resp + 9);
-    char peer[64];
-    nl_log(NL_LOG_INFO, "%s %s -> %d, %zuB <- %s",
-           nl_px_method_name(method), path ? path : "?", status, resp_len,
-           nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+    char peerbuf[64];
+    const char* p = (peer && peer[0]) ? peer
+                                      : nl_filesrv_peer_str(fd, peerbuf, sizeof(peerbuf));
+    char line[2048];
+    int n = snprintf(line, sizeof(line), "%s %s -> %d, %zuB <- %s",
+                     nl_px_method_name(method), path ? path : "?", status,
+                     resp_len, p);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
+    line[n] = '\0';
+    nl_log_acc_line(line);
 }
 
 void nl_filesrv_log_bad_request(intptr_t fd, const char* buf, size_t len) {

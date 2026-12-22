@@ -68,6 +68,11 @@
 #define NL_ENGINE_SCALE_DOWN_PER_CONN 2     // 每实例平均活跃连接 ≤2 → 计入缩容
 #define NL_ENGINE_DRAIN_MS           10000  // 退役实例排空超时兜底
 
+typedef struct {
+    int  fd;
+    char peer[64];
+} nl_worker_item_t;
+
 struct nl_server {
     int fd;
     int epoll_fd;
@@ -86,7 +91,7 @@ struct nl_server {
      * accept→注册成功后 ++，所有关闭路径配对 --。 */
     int active_count;
     pthread_t* workers;
-    int* queue;
+    nl_worker_item_t* queue;
     int queue_head;
     int queue_tail;
     int queue_count;
@@ -240,7 +245,13 @@ static int legacy_req_keepalive(nl_buffer_t* req) {
 #define LEGACY_IDLE_MS    30000
 /* seen：本连接已成功处理过至少一个完整请求 —— 关闭时区分"空连接"（seen=0，
  * 对端连上即断，零日志盲区）与正常 keep-alive 结束（seen=1，不打日志）。 */
-typedef struct { int fd_p1; int64_t ms; int seen; } legacy_idle_ent_t;
+typedef struct {
+    int fd_p1;
+    int64_t ms;
+    int seen;
+    int peer_valid;
+    char peer[64];
+} legacy_idle_ent_t;
 static __thread legacy_idle_ent_t g_legacy_idle[LEGACY_IDLE_LIMIT];  /* fd_p1=fd+1，0=空槽（GNU 扩展避开 -Wpedantic 对 C99 _Thread_local 的告警） */
 
 static int64_t legacy_now_ms(void) {
@@ -248,14 +259,41 @@ static int64_t legacy_now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-static void legacy_idle_touch(int fd) {
+static void legacy_idle_touch(int fd, const char* peer) {
     int64_t now = legacy_now_ms();
     int empty = -1;
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
-        if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].ms = now; return; }
+        if (g_legacy_idle[i].fd_p1 == fd + 1) {
+            g_legacy_idle[i].ms = now;
+            if (peer && peer[0]) {
+                snprintf(g_legacy_idle[i].peer, sizeof(g_legacy_idle[i].peer), "%s", peer);
+                g_legacy_idle[i].peer_valid = 1;
+            }
+            return;
+        }
         if (empty < 0 && g_legacy_idle[i].fd_p1 == 0) empty = i;
     }
-    if (empty >= 0) g_legacy_idle[empty] = (legacy_idle_ent_t){fd + 1, now, 0};
+    if (empty >= 0) {
+        g_legacy_idle[empty].fd_p1 = fd + 1;
+        g_legacy_idle[empty].ms = now;
+        g_legacy_idle[empty].seen = 0;
+        g_legacy_idle[empty].peer_valid = 0;
+        g_legacy_idle[empty].peer[0] = '\0';
+        if (peer && peer[0]) {
+            snprintf(g_legacy_idle[empty].peer, sizeof(g_legacy_idle[empty].peer), "%s", peer);
+            g_legacy_idle[empty].peer_valid = 1;
+        }
+    }
+}
+static int legacy_idle_peer(int fd, char* buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
+        if (g_legacy_idle[i].fd_p1 == fd + 1) {
+            if (!g_legacy_idle[i].peer_valid) return 0;
+            snprintf(buf, cap, "%s", g_legacy_idle[i].peer);
+            return 1;
+        }
+    return 0;
 }
 static void legacy_idle_mark_seen(int fd) {
     for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
@@ -394,6 +432,10 @@ static void* listener_thread(void* arg) {
                             }
                             break;
                         }
+                        nl_worker_item_t item;
+                        item.fd = client_fd;
+                        nl_filesrv_sockaddr_str((const struct sockaddr*)&client_addr,
+                                                item.peer, sizeof(item.peer));
                         // 第205轮性能：accept 后新连接默认启用 Nagle，小响应包会
                         // 与未发完的请求 ACK 粘连引入约 40ms 延迟；nl_server 通用
                         // 路径统一关闭 Nagle（与 Windows AcceptEx 完成处语义对齐）。
@@ -421,7 +463,7 @@ static void* listener_thread(void* arg) {
                             break;
                         }
                         server->active_count++;   /* 与 worker 结束时的递减配对 */
-                        server->queue[server->queue_tail] = client_fd;
+                        server->queue[server->queue_tail] = item;
                         server->queue_tail = (server->queue_tail + 1) % server->queue_max;
                         server->queue_count++;
                         pthread_cond_signal(&server->queue_not_empty);
@@ -446,6 +488,9 @@ static void* listener_thread(void* arg) {
                         }
                         // 第205轮性能：legacy 单线程路径同样关闭 Nagle（同 worker 池路径）。
                         set_tcp_nodelay(client_fd, 1);
+                        char peer[64];
+                        nl_filesrv_sockaddr_str((const struct sockaddr*)&client_addr,
+                                                peer, sizeof(peer));
                         /* 达到上限：立即拒绝，不占 fd、不入事件队列，
                          * 靠 TCP backlog 自然背压（第4b轮） */
                         if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
@@ -475,7 +520,7 @@ static void* listener_thread(void* arg) {
                         }
                         server->active_count++;   /* 仅观测：不参与准入判断 */
                         /* A4：登记空闲时间戳；新连接到来时清掉复用缓冲的上一连接残留 */
-                        legacy_idle_touch(client_fd);
+                        legacy_idle_touch(client_fd, peer);
                         if (legacy_req) nl_buffer_clear(legacy_req);
                     }
                 }
@@ -556,7 +601,7 @@ static void* listener_thread(void* arg) {
                         if (n > 0) {
                             done = 1;   /* 水平触发：一次 read 后先解析，余量由下一次事件驱动 */
                             nl_buffer_write(req, buf, (size_t)n);
-                            legacy_idle_touch(fd);   /* A4：收到数据刷新空闲时间戳 */
+                            legacy_idle_touch(fd, NULL);   /* A4：收到数据刷新空闲时间戳 */
                         } else if (n == 0) {
                             /* 对端关闭写侧。原实现立即清缓冲+close，若请求此时已收齐
                              * 就永远不会被响应。改为只标记，跳出读循环后由下方解析
@@ -636,8 +681,14 @@ static void* listener_thread(void* arg) {
                         }
                         }
 
-                        /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
-                        nl_filesrv_log_request(fd, (int)method, path, response, response_len);
+                        /* 正常请求访问日志：复用 accept4 缓存的对端地址（连接级
+                         * 一次格式化），避免每请求一次 getpeername。 */
+                        char log_peer[64];
+                        const char* cached_peer = legacy_idle_peer(fd, log_peer,
+                                                                   sizeof(log_peer))
+                                                  ? log_peer : NULL;
+                        nl_filesrv_log_request_peer(fd, cached_peer, (int)method,
+                                                    path, response, response_len);
 
                         // BUG-002: 契约要求 *response 必须堆分配（malloc/calloc/realloc）。
                         // 服务端在此处 free(response)：若 handler 传字符串字面量/静态数组
@@ -688,7 +739,8 @@ static void* listener_thread(void* arg) {
     return NULL;
 }
 
-static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* req) {
+static void worker_handle_connection(nl_server_t* server, int fd, const char* peer,
+                                     nl_buffer_t* req) {
     // 第205轮性能：请求缓冲由 worker_thread 线程级复用（每线程一个），
     // 连接入口清空等价于旧的每连接 nl_buffer_create —— 消除每连接
     // calloc(结构体)+malloc(BUFFER_SIZE)+mutex_init 的开销。
@@ -791,8 +843,9 @@ static void worker_handle_connection(nl_server_t* server, int fd, nl_buffer_t* r
             }
             }
 
-            /* 正常请求访问日志：共享层统一出口（方法/路径/状态码/字节/对端） */
-            nl_filesrv_log_request(fd, (int)method, path, response, response_len);
+            /* 正常请求访问日志：复用 accept4 缓存的对端地址。 */
+            nl_filesrv_log_request_peer(fd, peer, (int)method, path,
+                                        response, response_len);
 
             // BUG-002: *response 必须堆分配；服务端 free(response) 前不做字面量/静态缓冲校验。
             if (response && response_len > 0) {
@@ -840,7 +893,7 @@ static void* worker_thread(void* arg) {
     nl_buffer_t* req = nl_buffer_create(BUFFER_SIZE);
 
     while (server->running) {
-        int fd = -1;
+        nl_worker_item_t item;
         pthread_mutex_lock(&server->queue_lock);
         while (server->queue_count == 0 && server->running) {
             pthread_cond_wait(&server->queue_not_empty, &server->queue_lock);
@@ -849,13 +902,13 @@ static void* worker_thread(void* arg) {
             pthread_mutex_unlock(&server->queue_lock);
             break;
         }
-        fd = server->queue[server->queue_head];
+        item = server->queue[server->queue_head];
         server->queue_head = (server->queue_head + 1) % server->queue_max;
         server->queue_count--;
         pthread_cond_signal(&server->queue_not_full);
         pthread_mutex_unlock(&server->queue_lock);
 
-        worker_handle_connection(server, fd, req);
+        worker_handle_connection(server, item.fd, item.peer, req);
     }
 
     nl_buffer_destroy(req);
@@ -867,7 +920,7 @@ static void stop_worker_pool(nl_server_t* server) {
     pthread_mutex_lock(&server->queue_lock);
     server->running = 0;
     for (int i = 0; i < server->queue_count; i++) {
-        int fd = server->queue[server->queue_head];
+        int fd = server->queue[server->queue_head].fd;
         server->queue_head = (server->queue_head + 1) % server->queue_max;
         if (fd > 0) {
             if (server->active_count) server->active_count--;   /* 入队时已递增，此处配对 */
@@ -917,7 +970,7 @@ int nl_server_start(nl_server_t* server) {
             server->queue_head = 0;
             server->queue_tail = 0;
             server->queue_count = 0;
-            server->queue = calloc((size_t)server->queue_max, sizeof(int));
+            server->queue = calloc((size_t)server->queue_max, sizeof(nl_worker_item_t));
             server->workers = calloc((size_t)server->num_workers, sizeof(pthread_t));
             if (!server->queue || !server->workers) {
                 free(server->queue);

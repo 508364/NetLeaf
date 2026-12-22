@@ -275,3 +275,19 @@ if(WIN32)
     target_link_libraries(bench_web PRIVATE ${NL_TEST_SYS_LIBS} psapi)
 endif()
 # 压测工具不注册为 ctest（手动运行）
+
+# ----------------------------------------------------------------
+# 12. test_legacy_access_log — Linux legacy/worker 访问日志连接归属
+#     同一 keep-alive 连续请求、fd 复用、多 worker 交错三种场景，
+#     逐条核对路径、响应长度和客户端源端口，防止连接状态串请求。
+# ----------------------------------------------------------------
+if(NOT WIN32 AND NOT APPLE)
+    add_executable(test_legacy_access_log test_legacy_access_log.c)
+    target_link_libraries(test_legacy_access_log PRIVATE
+        netleaf_core Threads::Threads)
+    target_include_directories(test_legacy_access_log PRIVATE
+        ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME LegacyAccessLogIsolationTest
+             COMMAND test_legacy_access_log)
+    set_tests_properties(LegacyAccessLogIsolationTest PROPERTIES TIMEOUT 30)
+endif()
