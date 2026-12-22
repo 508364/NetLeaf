@@ -2,6 +2,14 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### 硬件资源占用优化（Linux）
+
+- **套接字内核缓冲默认值下调**：`nl_server` 监听口与 `nl_client` 默认 `SO_SNDBUF`/`SO_RCVBUF` 由 256KB 降至 64KB（编译期可用 `NL_DEFAULT_SOCK_BUF` 覆盖，运行时可用 `nl_server_set_option` / `nl_client_set_option` 调大）。监听口缓冲会被 `accept` 出的每条连接继承，高连接数场景可显著降低内核缓冲预算。
+- **legacy 空闲表按需扩容**：线程局部 `g_legacy_idle` 由固定 4096 条（约 350KB/线程）改为初始 40 条线程局部静态槽 + 超过后翻倍 `realloc` 至上限，线程退出释放；每线程常驻内存降至约 3.5KB，同时 300 连接场景验证扩容与 30s 空闲回收正常。
+- **线程栈默认大小下调**：新增 `nl_thread_create()` 统一以 512KB 栈创建监听、worker、引擎、TLS 隧道、文件服务与 router 线程（可用 `NL_THREAD_STACK_BYTES` 覆盖；属性设置失败回退默认栈），降低 8MB/线程的虚拟内存占用。
+- **Web 引擎请求缓冲懒分配**：每连接 8KB 首包缓冲 `pr_hbuf` 由 `accept` 时立即分配改为首次收到数据时分配；仅建连不发数据的空闲/慢连接不再占用 8KB/连接。槽迁移时对未收过数据的空闲连接仍补分配空缓冲，保持可迁移语义。
+- **验证**：Linux glibc 与 musl 构建通过，`ctest` **16/16** 通过（含 `WebEngineTest`/`LegacyAccessLogIsolationTest` 等）。实测 300 空闲连接进程 RSS 由约 2.2MB 降至约 1.2–1.6MB；10 连接场景 VmSize 由约 26MB 降至约 18MB；300 keep-alive 连接下 300 个响应全部正确。
+
 ### Android API 28+ 与扩展系统适配
 
 - **Android API 28+ 构建**：Android 一键脚本默认 `ANDROID_PLATFORM=android-28`，构建核心库及全部扩展库（lang、ipc、linkagg、vue、autocomplete、autoroute、errorpage、tls3、https、mqtt、mqtt_server）；API 28 起启用 Bionic iconv，编码转换可用。修复扩展平台声明中 macOS 大小写不匹配的问题并统一为 `"Windows,Linux,MacOS,Android"`。`netleaf_https`、`netleaf_tls2`、`netleaf_tls3`、`netleaf_quic` 的显式 `pthread` 链接改为 `Threads::Threads`，适配 Android NDK 中 pthread 并入 libc、无独立 `-lpthread` 的链接模型。

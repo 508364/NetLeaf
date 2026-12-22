@@ -48,6 +48,12 @@
 #define WEB_WORKER_DEFAULT 16
 #define MAX_CONCURRENCY 64
 #define MAX_WORKER_QUEUE 1024
+/* 监听口与客户端套接字默认内核收发缓冲（会被 accept 出的连接继承）：
+ * 64KB 对常规 HTTP 与低延迟收发足够；大吞吐/高 BDP 场景可用
+ * nl_server_set_option / nl_client_set_option 显式调大。 */
+#ifndef NL_DEFAULT_SOCK_BUF
+#define NL_DEFAULT_SOCK_BUF 65536
+#endif
 /* 高可用：legacy 路径连接数上限。原本无 cap，每个 accept 的 fd 都直接进
  * epoll，连接洪泛下会持续耗 fd 直至 RLIMIT_NOFILE，epoll_ctl/accept
  * 相继失败形成资源耗尽。可用 -D 覆盖。 */
@@ -225,6 +231,26 @@ static int set_broadcast(int fd, int enable) {
     return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
 }
 
+/* 线程默认栈在多数 Linux 发行版是 8MB 虚拟地址空间；NetLeaf 各类线程
+ * （监听/worker/引擎/TLS 隧道/文件服务）实际栈用量都在数十 KB 量级。
+ * 统一用 pthread_attr 指定较小栈，降低虚拟内存占用；attr 初始化或
+ * setstacksize 失败时回退默认属性，保证可用性。 */
+#ifndef NL_THREAD_STACK_BYTES
+#define NL_THREAD_STACK_BYTES (512 * 1024)
+#endif
+static int nl_thread_create(pthread_t* th, void* (*fn)(void*), void* arg) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, NL_THREAD_STACK_BYTES) == 0) {
+            int rc = pthread_create(th, &attr, fn, arg);
+            pthread_attr_destroy(&attr);
+            return rc;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return pthread_create(th, NULL, fn, arg);
+}
+
 /* legacy 请求解析与 keep-alive 判定已收敛 src/common/nl_proxy_core（三平台
  * 一份实现；返回码 NL_PARSE_* 宏由该头提供），本地副本删除，调用点经别名
  * 零改动接回。 */
@@ -238,9 +264,11 @@ static int legacy_req_keepalive(nl_buffer_t* req) {
 
 /* ---- A4：legacy 单线程路径静默连接空闲踢除（30s，与 worker 路径 poll 超时一致）----
  * 静默连接（建立后不发任何数据）原先永久挂在 epfd 中，无任何超时回收。 */
-/* 空闲表容量必须 >= 准入上限。原为固定 1024 < NL_SERVER_MAX_CONNECTIONS(4096)：
- * 表满时 legacy_idle_touch 静默丢弃，该连接永远不进 sweep、active_count 永不回收，
- * 持续累积到上限后新连接全被拒，只有客户端主动断开才恢复（准入永久封顶）。 */
+/* 空闲表容量上限必须 >= 准入上限（4096）。原实现按上限静态分配线程局部
+ * 数组：每条约 88 字节 × 4096 ≈ 350KB/线程，绝大多数进程活跃连接远少于
+ * 上限，纯浪费。改为按需 malloc 扩容：初始 LEGACY_IDLE_INIT 条（约 3.5KB），
+ * 连接增长时翻倍至上限，线程退出释放。 */
+#define LEGACY_IDLE_INIT  40
 #define LEGACY_IDLE_LIMIT NL_SERVER_MAX_CONNECTIONS
 #define LEGACY_IDLE_MS    30000
 /* seen：本连接已成功处理过至少一个完整请求 —— 关闭时区分"空连接"（seen=0，
@@ -252,7 +280,51 @@ typedef struct {
     int peer_valid;
     char peer[64];
 } legacy_idle_ent_t;
-static __thread legacy_idle_ent_t g_legacy_idle[LEGACY_IDLE_LIMIT];  /* fd_p1=fd+1，0=空槽（GNU 扩展避开 -Wpedantic 对 C99 _Thread_local 的告警） */
+typedef struct {
+    legacy_idle_ent_t* ent;
+    int cap;
+    int heap;      /* 1=ent 指向堆上动态表；0=指向初始静态槽 */
+} legacy_idle_tab_t;
+/* 初始槽放线程局部静态区（40×88B≈3.5KB），超过后再 malloc，兼顾
+ * 每线程内存与“少数连接不禁用 malloc arena”的虚拟地址开销。 */
+static __thread legacy_idle_ent_t g_legacy_idle_small[LEGACY_IDLE_INIT];
+static __thread legacy_idle_tab_t g_legacy_idle = { NULL, 0, 0 };
+
+/* 确保空闲表至少 need 个槽位：2 倍增长，不超过准入上限。 */
+static int legacy_idle_reserve(int need) {
+    if (g_legacy_idle.ent == NULL) {
+        g_legacy_idle.ent = g_legacy_idle_small;
+        g_legacy_idle.cap = LEGACY_IDLE_INIT;
+        g_legacy_idle.heap = 0;
+        memset(g_legacy_idle_small, 0, sizeof(g_legacy_idle_small));
+    }
+    if (need <= g_legacy_idle.cap) return 1;
+    int cap = g_legacy_idle.cap;
+    while (cap < need && cap < NL_SERVER_MAX_CONNECTIONS) cap *= 2;
+    if (cap > NL_SERVER_MAX_CONNECTIONS) cap = NL_SERVER_MAX_CONNECTIONS;
+    if (cap < need) return 0;
+    legacy_idle_ent_t* nb = (legacy_idle_ent_t*)realloc(
+        g_legacy_idle.heap ? g_legacy_idle.ent : NULL,
+        (size_t)cap * sizeof(*nb));
+    if (!nb) return 0;
+    if (!g_legacy_idle.heap) {
+        memcpy(nb, g_legacy_idle_small,
+               sizeof(g_legacy_idle_small));
+    }
+    memset(nb + g_legacy_idle.cap, 0,
+           (size_t)(cap - g_legacy_idle.cap) * sizeof(*nb));
+    g_legacy_idle.ent = nb;
+    g_legacy_idle.cap = cap;
+    g_legacy_idle.heap = 1;
+    return 1;
+}
+
+static void legacy_idle_release(void) {
+    if (g_legacy_idle.heap) free(g_legacy_idle.ent);
+    g_legacy_idle.ent = NULL;
+    g_legacy_idle.cap = 0;
+    g_legacy_idle.heap = 0;
+}
 
 static int64_t legacy_now_ms(void) {
     struct timespec ts;
@@ -262,62 +334,66 @@ static int64_t legacy_now_ms(void) {
 static void legacy_idle_touch(int fd, const char* peer) {
     int64_t now = legacy_now_ms();
     int empty = -1;
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
-        if (g_legacy_idle[i].fd_p1 == fd + 1) {
-            g_legacy_idle[i].ms = now;
+    if (g_legacy_idle.cap == 0 && !legacy_idle_reserve(LEGACY_IDLE_INIT)) return;
+    for (int i = 0; i < g_legacy_idle.cap; i++) {
+        if (g_legacy_idle.ent[i].fd_p1 == fd + 1) {
+            g_legacy_idle.ent[i].ms = now;
             if (peer && peer[0]) {
-                snprintf(g_legacy_idle[i].peer, sizeof(g_legacy_idle[i].peer), "%s", peer);
-                g_legacy_idle[i].peer_valid = 1;
+                snprintf(g_legacy_idle.ent[i].peer, sizeof(g_legacy_idle.ent[i].peer), "%s", peer);
+                g_legacy_idle.ent[i].peer_valid = 1;
             }
             return;
         }
-        if (empty < 0 && g_legacy_idle[i].fd_p1 == 0) empty = i;
+        if (empty < 0 && g_legacy_idle.ent[i].fd_p1 == 0) empty = i;
     }
-    if (empty >= 0) {
-        g_legacy_idle[empty].fd_p1 = fd + 1;
-        g_legacy_idle[empty].ms = now;
-        g_legacy_idle[empty].seen = 0;
-        g_legacy_idle[empty].peer_valid = 0;
-        g_legacy_idle[empty].peer[0] = '\0';
-        if (peer && peer[0]) {
-            snprintf(g_legacy_idle[empty].peer, sizeof(g_legacy_idle[empty].peer), "%s", peer);
-            g_legacy_idle[empty].peer_valid = 1;
-        }
+    if (empty < 0) {
+        int old_cap = g_legacy_idle.cap;   /* 扩容后新槽位从旧 cap 起可用 */
+        if (!legacy_idle_reserve(old_cap + 1)) return;
+        empty = old_cap;
+    }
+    g_legacy_idle.ent[empty].fd_p1 = fd + 1;
+    g_legacy_idle.ent[empty].ms = now;
+    g_legacy_idle.ent[empty].seen = 0;
+    g_legacy_idle.ent[empty].peer_valid = 0;
+    g_legacy_idle.ent[empty].peer[0] = '\0';
+    if (peer && peer[0]) {
+        snprintf(g_legacy_idle.ent[empty].peer, sizeof(g_legacy_idle.ent[empty].peer), "%s", peer);
+        g_legacy_idle.ent[empty].peer_valid = 1;
     }
 }
 static int legacy_idle_peer(int fd, char* buf, size_t cap) {
     if (!buf || cap == 0) return 0;
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
-        if (g_legacy_idle[i].fd_p1 == fd + 1) {
-            if (!g_legacy_idle[i].peer_valid) return 0;
-            snprintf(buf, cap, "%s", g_legacy_idle[i].peer);
+    for (int i = 0; i < g_legacy_idle.cap; i++)
+        if (g_legacy_idle.ent[i].fd_p1 == fd + 1) {
+            if (!g_legacy_idle.ent[i].peer_valid) return 0;
+            snprintf(buf, cap, "%s", g_legacy_idle.ent[i].peer);
             return 1;
         }
     return 0;
 }
 static void legacy_idle_mark_seen(int fd) {
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
-        if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].seen = 1; return; }
+    for (int i = 0; i < g_legacy_idle.cap; i++)
+        if (g_legacy_idle.ent[i].fd_p1 == fd + 1) { g_legacy_idle.ent[i].seen = 1; return; }
 }
 static int legacy_idle_seen(int fd) {
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
-        if (g_legacy_idle[i].fd_p1 == fd + 1) return g_legacy_idle[i].seen;
+    for (int i = 0; i < g_legacy_idle.cap; i++)
+        if (g_legacy_idle.ent[i].fd_p1 == fd + 1) return g_legacy_idle.ent[i].seen;
     return 0;
 }
 static void legacy_idle_del(int fd) {
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++)
-        if (g_legacy_idle[i].fd_p1 == fd + 1) { g_legacy_idle[i].fd_p1 = 0; return; }
+    for (int i = 0; i < g_legacy_idle.cap; i++)
+        if (g_legacy_idle.ent[i].fd_p1 == fd + 1) { g_legacy_idle.ent[i].fd_p1 = 0; return; }
 }
 /* 每轮 epoll_wait（100ms）后调用：踢掉超时未活动的静默连接 */
 static void legacy_idle_sweep(nl_server_t* server, nl_pending_t **pending) {
     int64_t now = legacy_now_ms();
-    for (int i = 0; i < LEGACY_IDLE_LIMIT; i++) {
-        int cfd = g_legacy_idle[i].fd_p1;
-        if (cfd > 0 && now - g_legacy_idle[i].ms > LEGACY_IDLE_MS) {
+    for (int i = 0; i < g_legacy_idle.cap; i++) {
+        int cfd = g_legacy_idle.ent[i].fd_p1;
+        if (cfd > 0 && now - g_legacy_idle.ent[i].ms > LEGACY_IDLE_MS) {
             nl_buffer_destroy(nl_pending_take(pending, cfd - 1));
             close(cfd - 1);
             if (server->active_count) server->active_count--;   /* 观测计数配对递减 */
-            g_legacy_idle[i].fd_p1 = 0;
+            g_legacy_idle.ent[i].fd_p1 = 0;
         }
     }
 }
@@ -736,6 +812,7 @@ static void* listener_thread(void* arg) {
 
     nl_pending_clear(&pending);
     nl_buffer_destroy(legacy_req);  // 第205轮性能：线程本地复用缓冲退出时释放
+    legacy_idle_release();          // 按需扩容的空闲表随线程释放
     return NULL;
 }
 
@@ -988,7 +1065,7 @@ int nl_server_start(nl_server_t* server) {
             pool_created = 1;
             server->running = 1;
             for (int i = 0; i < server->num_workers; i++) {
-                if (pthread_create(&server->workers[i], NULL, worker_thread, server) != 0) {
+                if (nl_thread_create(&server->workers[i], worker_thread, server) != 0) {
                     cleanup_start_failure(server);
                     nl_log(NL_LOG_ERROR, "Linux: failed to create worker thread %d", i);
                     return NL_ERROR;
@@ -1011,7 +1088,7 @@ int nl_server_start(nl_server_t* server) {
     // pool_created 恒为 0，若包在 if 内，listener_thread 的 while(server->running)
     // 会立即退出，事件循环永远进不去（UDP 收包 0）。与 Windows 版行为对齐。
     server->running = 1;
-    if (pthread_create(&server->thread_id, NULL, listener_thread, server) != 0) {
+    if (nl_thread_create(&server->thread_id, listener_thread, server) != 0) {
         server->running = 0;
         if (pool_created) stop_worker_pool(server);
         return NL_ERROR;
@@ -1093,7 +1170,7 @@ nl_server_t* nl_server_create(nl_protocol_t protocol, int port) {
         set_tcp_keepalive(server->fd, 1, 7200, 75, 9);
     }
     
-    set_buffer_sizes(server->fd, 262144, 262144);
+    set_buffer_sizes(server->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -1246,7 +1323,7 @@ nl_client_t* nl_client_create(nl_protocol_t protocol) {
         set_tcp_nodelay(client->fd, 1);
     }
     
-    set_buffer_sizes(client->fd, 262144, 262144);
+    set_buffer_sizes(client->fd, NL_DEFAULT_SOCK_BUF, NL_DEFAULT_SOCK_BUF);
     nl_log(NL_LOG_DEBUG, "Linux: Client created (socket=%d)", client->fd);
     return client;
 }
@@ -1837,7 +1914,7 @@ int nl_file_server_start(nl_file_server_t* server) {
     }
     
     server->running = 1;
-    pthread_create(&server->thread, NULL, file_server_thread, server);
+    nl_thread_create(&server->thread, file_server_thread, server);
     return 0;
 }
 
@@ -2154,7 +2231,7 @@ int nl_router_serve(nl_router_t* router, int port) {
     }
     
     rs->running = 1;
-    pthread_create(&rs->thread, NULL, router_server_thread, rs);
+    nl_thread_create(&rs->thread, router_server_thread, rs);
     
     g_router_server = rs;
     return 0;
@@ -2968,7 +3045,7 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
 
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
-    if (pthread_create(&th, NULL, pr_tls_tunnel_thread_linux, a) != 0) {
+    if (nl_thread_create(&th, pr_tls_tunnel_thread_linux, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         free(a->init);
         free(a);
@@ -3057,7 +3134,7 @@ static int pr_h2_start_bridge_linux(nl_web_engine_t* eng, int idx, int cfd,
 
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
-    if (pthread_create(&th, NULL, pr_h2_thread_linux, a) != 0) {
+    if (nl_thread_create(&th, pr_h2_thread_linux, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         free(a->init);
         free(a);
@@ -3228,7 +3305,13 @@ static int pr_mig_export(nl_web_engine_t* eng, int idx, pr_mig_item_t* it) {
     if (eng->pr_tls_done && eng->pr_tls_done[idx]) return -1;
     if (eng->pr_acc && eng->pr_acc[idx]) return -1;                   /* 有在途请求日志行 */
     if (eng->pr_hbuf_out[idx] || eng->pr_up_buf[idx]) return -1;      /* proxy 缓冲残留 */
-    if (!eng->pr_hbuf[idx]) return -1;
+    if (!eng->pr_hbuf[idx]) {
+        /* 尚未收到任何数据的空闲连接：补分配空缓冲以便随槽迁移，
+         * 保持延迟分配前“所有空闲 LOCAL 连接都可迁”的行为。 */
+        eng->pr_hbuf[idx] = (char*)malloc(8193);
+        if (!eng->pr_hbuf[idx]) return -1;
+        eng->pr_hdr_len[idx] = 0;
+    }
 
     it->cfd = eng->pr_fd_client[idx];
     it->src_slot = idx;
@@ -4051,8 +4134,9 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
             (void)nl_px_sockaddr_ip((struct sockaddr*)&pss, eng->pr_peer_ip[idx], 48);
         }
         eng->pr_state[idx] = PR_ST_ACTIVE;
-        // 每连接独立 8KB 首包缓冲 + 8KB 上游请求构造缓冲（pr_up_buf 改为 proxy 路由按需分配，见 P5 内存控制）
-        eng->pr_hbuf[idx]     = (char*)malloc(8193);  // +1：hbuf[*hlen]='\0' 终止符
+        /* 8KB 首包缓冲延迟到首次 EPOLLIN 收到数据时分配：空闲连接、
+         * slowloris 只建连不发数据的连接不再白占 8KB/连接。 */
+        eng->pr_hbuf[idx]     = NULL;
         // 第190轮：hbuf_out（上游请求构造/响应 framing 草稿）与 up_key（连接池 key）
         // 只有 proxy 路由用得上，延迟到分发时分配 —— 本地路由每连接省 8768 字节 + 2 次 malloc/free
         eng->pr_hdr_len[idx]  = 0;
@@ -4071,12 +4155,8 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         eng->pr_last_active_ms[idx] = pr_pool_now_ms();
         // 重置上游响应 framing 状态
         nl_px_upstate_reset(&eng->pr_up[idx]);
-        // hbuf_out / up_key / up_buf / outbuf 均按需分配（第190轮/第205轮）
-        if (!eng->pr_hbuf[idx]) {
-            close(cfd);
-            pr_free_slot(eng, idx);
-            continue;
-        }
+        // hbuf / hbuf_out / up_key / up_buf / outbuf 均按需分配
+        // （hbuf 在首次 EPOLLIN 读取前分配；见收请求逻辑）
         pr_register(eng, idx, cfd, 0);
     }
 }
@@ -5349,6 +5429,13 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 }
                 char*  hbuf = eng->pr_hbuf[idx];
                 int*   hlen = &eng->pr_hdr_len[idx];
+                if (!hbuf) {
+                    /* 首次收到数据才分配 8KB 首包缓冲（懒分配） */
+                    hbuf = (char*)malloc(8193);
+                    if (!hbuf) { pr_conn_close(eng, idx); continue; }
+                    eng->pr_hbuf[idx] = hbuf;
+                    *hlen = 0;
+                }
                 // 每连接 8KB 首包缓冲；上限 8KB 足够覆盖绝大多数首行+部分头
                 int maxsz = 8192;
                 ssize_t nread = recv(eng->pr_fd_client[idx], hbuf + *hlen,
@@ -6112,7 +6199,7 @@ static void worker_maybe_grow(nl_web_server_t* server) {
     if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) &&
         server->worker_count < server->worker_capacity) {
         int slot = server->worker_count;
-        if (pthread_create(&server->workers[slot], NULL, nl_worker_thread, server) == 0) {
+        if (nl_thread_create(&server->workers[slot], nl_worker_thread, server) == 0) {
             server->worker_count++;
         }
     }
@@ -6142,7 +6229,7 @@ static void* web_server_thread(void* arg) {
 
     // 启动 worker 线程池
     for (int i = 0; i < server->worker_count; i++) {
-        if (pthread_create(&server->workers[i], NULL, nl_worker_thread, server) != 0) {
+        if (nl_thread_create(&server->workers[i], nl_worker_thread, server) != 0) {
             // worker 启动失败：回退为单线程 accept，保证服务可用
             server->worker_count = i;
             break;
@@ -6420,8 +6507,7 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
     a->listen_fd = sk;
     a->ring_cap = per_cap;
     a->index = slot;
-    if (pthread_create(&s->engine_threads[slot], NULL,
-                       nl_web_proxy_engine_thread_multi, a) != 0) {
+    if (nl_thread_create(&s->engine_threads[slot], nl_web_proxy_engine_thread_multi, a) != 0) {
         free(a); close(sk); e->sock = -1; e->scale_state = 0;
         return -1;
     }
@@ -6696,8 +6782,7 @@ int nl_web_start(nl_web_server_t* server) {
              a->listen_fd = listen_fds[i];
              a->ring_cap = per_cap;
              a->index = i;
-             int rc = pthread_create(&server->engine_threads[i], NULL,
-                                     (void*(*)(void*))nl_web_proxy_engine_thread_multi, a);
+             int rc = nl_thread_create(&server->engine_threads[i], (void*(*)(void*))nl_web_proxy_engine_thread_multi, a);
              if (rc != 0) {
                  free(a);
                  // 本槽位及其后未启动实例的 listen fd 一并关闭，槽位回滚为可用
@@ -6720,8 +6805,7 @@ int nl_web_start(nl_web_server_t* server) {
         // 不再把单实例句柄搬到 server->thread —— 实例数运行时会变，
         // 线程句柄统一由 engine_threads[] 持有、nl_web_stop 统一 join。
         if (autoscale && server->engine_threads_ready > 0) {
-            if (pthread_create(&server->scaler_thread, NULL,
-                               nl_web_engine_scaler, server) == 0)
+            if (nl_thread_create(&server->scaler_thread, nl_web_engine_scaler, server) == 0)
                 server->scaler_alive = 1;
         }
         nl_log(NL_LOG_INFO, "Web server started on port %d", server->port);
@@ -6750,7 +6834,7 @@ int nl_web_start(nl_web_server_t* server) {
         server->worker_capacity = 64;
     }
     server->worker_count = target;
-    pthread_create(&server->thread, NULL, web_server_thread, server);
+    nl_thread_create(&server->thread, web_server_thread, server);
     nl_log(NL_LOG_INFO, "Web server started on port %d", server->port);
     return 0;
 }
