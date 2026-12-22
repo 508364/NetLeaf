@@ -433,8 +433,10 @@ if(BUILD_TLS OR BUILD_TLS3)
     endif()
     if(WIN32)
         target_link_libraries(netleaf_https PRIVATE ws2_32)
-    elseif(UNIX AND NOT APPLE)
-        target_link_libraries(netleaf_https PRIVATE pthread)
+    elseif(UNIX)
+        # Android: NDK pthread is part of libc; Threads::Threads resolves to
+        # no extra flag. Explicit -lpthread breaks Android links.
+        target_link_libraries(netleaf_https PRIVATE Threads::Threads)
     endif()
     if(BUILD_LANG)
         target_link_libraries(netleaf_https PRIVATE netleaf_lang)

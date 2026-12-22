@@ -2334,6 +2334,7 @@ static nl_module_info_t g_lang_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = nl_lang_init,
     .shutdown = nl_lang_shutdown,
     .is_available = nl_lang_is_available,
@@ -2353,7 +2354,7 @@ nl_module_info_t* nl_lang_get_module_info(void) {
 
 NL_EXTENSION_DEFINE(lang, "Language Support", NL_LANG_VERSION, "508364",
     "Multi-language error message translation with variable substitution and scripting",
-    "Windows,Linux,MacOS",
+    "Windows,Linux,MacOS,Android",
     NL_CAP_THREAD_SAFE | NL_CAP_ASYNC | NL_LANG_CAP_VARIABLES | NL_LANG_CAP_SCRIPTING | NL_LANG_CAP_CONDITIONALS,
     nl_lang_init, nl_lang_shutdown, nl_lang_is_available, nl_lang_version);
 

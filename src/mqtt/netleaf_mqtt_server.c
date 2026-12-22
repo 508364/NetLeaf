@@ -329,6 +329,7 @@ static nl_module_info_t g_mqtt_server_module_info = {
     .platform_windows = 1,
     .platform_linux   = 1,
     .platform_macos   = 1,
+    .platform_android = 1,
     .init            = nl_mqtt_server_init,
     .shutdown        = NULL,
     .is_available    = nl_mqtt_server_is_available,

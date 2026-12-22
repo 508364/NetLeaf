@@ -38,6 +38,7 @@ static nl_module_info_t g_errorpage_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = nl_errorpage_init,
     .shutdown = NULL,
     .is_available = nl_errorpage_is_available,
@@ -180,7 +181,7 @@ const char* nl_errorpage_version(void) {
 
 NL_EXTENSION_DEFINE(errorpage, "ErrorPage", NL_ERRORPAGE_VERSION, "508364",
     "Template-based error pages",
-    "Windows,Linux,MacOS",
+    "Windows,Linux,MacOS,Android",
     NL_CAP_THREAD_SAFE,
     nl_errorpage_init, NULL, nl_errorpage_is_available, nl_errorpage_version);
 

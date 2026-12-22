@@ -170,6 +170,7 @@ static nl_module_info_t g_core_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = NULL,
     .shutdown = NULL,
     .is_available = NULL,
@@ -192,7 +193,7 @@ static int is_windows(void) {
 
 static int is_linux(void) {
 #ifndef _WIN32
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     return 1;
 #endif
 #endif
@@ -207,6 +208,14 @@ static int is_macos(void) {
     (void)is_windows;
     (void)is_linux;
     return 0;
+}
+
+static int is_android(void) {
+#ifdef __ANDROID__
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 // ============================================================
@@ -308,12 +317,12 @@ static int version_compare(const char* v1, const char* v2) {
     return 0;
 }
 
-static int parse_platforms(const char* platforms_str, int* win, int* lin, int* mac) {
-    // L8: 输出指针判空，避免调用方漏传导致崩溃
-    if (!win || !lin || !mac) return 0;
-    // L8: platforms 字符串判空；为空时视为不支持任何平台
+static int parse_platforms(const char* platforms_str,
+                           int* win, int* lin, int* mac, int* android) {
+    /* Android is a distinct platform: Linux does not imply Bionic support. */
+    if (!win || !lin || !mac || !android) return 0;
     if (!platforms_str) {
-        *win = *lin = *mac = 0;
+        *win = *lin = *mac = *android = 0;
         return 0;
     }
     char buf[256];
@@ -323,27 +332,36 @@ static int parse_platforms(const char* platforms_str, int* win, int* lin, int* m
 
     *win = (strstr(buf, "windows") != NULL || strstr(buf, "win") != NULL);
     *lin = (strstr(buf, "linux") != NULL || strstr(buf, "lin") != NULL);
-    *mac = (strstr(buf, "macos") != NULL || strstr(buf, "mac") != NULL || strstr(buf, "darwin") != NULL);
+    *mac = (strstr(buf, "macos") != NULL || strstr(buf, "mac") != NULL ||
+            strstr(buf, "darwin") != NULL);
+    *android = (strstr(buf, "android") != NULL);
 
     if (strstr(buf, "all") != NULL) {
-        *win = *lin = *mac = 1;
+        *win = *lin = *mac = *android = 1;
     }
     return 1;
 }
 
-// 把“平台标志位”拼成展示字符串（"Windows,Linux,MacOS" / "all"）。
-// 返回值由调用方负责 free()；失败返回 NULL。
-// 说明：原实现用 static char buf[64] 复用在多线程场景下不安全
-// （两个线程同时调用 nl_module_get_platforms() 会互相覆盖），
-// 改为每次 malloc 一个新字符串。
-static char* get_platform_string(int win, int lin, int mac) {
-    char buf[64];
+/* 平台标志位展示字符串（"Windows,Linux,MacOS,Android"）。
+ * 返回堆字符串，调用方负责 free()；全 0 保留旧的 "all" 展示。 */
+static char* get_platform_string(int win, int lin, int mac, int android) {
+    char buf[80];
     int n = 0;
     buf[0] = '\0';
-    if (win) { n += snprintf(buf + n, sizeof(buf) - n, "Windows"); }
-    if (lin) { if (n) n += snprintf(buf + n, sizeof(buf) - n, ","); n += snprintf(buf + n, sizeof(buf) - n, "Linux"); }
-    if (mac) { if (n) n += snprintf(buf + n, sizeof(buf) - n, ","); n += snprintf(buf + n, sizeof(buf) - n, "MacOS"); }
-    if (!win && !lin && !mac) n = snprintf(buf, sizeof(buf), "all");
+    if (win) n += snprintf(buf + n, sizeof(buf) - n, "Windows");
+    if (lin) {
+        if (n) n += snprintf(buf + n, sizeof(buf) - n, ",");
+        n += snprintf(buf + n, sizeof(buf) - n, "Linux");
+    }
+    if (mac) {
+        if (n) n += snprintf(buf + n, sizeof(buf) - n, ",");
+        n += snprintf(buf + n, sizeof(buf) - n, "MacOS");
+    }
+    if (android) {
+        if (n) n += snprintf(buf + n, sizeof(buf) - n, ",");
+        n += snprintf(buf + n, sizeof(buf) - n, "Android");
+    }
+    if (!win && !lin && !mac && !android) n = snprintf(buf, sizeof(buf), "all");
     return nl_strdup(buf);
 }
 
@@ -579,7 +597,8 @@ NL_API int nl_extension_register(nl_extension_info_t* info) {
     g_extension_count = idx + 1;
 
     info->library_value = (int32_t)value;
-    parse_platforms(info->platforms, &info->platform_windows, &info->platform_linux, &info->platform_macos);
+    parse_platforms(info->platforms, &info->platform_windows, &info->platform_linux,
+                       &info->platform_macos, &info->platform_android);
 
     return 0;
 }
@@ -784,7 +803,22 @@ static int auto_load_extension_file(const char* filepath) {
 }
 
 NL_API int nl_extension_auto_load(void) {
-    return nl_extension_auto_load_from_dir(g_auto_load_dir[0] ? g_auto_load_dir : NULL);
+    if (g_auto_load_dir[0]) {
+        return nl_extension_auto_load_from_dir(g_auto_load_dir);
+    }
+#if defined(__ANDROID__)
+    /* Android 的扩展库随 APK 的 jniLibs/nativeLibraryDir 与 libnetleaf.so
+     * 放在同一应用私有目录；默认按核心库所在目录扫描，避免依赖当前工作目录。
+     * 若该目录未发现扩展，仍回退旧的 ./extensions 约定。 */
+    {
+        char libdir[1024];
+        if (nl_shared_lib_dir(libdir, sizeof(libdir))) {
+            int loaded = nl_extension_auto_load_from_dir(libdir);
+            if (loaded > 0) return loaded;
+        }
+    }
+#endif
+    return nl_extension_auto_load_from_dir(NULL);
 }
 
 NL_API int nl_extension_auto_load_from_dir(const char* directory) {
@@ -945,6 +979,8 @@ NL_API int nl_extension_supports_platform(const char* library_id, const char* pl
         return ext->platform_linux;
     } else if (strcasecmp(platform, "macos") == 0 || strcasecmp(platform, "darwin") == 0) {
         return ext->platform_macos;
+    } else if (strcasecmp(platform, "android") == 0) {
+        return ext->platform_android;
     }
     return 0;
 }
@@ -1010,6 +1046,8 @@ NL_API int nl_extension_find_by_platform(const char* platform, nl_extension_info
             supported = ext->platform_linux;
         } else if (strcasecmp(platform, "macos") == 0 || strcasecmp(platform, "darwin") == 0) {
             supported = ext->platform_macos;
+        } else if (strcasecmp(platform, "android") == 0) {
+            supported = ext->platform_android;
         }
         if (supported) {
             results[count++] = ext;
@@ -1228,7 +1266,8 @@ NL_API int nl_module_register(nl_module_info_t* info) {
 NL_API char* nl_module_get_platforms(nl_module_type_t type) {
     nl_module_info_t* mod = nl_module_get_info(type);
     if (!mod) return NULL;
-    return get_platform_string(mod->platform_windows, mod->platform_linux, mod->platform_macos);
+    return get_platform_string(mod->platform_windows, mod->platform_linux,
+                              mod->platform_macos, mod->platform_android);
 }
 
 NL_API int nl_module_unregister(nl_module_type_t type) {
@@ -1278,6 +1317,7 @@ NL_API int nl_module_is_platform_supported(nl_module_type_t type) {
     nl_module_info_t* mod = nl_module_get_info(type);
     if (!mod) return 0;
     return (is_windows() && mod->platform_windows) ||
+           (is_android() && mod->platform_android) ||
            (is_linux() && mod->platform_linux) ||
            (is_macos() && mod->platform_macos);
 }

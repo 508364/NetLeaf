@@ -47,7 +47,7 @@ target_link_libraries(netleaf_quic PRIVATE
 if(WIN32)
     target_link_libraries(netleaf_quic PRIVATE ws2_32)
 elseif(UNIX AND NOT APPLE)
-    target_link_libraries(netleaf_quic PRIVATE pthread)
+    target_link_libraries(netleaf_quic PRIVATE Threads::Threads)
 endif()
 
 install(TARGETS netleaf_quic

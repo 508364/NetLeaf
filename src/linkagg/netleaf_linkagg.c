@@ -140,7 +140,7 @@ const char* nl_lagg_get_port_id(nl_lagg_server_t* server) {
 
 // Stub implementations for module info functions
 int nl_lagg_is_available(void) {
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
     return 1;
 #else
     return 0;
@@ -173,6 +173,7 @@ static nl_module_info_t g_linkagg_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = linkagg_init,
     .shutdown = linkagg_shutdown,
     .is_available = nl_lagg_is_available,
@@ -192,7 +193,7 @@ nl_module_info_t* nl_lagg_get_module_info(void) {
 
 NL_EXTENSION_DEFINE(linkagg, "LinkAgg", NL_LINKAGG_VERSION, "508364",
     "Same-port link aggregation and load balancing",
-    "Windows,Linux,macOS",
+    "Windows,Linux,macOS,Android",
     NL_CAP_SERVER | NL_CAP_THREAD_SAFE,
     NULL, NULL, nl_lagg_is_available, nl_lagg_version);
 

@@ -12,13 +12,13 @@
 #   ANDROID_NDK / ANDROID_NDK_HOME / ANDROID_NDK_ROOT / NDK_HOME / NDK_ROOT
 #   ANDROID_HOME / ANDROID_SDK_ROOT（从中派生 <sdk>/ndk）
 #
-# 产物：build-android/<abi>/stage-lib/
-#   libnetleaf*.so + 公共头文件（可直接拷入 jniLibs/<abi>/）
+# #   libnetleaf*.so（核心库 + 全部扩展）+ 公共头文件
+#   可直接拷入 jniLibs/<abi>/ 与 cpp/（扩展与核心库同目录，运行时自动发现）
 # ============================================================
 set -uo pipefail
 
-VERSION="3.1.0"
-MIN_SDK="21"
+VERSION="3.1.1"
+MIN_SDK="28"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_ROOT="${SCRIPT_DIR}/build-android"
 
@@ -145,8 +145,8 @@ for abi in "${TARGETS[@]}"; do
         -DBUILD_EXAMPLES=OFF \
         -DBUILD_TLS=OFF \
         -DBUILD_TLS3=ON \
-        -DBUILD_MQTT=OFF \
-        -DBUILD_MQTT_SERVER=OFF \
+        -DBUILD_MQTT=ON \
+        -DBUILD_MQTT_SERVER=ON \
         -DBUILD_LANG=ON \
         -DCMAKE_C_FLAGS="-fPIE -fdata-sections -ffunction-sections -DNL_LANG_ENABLE" \
         -DCMAKE_SHARED_LINKER_FLAGS="-fdata-sections -ffunction-sections -Wl,--gc-sections"; then
@@ -155,7 +155,7 @@ for abi in "${TARGETS[@]}"; do
         continue
     fi
 
-    if ! cmake --build "$BDIR" --parallel "$(nproc 2>/dev/null || echo 4)" --target netleaf_core; then
+    if ! cmake --build "$BDIR" --parallel "$(nproc 2>/dev/null || echo 4)"; then
         echo -e "${RED}[FAIL] build failed: $abi${NC}"
         FAILED+=("$abi")
         continue

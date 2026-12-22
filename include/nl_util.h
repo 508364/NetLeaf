@@ -170,6 +170,19 @@ NL_API int nl_once_init(int index, void (*init_fn)(void));
  */
 NL_API int nl_once_run(int index, void (*work_fn)(void));
 
+/**
+ * @brief 定位当前动态库（netleaf_core）所在目录。
+ *
+ * POSIX 使用 dladdr()，Windows 使用 GetModuleHandleExA()+GetModuleFileNameA()。
+ * 用于在 Android 应用私有 nativeLibraryDir 等布局下查找与核心库同目录的扩展库，
+ * 也供 TLS 后端动态库探测复用。
+ *
+ * @param out 输出目录（不含末尾路径分隔符），失败不保证内容
+ * @param cap 输出缓冲容量
+ * @return 1 成功，0 失败（平台不支持 / 无法取得路径 / 缓冲不足）
+ */
+NL_API int nl_shared_lib_dir(char* out, size_t cap);
+
 /* ==========================================================================
  * 字节序（Endianness）—— 第4b轮新增
  *

@@ -291,3 +291,14 @@ if(NOT WIN32 AND NOT APPLE)
              COMMAND test_legacy_access_log)
     set_tests_properties(LegacyAccessLogIsolationTest PROPERTIES TIMEOUT 30)
 endif()
+
+# ----------------------------------------------------------------
+# 13. test_platforms — 扩展平台识别（Android 独立平台 / all 标签）
+# ----------------------------------------------------------------
+add_executable(test_platforms test_platforms.c)
+target_link_libraries(test_platforms PRIVATE netleaf_core)
+if(WIN32)
+    target_link_libraries(test_platforms PRIVATE ${NL_TEST_SYS_LIBS})
+endif()
+target_include_directories(test_platforms PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME PlatformMetadataTest COMMAND test_platforms)

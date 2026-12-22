@@ -192,7 +192,9 @@ NL_EXTENSION_DEFINE(
 
 - `ext_id` 会被 `#` 字符串化，成为 `library_id`；同时用于拼接变量名。
 - `caps` 会自动附加 `NL_CAP_DYNAMIC | NL_CAP_LAZY_LOAD | NL_CAP_EXT_SYSTEM`。
-- `platforms_str` 支持大小写不敏感、任意顺序，如 `"Windows,Linux,MacOS"`，或 `"all"`。
+- `platforms_str` 支持大小写不敏感、任意顺序，如 `"Windows,Linux,MacOS,Android"`，或
+  `"all"`（包含 Android 在内的全部平台）。Android 是独立平台：仅声明 `"Linux"` 的扩展
+  不会被 Android 识别为支持。
   注册时由主库解析为 `platform_windows/linux/macos` 三个字段。
 - 描述建议不超过 `NL_EXTENSION_DESC_MAX_LEN`（150 字节，约 50 个汉字），
   可用 `nl_extension_validate_description()` 校验。
@@ -275,7 +277,7 @@ int nl_extension_validate_description(const char* desc); // 合法 1，超长 0
 
 1. 依据 `library_id` 去重；
 2. **自动分配** `library_value`（从 `1` 开始，`0` 保留）；
-3. 解析 `platforms` 字符串，回填三个平台字段；
+3. 解析 `platforms` 字符串，回填桌面三平台字段与独立的 `platform_android` 字段；
 4. **加载前自动依赖检查**：若声明了“必需”（`NL_EXT_DEP_REQUIRED`）依赖且任一必需库尚未注册，
    则拒绝加载并返回 `-2`；可选依赖缺失不阻断。
 
@@ -561,8 +563,9 @@ int nl_extension_iterate(int (*cb)(nl_extension_info_t*, void*), void* userdata)
 
 ## 13. 自动加载目录
 
-主库在 `nl_modules_init()` 时会自动扫描扩展目录（默认 `extensions/`，Windows 下为相对
-`netleaf.dll` 的 `extensions`）：
+主库在 `nl_modules_init()` 时会自动扫描扩展目录（桌面默认 `extensions/`，Windows 下为相对
+`netleaf.dll` 的 `extensions`；**Android 默认扫描核心库所在的私有 native 库目录**，即
+`nativeLibraryDir`，无法取得时回退 `./extensions`）：
 
 ```c
 int         nl_extension_auto_load(void);
@@ -614,7 +617,7 @@ const char* nl_module_get_version(nl_module_type_t type);
 const char* nl_module_get_description(nl_module_type_t type);
 int nl_module_has_capability(nl_module_type_t type, int cap);
 int nl_module_get_capabilities(nl_module_type_t type);
-/* 模块平台展示串：返回 malloc 字符串（"Windows,Linux,MacOS" / "all"），调用方负责 free() */
+/* 模块平台展示串：返回 malloc 字符串（"Windows,Linux,MacOS,Android" / "all"），调用方负责 free() */
 char* nl_module_get_platforms(nl_module_type_t type);
 int nl_module_register(nl_module_info_t* info);
 int nl_module_unregister(nl_module_type_t type);

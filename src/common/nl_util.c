@@ -36,6 +36,7 @@
     #include <windows.h>
 #else
     #include <pthread.h>
+    #include <dlfcn.h>
 #endif
 
 /* ============================================================
@@ -385,6 +386,44 @@ NL_API int nl_once_init(int index, void (*init_fn)(void)) {
 
 NL_API int nl_once_run(int index, void (*work_fn)(void)) {
     return nl_once_execute(index, work_fn);
+}
+
+/* 取当前动态库所在目录：供扩展自动加载（Android 私有 nativeLibraryDir）
+ * 与 TLS 后端动态库查找共用，避免各模块各自复制 dladdr/GetModuleHandle 逻辑。 */
+NL_API int nl_shared_lib_dir(char* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+
+    char path[1024];
+    char* sep = NULL;
+    char* q;
+
+#ifdef _WIN32
+    HMODULE mod = NULL;
+    union { void* o; int (*f)(char*, size_t); } fa;
+    fa.f = nl_shared_lib_dir;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)fa.o, &mod) || !mod)
+        return 0;
+    DWORD n = GetModuleFileNameA(mod, path, (DWORD)sizeof(path));
+    if (n == 0 || (size_t)n >= sizeof(path)) return 0;
+#else
+    Dl_info info;
+    union { void* o; int (*f)(char*, size_t); } fa;
+    fa.f = nl_shared_lib_dir;
+    if (dladdr(fa.o, &info) == 0 || !info.dli_fname) return 0;
+    if (strlen(info.dli_fname) >= sizeof(path)) return 0;
+    strcpy(path, info.dli_fname);
+#endif
+
+    for (q = path; *q; q++) {
+        if (*q == '/' || *q == '\\') sep = q;
+    }
+    if (!sep || sep == path) return 0;   /* 无目录分量（如纯文件名） */
+    *sep = '\0';
+    if (strlen(path) + 1 > cap) return 0;
+    strcpy(out, path);
+    return 1;
 }
 
 /* ============================================================

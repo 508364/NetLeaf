@@ -74,8 +74,8 @@ endif()
 # 平台相关链接
 if(WIN32)
     target_link_libraries(netleaf_tls3 PRIVATE ws2_32)
-elseif(UNIX AND NOT APPLE)
-    target_link_libraries(netleaf_tls3 PRIVATE pthread)
+elseif(UNIX)
+    target_link_libraries(netleaf_tls3 PRIVATE Threads::Threads)
 endif()
 
 # 安装规则

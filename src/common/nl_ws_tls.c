@@ -115,45 +115,6 @@ static void* ws_get_sym(void* handle, const char* name) {
 #endif
 }
 
-/* 取本模块（netleaf_core 自身）所在目录：
- * 构建树 build/lib 与安装布局 <prefix>/lib（Windows 为 bin）都把核心库与
- * TLS 扩展放在同一目录，"同目录候选"可不依赖 LD_LIBRARY_PATH / PATH。 */
-static int ws_core_dir(char* out, size_t cap) {
-    char path[1024];
-    char* sep = NULL;
-    char* q;
-
-#ifdef _WIN32
-    HMODULE mod = NULL;
-    union { void* o; int (*f)(char*, size_t); } fa;
-    fa.f = ws_core_dir;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)fa.o, &mod) || !mod)
-        return 0;
-    {
-        DWORD n = GetModuleFileNameA(mod, path, (DWORD)sizeof(path));
-        if (n == 0 || n >= sizeof(path)) return 0;
-    }
-#else
-    Dl_info info;
-    union { void* o; int (*f)(char*, size_t); } fa;
-    fa.f = ws_core_dir;
-    if (dladdr(fa.o, &info) == 0 || !info.dli_fname) return 0;
-    if (strlen(info.dli_fname) >= sizeof(path)) return 0;
-    strcpy(path, info.dli_fname);
-#endif
-
-    for (q = path; *q; q++) {
-        if (*q == '/' || *q == '\\') sep = q;
-    }
-    if (!sep || sep == path) return 0;      /* 无目录分量（如纯文件名） */
-    *sep = '\0';
-    if (strlen(path) + 1 > cap) return 0;
-    strcpy(out, path);
-    return 1;
-}
-
 /* 解析一个后端的全部所需符号；成功置 g_be / g_be_ok 并返回 1 */
 static int ws_try_backend(void* handle, int is_tls3) {
     const char* p = is_tls3 ? "nl_tls3_" : "nl_tls2_";
@@ -201,7 +162,7 @@ static void ws_tls_do_load(void) {
         void* h = NULL;
 
         /* 候选 1：与核心库同目录（构建树 / 安装布局均成立） */
-        if (ws_core_dir(dir, sizeof(dir))) {
+        if (nl_shared_lib_dir(dir, sizeof(dir))) {
             snprintf(path, sizeof(path), WS_LIB_IN_DIR, dir, base);
             h = ws_open_lib(path);
         }

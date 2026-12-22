@@ -12,12 +12,12 @@ REM   ANDROID_NDK / ANDROID_NDK_HOME / ANDROID_NDK_ROOT / NDK_HOME / NDK_ROOT
 REM   <ANDROID_HOME>/ndk  <ANDROID_SDK_ROOT>/ndk  common install dirs
 REM   (if the directory contains versioned sub-dirs, the highest version wins)
 REM
-REM Output: build-android\<abi>\stage-lib\  (libnetleaf*.so + public headers)
+REM Output: build-android\<abi>\stage-lib\  (libnetleaf*.so core + extensions, public headers)
 REM ============================================================
 
 setlocal enabledelayedexpansion
-set "VERSION=3.1.0"
-set "MIN_SDK=21"
+set "VERSION=3.1.1"
+set "MIN_SDK=28"
 set "SRC_DIR=%~dp0"
 set "SRC_DIR=%SRC_DIR:~0,-1%"
 
@@ -110,7 +110,7 @@ echo ABI      : %ARCH%
 echo Output   : build-android\^<abi^>\stage-lib\
 echo.
 
-set "NL_OPTS=-DCMAKE_BUILD_TYPE=Release -DANDROID_PLATFORM=android-%MIN_SDK% -DANDROID_ARM_NEON=ON -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TLS=OFF -DBUILD_TLS3=ON -DBUILD_MQTT=OFF -DBUILD_MQTT_SERVER=OFF -DBUILD_LANG=ON -DCMAKE_C_FLAGS=-DNL_LANG_ENABLE"
+set "NL_OPTS=-DCMAKE_BUILD_TYPE=Release -DANDROID_PLATFORM=android-%MIN_SDK% -DANDROID_ARM_NEON=ON -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TLS=OFF -DBUILD_TLS3=ON -DBUILD_MQTT=ON -DBUILD_MQTT_SERVER=ON -DBUILD_LANG=ON -DCMAKE_C_FLAGS=-DNL_LANG_ENABLE"
 
 set "FAILED="
 if "%B_A64%"=="1" call :build_abi arm64-v8a
@@ -157,7 +157,7 @@ if errorlevel 1 (
     set "FAILED=%FAILED% %ABI%"
     exit /b 1
 )
-cmake --build "%BDIR%" --parallel %NUMBER_OF_PROCESSORS% --target netleaf_core
+cmake --build "%BDIR%" --parallel %NUMBER_OF_PROCESSORS%
 if errorlevel 1 (
     echo [FAIL] build failed: %ABI%
     set "FAILED=%FAILED% %ABI%"

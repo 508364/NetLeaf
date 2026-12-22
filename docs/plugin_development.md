@@ -39,7 +39,9 @@ cmake --build . --config Release
 
 ### 5. 部署
 
-将生成的 `.dll` (Windows) 或 `.so` (Linux/macOS) 文件放到 NetLeaf 的 `extensions/` 目录。
+将生成的 `.dll` (Windows) 或 `.so` (Linux/macOS/Android) 文件放到 NetLeaf 的扩展目录。
+Android 上请放在 APK 的 `jniLibs/<abi>/` 中，使扩展库与 `libnetleaf.so` 位于应用私有
+`nativeLibraryDir`；不要放在公共存储目录。
 
 ## v2.4.0 新增 API
 

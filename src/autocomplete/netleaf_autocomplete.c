@@ -33,6 +33,7 @@ static nl_module_info_t g_autocomplete_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = nl_autocomplete_init,
     .shutdown = NULL,
     .is_available = nl_autocomplete_is_available,
@@ -82,7 +83,7 @@ const char* nl_autocomplete_version(void) {
 
 NL_EXTENSION_DEFINE(autocomplete, "AutoComplete", NL_AUTOCOMPLETE_VERSION, "508364",
     "Auto-completion for charset and Vue imports",
-    "Windows,Linux,MacOS",
+    "Windows,Linux,MacOS,Android",
     NL_CAP_THREAD_SAFE,
     nl_autocomplete_init, NULL, nl_autocomplete_is_available, nl_autocomplete_version);
 

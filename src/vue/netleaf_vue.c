@@ -1024,6 +1024,7 @@ static nl_module_info_t g_vue_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = nl_vue_init,
     .shutdown = nl_vue_shutdown,
     .is_available = nl_vue_is_available,
@@ -1043,7 +1044,7 @@ nl_module_info_t* nl_vue_get_module_info(void) {
 
 NL_EXTENSION_DEFINE(vue, "Vue.js Support", NL_VUE_VERSION, "508364",
     "Vue.js backend support and HTML generation",
-    "Windows,Linux,MacOS",
+    "Windows,Linux,MacOS,Android",
     NL_CAP_THREAD_SAFE,
     nl_vue_init, nl_vue_shutdown, nl_vue_is_available, nl_vue_version);
 

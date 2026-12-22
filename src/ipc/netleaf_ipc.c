@@ -28,6 +28,7 @@ static nl_module_info_t g_ipc_module_info = {
     .platform_windows = 1,
     .platform_linux = 1,
     .platform_macos = 1,
+    .platform_android = 1,
     .init = ipc_module_init,
     .shutdown = NULL,
     .is_available = nl_ipc_is_available,
@@ -80,7 +81,7 @@ void nl_ipc_enable(int enable) {
 }
 
 int nl_ipc_is_available(void) {
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
     /* 默认可用（模块本就是平台自带实现）；仅当显式关闭时才返回 0 */
     return g_ipc_available < 0 ? 1 : g_ipc_available;
 #else
@@ -98,7 +99,7 @@ const char* nl_ipc_version(void) {
 
 NL_EXTENSION_DEFINE(ipc, "IPC Communication", NL_IPC_VERSION, "508364",
     "Inter-process communication (Named Pipe/Unix Socket)",
-    "Windows,Linux,macOS",
+    "Windows,Linux,macOS,Android",
     NL_CAP_SERVER | NL_CAP_CLIENT | NL_CAP_THREAD_SAFE,
     NULL, NULL, nl_ipc_is_available, nl_ipc_version);
 

@@ -90,6 +90,8 @@ typedef enum {
     NL_CAP_PLATFORM_WIN = 1 << 4, // Windows only
     NL_CAP_PLATFORM_LINUX = 1 << 5, // Linux only
     NL_CAP_PLATFORM_MACOS = 1 << 6, // macOS only
+    /* Keep the historical NL_CAP_PLATFORM_ALL value ABI-compatible. Android
+     * has its own metadata flag; these three bits describe desktop targets. */
     NL_CAP_PLATFORM_ALL = (NL_CAP_PLATFORM_WIN | NL_CAP_PLATFORM_LINUX | NL_CAP_PLATFORM_MACOS),
     NL_CAP_LAZY_LOAD = 1 << 7,   // Supports lazy loading
     NL_CAP_DYNAMIC = 1 << 8,     // Can be dynamically loaded
@@ -172,6 +174,9 @@ typedef struct nl_module_info {
 
     struct nl_module_info* next; // Linked list next pointer
     struct nl_module_info* dependencies; // Module dependencies
+
+    /* Appended for ABI compatibility. Android is distinct from Linux. */
+    int platform_android;
 } nl_module_info_t;
 
 // =========================================
@@ -191,6 +196,7 @@ typedef struct nl_module_info {
         .platform_windows = win_support, \
         .platform_linux = linux_support, \
         .platform_macos = macos_support, \
+        .platform_android = linux_support, \
         .init = init_fn, \
         .shutdown = shutdown_fn, \
         .is_available = available_fn, \
@@ -217,6 +223,7 @@ typedef struct nl_module_info {
         .platform_windows = win_support, \
         .platform_linux = linux_support, \
         .platform_macos = macos_support, \
+        .platform_android = linux_support, \
         .init = init_fn, \
         .shutdown = shutdown_fn, \
         .is_available = available_fn, \
@@ -466,10 +473,18 @@ struct nl_extension_info {
 
     // User data
     void* userdata;
+
+    /* Appended for ABI compatibility with existing designated initializers.
+     * Populated by nl_extension_register from platforms ("Android"/"all"). */
+    int platform_android;
 };
 
 // Platform string parsing helper (internal use)
 // Parse platforms string like "Windows,Linux,MacOS" (case insensitive, any order)
+#define NL_PARSE_PLATFORMS_ANDROID(platforms_str) \
+    (strstr(platforms_str, "android") != NULL || strstr(platforms_str, "Android") != NULL || \
+     strstr(platforms_str, "ANDROID") != NULL)
+
 #define NL_PARSE_PLATFORMS_WIN(platforms_str) \
     (strstr(platforms_str, "windows") != NULL || strstr(platforms_str, "Windows") != NULL || \
      strstr(platforms_str, "win") != NULL || strstr(platforms_str, "WIN") != NULL)
@@ -484,7 +499,8 @@ struct nl_extension_info {
      strstr(platforms_str, "darwin") != NULL || strstr(platforms_str, "Darwin") != NULL)
 
 // Simplified extension definition macro with platform string
-// platforms: "Windows,Linux,MacOS" (case insensitive, any order, or "all" for all platforms)
+// platforms: "Windows,Linux,MacOS,Android" (case insensitive, any order,
+// or "all" for every supported platform, including Android)
 // Note: library_value is auto-assigned by main library, do NOT set it manually
 #define NL_EXTENSION_DEFINE(ext_id, ext_name, ext_version, ext_author, ext_desc, \
                            platforms_str, caps, \
@@ -500,6 +516,7 @@ struct nl_extension_info {
         .platform_windows = 0, \
         .platform_linux = 0, \
         .platform_macos = 0, \
+        .platform_android = 0, \
         .library_value = 0, \
         .init = init_fn, \
         .shutdown = shutdown_fn, \
@@ -526,6 +543,7 @@ struct nl_extension_info {
         .platform_windows = 0, \
         .platform_linux = 0, \
         .platform_macos = 0, \
+        .platform_android = 0, \
         .library_value = 0, \
         .init = init_fn, \
         .shutdown = shutdown_fn, \

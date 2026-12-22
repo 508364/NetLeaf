@@ -2,6 +2,15 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### Android API 28+ 与扩展系统适配
+
+- **Android API 28+ 构建**：Android 一键脚本默认 `ANDROID_PLATFORM=android-28`，构建核心库及全部扩展库（lang、ipc、linkagg、vue、autocomplete、autoroute、errorpage、tls3、https、mqtt、mqtt_server）；API 28 起启用 Bionic iconv，编码转换可用。修复扩展平台声明中 macOS 大小写不匹配的问题并统一为 `"Windows,Linux,MacOS,Android"`。`netleaf_https`、`netleaf_tls2`、`netleaf_tls3`、`netleaf_quic` 的显式 `pthread` 链接改为 `Threads::Threads`，适配 Android NDK 中 pthread 并入 libc、无独立 `-lpthread` 的链接模型。
+- **扩展系统 Android 识别**：模块与扩展元数据新增独立 `platform_android` 平台字段（追加在结构体末尾，保持 ABI 兼容）；`platforms` 字符串新增 Android 识别，`"all"` 标签同时覆盖 Android。Android 不再被 `is_linux()` 误判为 Linux；`nl_extension_supports_platform`、`nl_extension_find_by_platform`、`nl_module_is_platform_supported` 均能识别 Android。核心与各官方扩展的平台元数据补齐 Android。
+- **扩展私有目录自动加载**：新增公共工具 `nl_shared_lib_dir()`，Windows 用 `GetModuleHandleExA`/`GetModuleFileNameA`，POSIX 用 `dladdr` 定位核心库所在目录；`nl_ws_tls.c` 复用该实现。Android 上 `nl_modules_init()` 默认扫描核心库所在的 **nativeLibraryDir（应用私有目录）**，找不到时回退 `./extensions`，适配 Android 应用 cwd 为 `/` 的实际环境。
+- **文档**：`docs/android_build.md` 说明 API 28+、扩展库必须放在应用私有 `nativeLibraryDir`（或 `jniLibs/<abi>/`）、平台标签 `"all"` 包含 Android；扩展教程与插件文档同步说明 Android 平台标签和目录规则。
+- **回归测试**：新增 `PlatformMetadataTest`，覆盖 `all` 包含 Android、仅声明 Linux 的扩展不识别 Android、显式 Android 声明可用、`find_by_platform("android")` 过滤正确。
+- **验证**：Linux glibc 与 musl 构建通过，`ctest` **16/16** 通过。
+
 ### 编码与优化层公共化去重
 
 - **编码模块公共层**：Linux/macOS/Windows 重复的编码探测、ASCII 判定、中文判断/转换、HTML/JSON/TOML/Vue/内联/日志响应转换包装及模块加载状态收敛到 `src/common/nl_encoding_common.c`；Linux/macOS/Android 共用的 POSIX 转码实现收敛到 `src/common/nl_encoding_posix.c`，iconv 后端移入 `src/common/nl_encoding_iconv.c`。Windows 仅保留 Win32 转码后端与控制台/系统编码查询，并把三份重复的 codepage 转换分支合并为统一路径；删除 `netleaf_encoding_linux.c` 与 `netleaf_encoding_macos.c` 重复文件。
