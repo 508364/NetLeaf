@@ -223,7 +223,7 @@ legacy ka 226,361    nlh ka 209,764    fixed1 ka 104,624    auto ka 89,006
 
 ### Linux 热路径系统调用收敛与 glibc/musl 双兼容
 
-**状态**：已完成并关闭（2026-12-21，第114轮），详情见 CHANGELOG v3.1.1-12/21-1b。
+**状态**：已完成并关闭（2026-12-21），详情见 CHANGELOG v3.1.1-12/21-1b。
 
 **内容**：Linux accept 路径统一 `accept4` 去除冗余 `fcntl`、正常关闭路径移除 `close` 前多余的 `epoll_ctl(DEL)`、legacy 客户端水平触发单次读；补齐 MQTT 的 musl 头文件依赖；CMake 自动处理 Ubuntu ARM64 `musl-gcc` 的 `libgcc`/`__getauxval` 链接差异；修复 MQTT 服务端启动失败未解锁导致销毁时未定义行为。glibc 与 musl 构建及 `ctest 14/14` 均通过。
 

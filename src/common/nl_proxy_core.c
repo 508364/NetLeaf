@@ -847,7 +847,7 @@ long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len) {
      * 拒绝直接进连接状态机（外部压测实测返回 200 而非 400）。任一 TE 含
      * chunked、或 TE 头重复出现（合并语义 RFC 7230 §3.3.3 复杂，保守拒绝
      * 防请求走私）→ 返回 -1（调用方 400 拒绝）。
-     * 第113轮：收紧为"出现任意 Transfer-Encoding 即 -1"——legacy 状态机只按
+     * 收紧为"出现任意 Transfer-Encoding 即 -1"——legacy 状态机只按
      * Content-Length 消费请求体，任何 TE（含原实现漏掉的 CL+TE:gzip/identity
      * 同现、单 TE:gzip 无 CL）都意味着 framing 未知：单机直连虽无碍，但置于
      * 不合规反代后是经典请求走私面（前后端对 CL/TE 取舍不一致），对齐引擎
@@ -895,7 +895,7 @@ long long nl_px_req_content_length(const char* hdrs, size_t hdrs_len) {
         }
         i = eol + 1;
     }
-    if (te_count > 0) return -1;              /* 任意 TE：legacy 只按 CL 消费，framing 未知 → 400（第113轮，含原 chunked/重复 TE/CL+TE 同现三规则） */
+    if (te_count > 0) return -1;              /* 任意 TE：legacy 只按 CL 消费，framing 未知 → 400（含原 chunked/重复 TE/CL+TE 同现三规则） */
     return seen ? first : 0;   /* 无 CL 头 → 0；重复一致 → 该值 */
 }
 
@@ -946,7 +946,7 @@ long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,
         /* 与 px_find_header 同规则：name 后紧跟 ':'，且不区分大小写前缀匹配 */
         if (llen > 17 && line[17] == ':' &&
             nl_px_ci_starts(line, llen, "transfer-encoding")) {
-            /* 第108轮：统计全部 TE 头；第113轮：任一 TE 即判 -1（末尾统一），
+            /* 第108轮：统计全部 TE 头；任一 TE 即判 -1（末尾统一），
              * 不再区分 chunked/重复/同现——legacy 只按 CL 消费。 */
             te_seen++;
         } else if (llen > 10 && line[10] == ':' &&
@@ -981,7 +981,7 @@ long long nl_px_req_eval(const char* proto, const char* hdrs, size_t hdrs_len,
     }
 
     long long cl = cl_bad ? -1 : (cl_seen ? first : 0);
-    /* 第113轮：任意 TE 头 → -1（与 nl_px_req_content_length 同规则）——legacy
+    /* 任意 TE 头 → -1（与 nl_px_req_content_length 同规则）——legacy
      * 只按 CL 消费，TE 存在即 framing 未知，含原 chunked/重复 TE/CL+TE 同现。 */
     if (te_seen > 0) cl = -1;
     if (ka_out) {

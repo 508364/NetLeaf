@@ -382,7 +382,7 @@ static void* listener_thread(void* arg) {
                     while (server->running) {
                         struct sockaddr_in client_addr;
                         socklen_t client_len = sizeof(client_addr);
-                        /* 第114轮：accept4 显式取得阻塞 fd，Linux 上无需再 fcntl
+                        /* accept4 显式取得阻塞 fd，Linux 上无需再 fcntl
                          * 设置阻塞模式（省 2 次系统调用；glibc/musl 均提供）。 */
                         int client_fd = accept4(fd, (struct sockaddr*)&client_addr, &client_len, 0);
                         if (client_fd == -1) {
@@ -435,7 +435,7 @@ static void* listener_thread(void* arg) {
                     for (;;) {
                         struct sockaddr_in client_addr;
                         socklen_t client_len = sizeof(client_addr);
-                        /* 第114轮：accept4 一次拿到非阻塞 fd（省 2 次 fcntl） */
+                        /* accept4 一次拿到非阻塞 fd（省 2 次 fcntl） */
                         int client_fd = accept4(fd, (struct sockaddr*)&client_addr, &client_len, SOCK_NONBLOCK);
                         if (client_fd == -1) {
                             if (errno != EAGAIN && errno != EWOULDBLOCK &&
@@ -459,7 +459,7 @@ static void* listener_thread(void* arg) {
                             continue;
                         }
                         struct epoll_event ev;
-                        /* 第114轮：客户端 fd 改水平触发 —— 每事件只 read 一次（请求通常一包到达），
+                        /* 客户端 fd 改水平触发 —— 每事件只 read 一次（请求通常一包到达），
                          * 省掉边触发下"读到 EAGAIN"的额外一次 syscall；内核仍有数据时水平触发
                          * 会立即再报事件，半包语义不变。监听 fd 仍为边触发（排空 backlog）。 */
                         ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
@@ -3645,7 +3645,7 @@ static void pr_conn_release_up(nl_web_engine_t* eng, int idx) {
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
         nl_px_pool_put(eng->up_pool, eng->pr_up_key[idx], ufd);
     } else {
-        close(ufd);   /* 第114轮：close 自动摘除 epoll（原先 DEL 为冗余 syscall） */
+        close(ufd);   /* close 自动摘除 epoll（原先 DEL 为冗余 syscall） */
     }
     eng->pr_fd_upstream[idx] = 0;
 }
