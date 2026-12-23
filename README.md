@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/23-1c（2026-12-23）
+
+- **HTTPS/WSS 职责修正**：`netleaf_https` 回归 tls2/3 与 core HTTP/WS 之间的 TLS 传输适配层——core 持有 HTTP/1.1、HTTP/2、WS 协议状态机与 HTTP/WS 服务端，`netleaf_tls2/tls3` 提供 TLS 原语，https 库只负责把 core HTTP/WS 包装成 HTTPS/WSS（`nl_http_server_enable_tls` 恢复可用、`nlh_tls_server_*` 改为 core 服务端薄封装、core WS 的 WSS 经 https 扩展契约桥接）。移除 https 目标重复的 H1/H2 会话与 WS 帧实现；`test_https_ws` 扩展至 34 项断言覆盖 core HTTPS/WSS/明文路径，ctest 17/17。
+
 ### v3.1.0-RC1（2026-12-01）
 
 - **跨协议反代可用性修复**：h2c 响应 body 丢失（HPACK 编码头名未小写化，违反 RFC 7540 §8.2 被客户端拒收）、h2c upgrade 升级握手回 101 后断连（升级请求原文误入预流读取缓冲）、HTTPS 上游 502（TLS 契约探测时 https 扩展未加载）、TCP 透传裸字节被 curl 按 HTTP/0.9 拒收（三平台改为首个上游数据块前包装 `HTTP/1.1 200` 头、EOF 定界）
@@ -455,6 +459,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/23-1c | 2026-12-23 | HTTPS/WSS 职责修正：https 库只做 tls2/3 与 core HTTP/WS 的传输适配；core HTTP 服务端恢复 `nl_http_server_enable_tls`、`nlh_tls_server_*` 变薄封装、core WS 的 WSS 经 https 契约桥接；移除 https 重复协议会话与 WS 帧实现；`test_https_ws` 34 项断言 |
 | 3.1.0 | 2026-11-22 | `nlh_*` HTTP 协议修复（100-continue、431 头超限、413 总上限、头扫描漏末行）；`nlh_resp_file` 缺文件回 404；明文 HTTP 客户端（`cfg=NULL`）与 `nlh_resp_body_offset` 响应切割；`nlh_server_enable_tls` deprecated 防误用 |
 | 3.0.1 | 2026-11-08 | LinkAgg 反向数据池（宿主主动拉取、超时重试、健康标记）；TLS2/TLS3 非阻塞异步模式；三平台共享核心 netleaf_linkagg_core.c；Windows 命名管道字节模式；修复 TLS 握手 INVALID_STATE；HTTP/2/HTTPS 大响应截断与流泄漏 OOM 修复、安卓后端独立化（2026-11-13）；跨协议反代 5 项缺陷修复、HPACK 容量更新解码、Linux/macOS worker 池改为 `nl_server_start_workers()` 显式启用（2026-11-15）；统一日志系统（毫秒时间戳/线程ID/颜色/文件轮转）、QUIC/H3 停止支持（2026-11-21） |
 | 3.0.0 | 2026-10-31 | Web 引擎全异步重构（sendfile 零拷贝、多实例、测试体系）；HTTP/2 补完；HTTPS/2；Windows 全 IOCP 化 + UDP 16 槽接收环；QUIC 拆出独立扩展 |

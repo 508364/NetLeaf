@@ -1,13 +1,11 @@
 /*
  * nl_ws_tls.h - 第205轮 WSS：WebSocket over TLS 的运行时后端（平台无关）
  *
- * 设计说明（为什么是"运行时加载"而不是链接）：
- *   netleaf_core 不直接链接 TLS 扩展库——netleaf_tls3 / netleaf_tls2 均反向
- *   链接 netleaf_core（见 src/tls3/CMakeLists.txt 的 target_link_libraries），
- *   若核心库再链接它们会形成循环依赖；Windows 下更会因"导入库依赖对方 DLL
- *   先产出"造成构建顺序死锁。故在运行时通过 dlopen / LoadLibrary 按需加载
- *   后端库并解析符号：tls3 优先，回退 tls2（与 netleaf_https 的
- *   BUILD_TLS3 优先策略一致）。
+ * 设计说明：core 只持有 WS 协议；"把 core WS 变成 WSS"的 TLS 传输由
+ * netleaf_https 扩展（辅助 tls2/tls3）提供。core 不直接链接 TLS 扩展库
+ * （避免与 tls2/tls3 的循环依赖），而是在运行时经扩展系统查找 https
+ * 扩展导出的 TLS 会话函数（nlh_tls_conn_accept/read/write/free）。
+ * https 扩展未加载时 nl_ws_tls_load() 返回 -1，WS 保持明文。
  *
  * 证书 / 私钥路径一律由调用方传入（PEM 文件路径），本模块不硬编码任何
  * 密钥材料。未启用 TLS（conn == NULL）时 IO 走明文 socket，行为与明文

@@ -235,7 +235,73 @@ struct nl_http2_server {
 
 typedef struct nl_http2_connection nl_http2_connection_t;
 
-/* H1 服务端 / 客户端：字段与 TLS 构建相关，由各平台 .c 自行定义。 */
+/* ============================================================
+ * 传输无关的读写回调与连接流
+ *
+ * 明文 socket 与 TLS 会话都通过同一组回调接入 core 的 HTTP/WS 协议
+ * 状态机：协议解析/响应生成/帧处理只有 core 一份；netleaf_https 只
+ * 负责用 tls2/3 提供 TLS 传输实现（把 core HTTP/WS 变成 HTTPS/WSS）。
+ * ============================================================ */
+typedef long (*nl_http_recv_fn)(void* ctx, char* buf, size_t len);
+typedef int  (*nl_http_write_fn)(void* ctx, const char* data, size_t len);
+
+typedef struct nl_http_stream {
+    void* ctx;
+    nl_http_recv_fn recv;   /* >0 字节数；<=0 关闭/错误 */
+    nl_http_write_fn send;  /* 0 成功；<0 失败 */
+} nl_http_stream_t;
+
+/* H1 会话内 WS 升级接管钩子：解析出请求后、handler 前调用。
+ * 返回 1 = 已接管（例如 core WS 帧会话已跑完），H1 循环退出；
+ * 返回 0 = 按普通 HTTP 请求交给 handler。 */
+typedef int (*nl_http_ws_takeover_fn)(void* ud, nl_http_request_t* req,
+                                      const char* raw, size_t raw_len,
+                                      nl_http_stream_t* st);
+
+/* TLS 传输适配表：netleaf_https 扩展实现（tls2/3）。core HTTP 服务端
+ * 只通过该表把 accept 后的连接包成 TLS 会话并复用同一套会话循环。 */
+typedef struct nl_http_tls_ops {
+    /* 在已 accept 的 fd 上完成服务端 TLS 握手；enable_h2 决定 ALPN 列表。
+     * 成功返回 TLS 会话句柄并回填协商 ALPN（可 NULL），失败返回 NULL。 */
+    void* (*accept)(void* ctx, intptr_t fd, int enable_h2, const char** out_alpn);
+    long  (*recv)(void* conn, char* buf, size_t len);
+    int   (*send)(void* conn, const char* data, size_t len);
+    void  (*close)(void* conn);     /* 销毁 TLS 会话（不关底层 socket） */
+    void  (*ctx_free)(void* ctx);   /* 释放 attach 的配置上下文 */
+} nl_http_tls_ops_t;
+
+/* H1 服务端（三平台布局一致，统一在内部头定义，供 TLS 传输挂钩与
+ * WS 接管钩子访问）。 */
+struct nl_http_server {
+    nl_http_io_fd fd;
+    int port;
+    int running;
+    int enable_http2;
+    NL_HTTP_THREAD thread;
+    nl_http_handler handler;
+    void* user_data;
+    /* TLS 传输适配（NULL = 明文 HTTP）；由 https 扩展通过
+     * nl_http_server_enable_tls 挂载。 */
+    const nl_http_tls_ops_t* tls_ops;
+    void* tls_ctx;
+    /* 同端口 WS 升级接管钩子（仅 H1 会话） */
+    nl_http_ws_takeover_fn ws_takeover;
+    void* ws_takeover_ud;
+};
+
+NL_HTTP_INT_API int nl_http_server_attach_tls(nl_http_server_t* server,
+                                              const nl_http_tls_ops_t* ops, void* ctx);
+NL_HTTP_INT_API void nl_http_server_detach_tls(nl_http_server_t* server);
+NL_HTTP_INT_API void nl_http_server_set_ws_takeover(nl_http_server_t* server,
+                                                    nl_http_ws_takeover_fn fn, void* ud);
+
+/* 平台无关连接会话（core HTTP 与 https TLS 适配共用同一份协议状态机）。 */
+NL_HTTP_INT_API int nl_http_run_h1_session(nl_http_stream_t* st,
+                                           nl_http_handler handler, void* user_data,
+                                           nl_http_ws_takeover_fn ws_takeover, void* ws_ud);
+NL_HTTP_INT_API int nl_http_run_h2_session(nl_http_stream_t* st,
+                                           nl_http_handler handler, void* user_data);
+NL_HTTP_INT_API int nl_http_is_ws_upgrade(const nl_http_request_t* req);
 
 /* ============================================================
  * I/O 函数表（平台实现，公共逻辑调用）
@@ -279,11 +345,6 @@ nlh_http_method_t nl_http_parse_method(const char* method);
  * 超出 MAX_HEADER_* / MAX_HEADERS），上层应回 431（v3.1.0）。 */
 NL_HTTP_INT_API int nl_http_parse_request(nl_http_request_t* req, const char* data, size_t len);
 NL_HTTP_INT_API void nl_http_generate_response_http1(nl_http_response_t* resp, char** out, size_t* out_len);
-
-/* 传输无关的读回调：返回读到的字节数，<=0 表示连接关闭或出错。 */
-typedef long (*nl_http_recv_fn)(void* ctx, char* buf, size_t len);
-/* 传输无关的写回调：返回 0 表示成功。 */
-typedef int (*nl_http_write_fn)(void* ctx, const char* data, size_t len);
 
 /* 单个 HTTP/1 请求上限：防御恶意超大 Content-Length 把内存吃光 */
 #define NL_HTTP_MAX_REQUEST (64u * 1024u * 1024u)

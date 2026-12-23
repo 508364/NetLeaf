@@ -308,6 +308,7 @@ void nl_ws_server_stop(nl_websocket_server_t* server) {
     /* close 后立即置 -1：destroy 会再次 close 同一 fd 号，期间若新 socket
      * 复用了该号，第二次 close 会关掉无关连接（第4b轮）。 */
     if (server->fd >= 0) {
+        shutdown(server->fd, SHUT_RDWR);   /* 唤醒阻塞 accept（仅 close 不保证） */
         close(server->fd);
         server->fd = -1;
     }

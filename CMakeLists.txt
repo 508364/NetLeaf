@@ -5,7 +5,7 @@
 #       本文件仅负责核心库、模块装配（add_subdirectory）以及示例与测试。
 
 cmake_minimum_required(VERSION 3.14)
-project(netleaf VERSION 3.1.1 DESCRIPTION "NetLeaf - A Modern High-Performance Network Library" HOMEPAGE_URL "https://github.com/508364/netleaf" LANGUAGES C)
+project(netleaf VERSION 3.1.2 DESCRIPTION "NetLeaf - A Modern High-Performance Network Library" HOMEPAGE_URL "https://github.com/508364/netleaf" LANGUAGES C)
 
 # Allow overriding the C compiler via CC environment variable or cmake -DCMAKE_C_COMPILER=...
 # This supports LLVM-MinGW (clang.exe) and GCC/MinGW toolchains.
@@ -399,11 +399,8 @@ if(BUILD_TLS OR BUILD_TLS3)
         ${NL_OPTIMIZE_HTTP_TLS_SOURCES}
         src/http/netleaf_https_ext.c
         src/http/netleaf_https_session.c
-        # 第206轮：WSS 帧阶段公共实现（三平台 tls 文件 97% 重复，
-        # WSS 部分先抽单份；internal 符号不跨 DLL 导出，core 内
-        # nl_ws_frame.c 那份供 websocket 三平台用，本目标自编一份）
-        src/common/nl_ws_frame.c
-        src/http/nl_http_tls_ws.c
+        # HTTP/WS 协议会话与帧逻辑全部由 core 提供（NL_WS_API/NL_HTTP_INT_API
+        # 导出），本扩展只做 tls2/3 传输适配，不再自编 nl_ws_frame.c 副本。
     )
     target_include_directories(netleaf_https PUBLIC
         include

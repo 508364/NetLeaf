@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include "netleaf.h"
 #include "optimize/netleaf_http.h"
+#include "optimize/netleaf_websocket.h"
 
 #ifdef _WIN32
     #include <windows.h>
@@ -29,6 +30,36 @@
 
 static int g_total = 0;
 static int g_pass  = 0;
+
+/* https 扩展静态解析器：测试直接链接 netleaf_https，核心库经扩展系统
+ * 查找 TLS 会话函数（core WS 的 WSS 桥接需要）。 */
+extern nl_extension_info_t* nl_https_get_extension_info(void);
+extern void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn);
+extern void* nlh_tls_conn_accept(int sock, const char* cert_file,
+                                 const char* key_file, const char** out_alpn);
+extern int nlh_tls_conn_read(void* conn, void* buf, int len);
+extern int nlh_tls_conn_write(void* conn, const void* buf, int len);
+extern void nlh_tls_conn_free(void* conn);
+
+static void* test_https_resolver(const char* id, const char* name) {
+    (void)id;
+    if (!name) return NULL;
+    if (strcmp(name, "nlh_tls_conn_wrap") == 0)   return (void*)nlh_tls_conn_wrap;
+    if (strcmp(name, "nlh_tls_conn_accept") == 0) return (void*)nlh_tls_conn_accept;
+    if (strcmp(name, "nlh_tls_conn_read") == 0)   return (void*)nlh_tls_conn_read;
+    if (strcmp(name, "nlh_tls_conn_write") == 0)  return (void*)nlh_tls_conn_write;
+    if (strcmp(name, "nlh_tls_conn_free") == 0)   return (void*)nlh_tls_conn_free;
+    return NULL;
+}
+
+static nl_extension_info_t g_test_https_info;
+static int register_static_https(void) {
+    nl_extension_info_t* src = nl_https_get_extension_info();
+    if (!src) return -1;
+    g_test_https_info = *src;
+    g_test_https_info.get_extension_function = test_https_resolver;
+    return nl_extension_register(&g_test_https_info);
+}
 
 static void expect(const char* what, int ok) {
     g_total++;
@@ -129,6 +160,8 @@ int main(void) {
     }
 #endif
 
+    expect("注册 https 扩展（供 core WS 查找 TLS 契约）", register_static_https() == 0);
+
     /* a. TLS 服务端起服 */
     nl_http_tls_server_cfg_t scfg;
     memset(&scfg, 0, sizeof(scfg));
@@ -214,6 +247,96 @@ int main(void) {
 
     nlh_tls_server_stop(srv);
     nlh_tls_server_destroy(srv);
+
+    /* f. core HTTP 服务端直接启用 TLS（https 库仅作为 tls2/3 适配层）：
+     *    nl_http_server + nl_http_server_enable_tls 即得 HTTPS 服务端，
+     *    HTTP 会话循环仍是 core 的同一份实现。 */
+    {
+        int core_port = 18994;
+        nl_http_server_t* hs = nl_http_server_create(core_port);
+        expect("core HTTP 服务端创建", hs != NULL);
+    if (hs) {
+            nl_http_server_enable_http2(hs, 0);
+            nl_http_server_set_handler(hs, tls_http_handler, NULL);
+            expect("core HTTP 服务端启用 TLS",
+                   nl_http_server_enable_tls(hs, &scfg) == 0);
+            expect("core HTTP 服务端启动", nl_http_server_start(hs) == 0);
+            msleep(100);
+            nl_http_client_t* c3 = nlh_client_connect("127.0.0.1", core_port, &ccfg);
+            expect("core HTTPS 客户端连接", c3 != NULL);
+            if (c3) {
+                char resp[2048];
+                size_t blen = 0;
+                int rc = nlh_client_request(c3, "GET", "/", NULL, 0,
+                                            resp, sizeof(resp), &blen);
+                expect("core HTTPS 请求成功", rc == 200);
+                const char* body = resp + nlh_resp_body_offset(resp, strlen(resp));
+                expect("core HTTPS body 正确",
+                       rc == 200 && blen > 0 && memcmp(body, "tls-hello", 9) == 0);
+                nlh_client_close(c3);
+            }
+            nl_http_server_stop(hs);
+            nl_http_server_destroy(hs);
+        }
+    }
+
+    /* g. core WebSocket 服务端经 https 扩展契约启用 TLS（core WS -> WSS） */
+    {
+        int ws_port = 18995;
+        nl_websocket_server_t* ws = nl_ws_server_create(ws_port);
+        expect("core WS 服务端创建", ws != NULL);
+        if (ws) {
+            expect("core WS 启用 TLS（WSS）",
+                   nl_ws_server_enable_tls(ws, cert, key) == 0);
+            expect("core WS 服务端启动", nl_ws_server_start(ws) == 0);
+            msleep(100);
+            nl_http_client_t* c4 = nlh_client_connect("127.0.0.1", ws_port, &ccfg);
+            expect("WSS 客户端连接", c4 != NULL);
+            if (c4) {
+                const char* up = "GET /ws HTTP/1.1\r\nHost: t\r\n"
+                                 "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                 "Sec-WebSocket-Version: 13\r\n\r\n";
+                expect("WSS 升级请求发送",
+                       nlh_client_write(c4, up, strlen(up)) == 0);
+                char buf[4096];
+                int n = read_until(c4, buf, sizeof(buf), "\r\n\r\n");
+                expect("WSS 101 Switching Protocols",
+                       n > 0 && strncmp(buf, "HTTP/1.1 101", 12) == 0);
+                nlh_client_close(c4);
+            }
+            nl_ws_server_stop(ws);
+            nl_ws_server_destroy(ws);
+        }
+    }
+
+    /* h. core HTTP 服务端明文路径回归（统一会话循环的 socket 传输分支） */
+    {
+        int plain_port = 18996;
+        nl_http_server_t* ps = nl_http_server_create(plain_port);
+        expect("core 明文 HTTP 服务端创建", ps != NULL);
+        if (ps) {
+            nl_http_server_enable_http2(ps, 0);
+            nl_http_server_set_handler(ps, tls_http_handler, NULL);
+            expect("core 明文 HTTP 启动", nl_http_server_start(ps) == 0);
+            msleep(100);
+            nl_http_client_t* c5 = nlh_client_connect("127.0.0.1", plain_port, NULL);
+            expect("core 明文 HTTP 客户端连接", c5 != NULL);
+            if (c5) {
+                char resp[2048];
+                size_t blen = 0;
+                int rc = nlh_client_request(c5, "GET", "/", NULL, 0,
+                                            resp, sizeof(resp), &blen);
+                expect("core 明文 HTTP 请求成功", rc == 200);
+                const char* body = resp + nlh_resp_body_offset(resp, strlen(resp));
+                expect("core 明文 HTTP body 正确",
+                       rc == 200 && blen > 0 && memcmp(body, "tls-hello", 9) == 0);
+                nlh_client_close(c5);
+            }
+            nl_http_server_stop(ps);
+            nl_http_server_destroy(ps);
+        }
+    }
 
     printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
            g_pass == g_total ? "汇总: PASS" : "汇总: FAIL",

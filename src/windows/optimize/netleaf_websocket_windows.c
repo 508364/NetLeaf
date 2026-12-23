@@ -243,6 +243,7 @@ void nl_ws_server_stop(nl_websocket_server_t* server) {
     
     server->running = 0;
     closesocket(server->fd);
+    server->fd = INVALID_SOCKET;
     if (server->thread) {
         WaitForSingleObject(server->thread, INFINITE);
         CloseHandle(server->thread);

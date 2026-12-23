@@ -1,10 +1,12 @@
 /*
  * TLS/HTTPS 平台无关实现（文本 include，非独立编译单元）。
  *
- * 第207轮抽取：netleaf_http_tls_{linux,macos,windows}.c 此前 97% 重复
- * （878/861/855 行，linux-macos 849 行相同）。本文件收纳三平台逐字
- * 相同的纯逻辑段；平台文件保留系统 include、平台宏、accept 循环、
- * 线程入口签名与 create/start/stop（线程与套接字生命周期 API）。
+ * 职责修正后的分层：
+ *   - netleaf_core：HTTP/1.1、HTTP/2、WS 协议状态机与 HTTP 服务端生命周期；
+ *   - tls2/tls3：TLS 上下文、握手与加解密原语；
+ *   - netleaf_https（本文件）：只做 TLS 传输适配——用 tls2/3 把 core 的
+ *     HTTP/WS 服务端包装成 HTTPS/WSS（nl_http_server_enable_tls 挂载传输、
+ *     nlh_tls_server_* 薄封装、TLS 客户端会话辅助）。
  *
  * 纳入契约（平台文件 include 本文件前必须满足）：
  *   1. 已 include "nl_http_tls_backend.h"（NL_HTTPS_TLS_* 后端别名）；
@@ -12,8 +14,7 @@
  *      NL_HTTPS_SOCK_VALID / NL_HTTP_THREAD / NL_HTTP_MUTEX_* /
  *      NL_HTTPS_TO_INT / NL_HTTPS_STRDUP / NL_HTTPS_SEND / NL_HTTPS_RECV；
  *   3. 已定义 NL_HTTP_INTERNAL_BUILD 并 include "netleaf_http.h"、
- *      "http/netleaf_http_internal.h"、"common/nl_ws_frame.h"、
- *      "http/nl_http_tls_ws.h"。
+ *      "http/netleaf_http_internal.h"、"common/nl_ws_frame.h"。
  *
  * 本文件内禁止出现 #ifdef _WIN32 与平台专属 API——平台差异一律经
  * 上述宏抹平。
@@ -33,9 +34,7 @@ int nl_log_set_source_ext(const char* ext_id);
  * 与公共枚举成员名的宏冲突。 */
 #define NL_HTTP_LOG_ERROR 3
 
-#include <strings.h>   /* strcasecmp（keep-alive 判定；Windows MinGW 提供，
-                        * 与 nl_http_tls_ws.c / 平台文件一致，消除 C99
-                        * 隐式声明告警） */
+#include <strings.h>   /* strcasecmp（客户端响应头比较；Windows MinGW 提供） */
 
 /* HTTPS 客户端：封装 socket + TLS 上下文 + 目标主机名。
  * tls_ctx == NULL 表示明文 HTTP（cfg 传 NULL 时，v3.1.0 起支持）。 */
@@ -80,19 +79,6 @@ int nlh_client_write(nl_http_client_t* client, const void* data, size_t len) {
 int nlh_client_read(nl_http_client_t* client, void* buf, size_t len) {
     if (!client || !buf || len == 0) return -1;
     return nlh_client_recv(client, (char*)buf, len);
-}
-
-int nl_http_server_enable_tls(nl_http_server_t* server,
-                              const nl_http_tls_server_cfg_t* cfg) {
-    /* v3.1.0：核心库 nl_http_server_t 由 netleaf_core 分配，布局不含 TLS
-     * 字段且其 accept 线程不感知 TLS——历史实现向本视图的 tls_cfg/tls_enabled
-     * 写入实为越界写，且配置从未被消费。现固定返回不可用，服务端 TLS /
-     * HTTPS-2 请使用 nlh_tls_server_*。 */
-    (void)server; (void)cfg;
-    nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_DISABLED,
-                     "[nlh] nlh_server_enable_tls disabled (returns UNAVAILABLE); "
-                     "use nlh_tls_server_* for server-side TLS");
-    return NL_HTTP_TLS_UNAVAILABLE;
 }
 
 nl_http_client_t* nl_http_client_connect(const char* host, int port,
@@ -259,358 +245,232 @@ int nl_http_client_request(nl_http_client_t* client,
 }
 
 /* ============================================================
- * TLS 服务端（HTTPS / HTTPS-2）
+ * TLS 传输适配：把 core HTTP 服务端变成 HTTPS
  *
- * 独立于核心库 nl_http_server_t：accept 后每连接执行 TLS 握手，
- * 按 ALPN 协商结果分流——"h2" 走 HTTP/2 帧循环（TLS 收发），
- * 其余走 HTTP/1.1（TLS 收发）。H2/H1 帧与解析逻辑复用核心库
- * netleaf_core 导出的公共函数（netleaf_http_internal.h）。
+ * 职责边界（修正后）：
+ *   - core（netleaf_http_common + 平台 HTTP 服务端）：HTTP/1.1、HTTP/2 协议
+ *     状态机与 WS 帧会话（nl_http_run_*_session / nl_ws_session_run）；
+ *   - tls2/tls3：TLS 上下文、握手与加解密原语；
+ *   - 本扩展（https 库）：只做 TLS 传输适配——提供 accept/recv/send/close
+ *     回调挂到 core 服务端，使 core HTTP 变成 HTTPS、core WS 变成 WSS。
+ *
+ * nlh_tls_server_* 也退化为 core nl_http_server_t 的薄封装：HTTPS 与 WSS
+ * 同端口 = core HTTP 服务端 + TLS 传输 + core WS 升级接管。
  * ============================================================ */
 
-struct nlh_tls_server {
-    NL_HTTPS_SOCK fd;              /* 监听套接字 */
-    int port;
-    volatile int running;          /* 跨线程生命周期标志：accept 线程读、stop 写 */
-    int enable_http2;
-    NL_HTTP_THREAD thread;         /* accept 线程句柄 */
-    nl_http_handler handler;
-    void* user_data;
-    /* 第206轮 WSS：同一 TLS 端口上的 WS 回调（set_ws_handler 注册，
-     * on_message 为 NULL 表示未启用升级识别） */
-    nlh_ws_on_message ws_on_message;
-    nlh_ws_on_close   ws_on_close;
-    void*             ws_user_data;
-    /* 路径字符串自持（create 时复制，避免 cfg 悬垂） */
+/* TLS 服务端配置副本（attach 到 core 服务端的 ctx，随服务端销毁释放） */
+typedef struct nlh_tls_server_ctx {
     char* cert_file;
     char* key_file;
     char* key_pass;
-    int client_auth;
-};
+    int   client_auth;
+} nlh_tls_server_ctx_t;
 
-/* TLS 版 h2 写帧回调：io->user 持有 TLS 上下文。
- * mbedTLS 单次 send 约 16KB 上限，一帧 9+16384 字节会被部分写，
- * 必须循环发完，否则对端收到截断帧后连接挂死。 */
-static int io_tls_write_h2_frame(struct nl_http_io* io, nl_http_handle_t handle,
-                                 const uint8_t* data, size_t len) {
-    (void)handle;
-    NL_HTTPS_TLS_CTX* tls = (NL_HTTPS_TLS_CTX*)io->user;
+static void nlh_tls_server_ctx_free(void* p) {
+    nlh_tls_server_ctx_t* c = (nlh_tls_server_ctx_t*)p;
+    if (!c) return;
+    free(c->cert_file);
+    free(c->key_file);
+    free(c->key_pass);
+    free(c);
+}
+
+/* 在已 accept 的连接上完成服务端 TLS 握手（ALPN 由 enable_h2 决定） */
+static void* nlh_tls_server_accept(void* ctx, intptr_t fd, int enable_h2,
+                                   const char** out_alpn) {
+    nlh_tls_server_ctx_t* c = (nlh_tls_server_ctx_t*)ctx;
+    if (!c) return NULL;
+    if (out_alpn) *out_alpn = NULL;
+
+    NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
+    if (!tls) return NULL;
+
+    NL_HTTPS_TLS_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cert_file = c->cert_file;
+    cfg.key_file  = c->key_file;
+    cfg.key_pass  = c->key_pass;
+    cfg.is_server = 1;
+    cfg.client_auth = c->client_auth;
+    cfg.handshake_timeout_ms = 10000;
+    static const char* const alpn_full[] = { "h2", "http/1.1", NULL };
+    static const char* const alpn_h1[]   = { "http/1.1", NULL };
+    cfg.alpn = enable_h2 ? alpn_full : alpn_h1;
+
+    int rc_cfg = NL_HTTPS_TLS_configure(tls, &cfg);
+    if (rc_cfg != NL_HTTPS_TLS_OK) {
+        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_CFG_FAIL,
+                         "[nlh-tls] configure failed rc=%d", rc_cfg);
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    int rc_hs = NL_HTTPS_TLS_handshake_ex(
+        tls, NL_HTTPS_TO_INT((NL_HTTPS_SOCK)fd), 10000);
+    if (rc_hs != NL_HTTPS_TLS_OK) {
+        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_HS_FAIL,
+                         "[nlh-tls] handshake failed rc=%d", rc_hs);
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    if (out_alpn) *out_alpn = NL_HTTPS_TLS_get_alpn(tls);
+    return tls;
+}
+
+static long nlh_tls_server_recv(void* conn, char* buf, size_t len) {
+    if (!conn || !buf || len == 0) return -1;
+    return (long)NL_HTTPS_TLS_recv((NL_HTTPS_TLS_CTX*)conn, buf, len);
+}
+
+static int nlh_tls_server_send(void* conn, const char* data, size_t len) {
+    if (!conn) return -1;
     size_t off = 0;
-    while (off < len) {
-        int n = NL_HTTPS_TLS_send(tls, (const char*)data + off, len - off);
-        if (n <= 0) return -1;
-        off += (size_t)n;
-    }
-    return (int)len;
-}
-
-/* HTTP/2 over TLS 会话（服务端视角） */
-static void nlh_tls_h2_session(NL_HTTPS_TLS_CTX* tls, NL_HTTPS_SOCK sock,
-                               nl_http_handler handler, void* user_data) {
-    struct nl_http2_connection conn;
-    /* h2_* 的句柄参数类型随平台（int / SOCKET），统一经 NL_HTTPS_TO_INT：
-     * POSIX 恒等，Windows 转 int（原 windows 文件即此写法）。 */
-    h2_connection_init(&conn, NL_HTTPS_TO_INT(sock));
-    NL_HTTP_MUTEX_INIT(&conn.mutex);
-
-    struct nl_http_io io;
-    memset(&io, 0, sizeof(io));
-    io.write_h2_frame = io_tls_write_h2_frame;
-    io.user = tls;
-
-    /* 累积缓冲：TLS record 边界与 H2 帧边界无关，帧头与载荷可能被
-     * 拆分到多次 recv（客户端分帧头/HPACK 两次写即触发），必须跨
-     * recv 拼帧后再解析，否则不完整帧会被静默丢弃、请求永不响应 */
-    size_t cap = BUFFER_SIZE;
-    uint8_t* acc = (uint8_t*)malloc(cap);
-    if (!acc) {
-        NL_HTTP_MUTEX_DESTROY(&conn.mutex);
-        h2_connection_cleanup(&conn);
-        return;
-    }
-    size_t have = 0;
-    int preface_done = 0;
-
-    for (;;) {
-        if (have == cap) {          /* 半帧积压：扩容等待后续数据 */
-            size_t ncap = cap * 2;
-            uint8_t* nacc = (uint8_t*)realloc(acc, ncap);
-            if (!nacc) break;
-            acc = nacc;
-            cap = ncap;
-        }
-        int n = NL_HTTPS_TLS_recv(tls, (char*)acc + have, (int)(cap - have));
-        if (n <= 0) break;
-        have += (size_t)n;
-
-        size_t offset = 0;
-        if (!preface_done) {
-            if (have < H2_PREFACE_LEN) continue;
-            if (memcmp(acc, h2_preface, H2_PREFACE_LEN) != 0) break;  /* 非法客户端 */
-            preface_done = 1;
-            conn.preface_sent = 1;
-            h2_send_settings(&io, NL_HTTPS_TO_INT(sock), &conn);
-            offset = H2_PREFACE_LEN;
-        }
-
-        while (offset + 9 <= have) {
-            struct nl_h2_frame_header header;
-            h2_frame_header_read(acc + offset, &header);
-            if (header.length > H2_MAX_FRAME_SIZE) { have = 0; goto done; } /* 协议违规 */
-            if (offset + 9 + header.length > have) break;  /* 半帧，留待下次 recv */
-
-            h2_process_frame(&io, NL_HTTPS_TO_INT(sock), &conn, acc + offset,
-                             9 + header.length, handler, user_data);
-            offset += 9 + header.length;
-        }
-        if (offset > 0) {           /* 已消费部分前移，保留半帧 */
-            memmove(acc, acc + offset, have - offset);
-            have -= offset;
-        }
-    }
-done:
-    free(acc);
-    NL_HTTP_MUTEX_DESTROY(&conn.mutex);
-    h2_connection_cleanup(&conn);
-}
-
-/* HTTP/1.1 over TLS 会话（keep-alive 语义同核心库 http1_client_thread） */
-
-/* 单个请求上限：防御恶意超大 Content-Length 把内存吃光 */
-#define NL_HTTPS_MAX_REQUEST (64u * 1024u * 1024u)
-
-static long nlh_tls_recv_cb(void* ctx, char* buf, size_t len) {
-    return (long)NL_HTTPS_TLS_recv((NL_HTTPS_TLS_CTX*)ctx, buf, len);
-}
-
-static int nlh_tls_write_cb(void* ctx, const char* data, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        int n = NL_HTTPS_TLS_send((NL_HTTPS_TLS_CTX*)ctx, data + off, len - off);
+    while (off < len) {     /* mbedTLS 单次约 16KB 上限，循环发完 */
+        int n = NL_HTTPS_TLS_send((NL_HTTPS_TLS_CTX*)conn, data + off,
+                                  (int)(len - off));
         if (n <= 0) return -1;
         off += (size_t)n;
     }
     return 0;
 }
 
-static void nlh_tls_h1_session(NL_HTTPS_TLS_CTX* tls,
-                               nl_http_handler handler, void* user_data,
-                               nlh_ws_on_message ws_on_message,
-                               nlh_ws_on_close ws_on_close,
-                               void* ws_user_data) {
-    int keep_alive = 1;
-    while (keep_alive) {
-        size_t total = 0;
-        /* 读满整个请求：头部 + Content-Length 指定的 body。
-         * 只读到头部终止符会让带体请求（注册/登录/上传）拿不到 body。 */
-        int bc = -1;
-        char* buffer = nl_http_read_request_full(nlh_tls_recv_cb, tls,
-                                                 nlh_tls_write_cb, tls,
-                                                 BUFFER_SIZE, NL_HTTPS_MAX_REQUEST,
-                                                 &total, &bc);
-        if (!buffer || total == 0) { free(buffer); break; }
-
-        /* A7/A8/A9：非法请求（dup-CL 冲突 / chunked / 坏 CL 值）→ 400 关闭。
-         * bc 由 read_request_full 内部扫描直接给出，不再重复扫一遍（第214轮）。 */
-        if (bc < 0) {
-            static const char r400[] = "HTTP/1.1 400 Bad Request\r\n"
-                                       "Connection: close\r\nContent-Length: 0\r\n\r\n";
-            nlh_tls_write_cb(tls, r400, sizeof(r400) - 1);
-            free(buffer);
-            break;
-        }
-        /* 请求体超上限（64MiB）：回 413 关连接，不把截断数据当完整请求（v3.1.0） */
-        if (bc == 0) {
-            static const char r413[] = "HTTP/1.1 413 Request Entity Too Large\r\n"
-                                       "Connection: close\r\nContent-Length: 0\r\n\r\n";
-            nlh_tls_write_cb(tls, r413, sizeof(r413) - 1);
-            free(buffer);
-            break;
-        }
-
-        /* req/resp 头值已动态分配（结构体约 9KB）；保留堆分配（v3.1.0） */
-        nl_http_request_t* req = (nl_http_request_t*)malloc(sizeof(*req));
-        nl_http_response_t* resp = (nl_http_response_t*)malloc(sizeof(*resp));
-        if (!req || !resp) { free(req); free(resp); free(buffer); break; }
-        /* req 由 nl_http_parse_request 首行统一 memset（12.5KB），此处重复 */
-        memset(resp, 0, sizeof(*resp));
-        resp->status = 200;
-        int parsed = 0;
-
-        int parse_rc = nl_http_parse_request(req, buffer, total);
-        if (parse_rc == 0) {
-            parsed = 1;
-            const char* conn_hdr = nl_http_request_get_header(req, "Connection");
-            if (conn_hdr && strcasecmp(conn_hdr, "close") == 0) keep_alive = 0;
-            if (req->version == NL_HTTP_VERSION_1_0) {
-                const char* ka = nl_http_request_get_header(req, "Keep-Alive");
-                if (!ka) keep_alive = 0;
-            }
-            /* 第206轮 WSS：合法 WS 升级 → 发 101 后切入帧阶段，脱离 HTTP
-             * 循环（该连接此后不再 keep-alive）。101 构造失败则落回普通
-             * handler，当普通 GET 处理。 */
-            if (ws_on_message && nlh_is_ws_upgrade(req)) {
-                char resp101[NL_WS_101_RESP_MAX];
-                size_t r101 = 0;
-                if (nl_ws_build_101_response(buffer, resp101,
-                                             sizeof(resp101), &r101) == 0) {
-                    nlh_tls_write_cb(tls, resp101, r101);
-                    if (req->body) free(req->body);
-                    nl_http_headers_free(req->headers, req->header_count);
-                    nl_http_headers_free(resp->headers, resp->header_count);
-                    free(req);
-                    free(resp);
-                    free(buffer);
-                    nlh_tls_ws_run(tls, ws_on_message, ws_on_close,
-                                       ws_user_data);
-                    break;                       /* 会话结束：连接由上层销毁 */
-                }
-            }
-            if (handler) {
-                handler(req, resp, user_data);
-            } else {
-                nl_http_response_set_body(resp,
-                    "<html><body><h1>Hello, NetLeaf HTTPS/1.1!</h1></body></html>", 58);
-            }
-        } else if (parse_rc == -2) {
-            /* 头字段超限：回 431 关连接，不再静默截断（v3.1.0） */
-            keep_alive = 0;
-            resp->status = 431;
-            nl_http_response_set_header(resp, "Connection", "close");
-            nl_http_response_set_body(resp, "", 0);
-        } else if (parse_rc == -3) {
-            /* URI 超长：回 414 Request-URI Too Long */
-            keep_alive = 0;
-            resp->status = 414;
-            nl_http_response_set_header(resp, "Connection", "close");
-            nl_http_response_set_body(resp, "", 0);
-        } else {
-            /* 请求行格式非法：回 400。此前只置 keep_alive=0，
-             * status 停在初值 200，畸形请求会回 200 OK（第4b轮修复）。 */
-            keep_alive = 0;
-            resp->status = 400;
-            nl_http_response_set_header(resp, "Connection", "close");
-            nl_http_response_set_body(resp, "", 0);
-        }
-
-        char* response_data = NULL;
-        size_t response_len = 0;
-        if (keep_alive && parsed)
-            nl_http_response_set_header(resp, "Connection", "keep-alive");
-        nl_http_generate_response_http1(resp, &response_data, &response_len);
-        if (response_data && response_len > 0)
-            nlh_tls_write_cb(tls, response_data, response_len); /* 循环部分写：mbedTLS 单次约 16KB 上限，只调一次会截断大响应 */
-        free(response_data);
-        /* 文件响应：头部已带 Content-Length，正文在此分块加密发出
-         * （TLS 无法使用内核 sendfile/TransmitFile 零拷贝） */
-        if (resp->file_path) {
-            nl_http_stream_file_chunks(resp->file_path, resp->file_size, nlh_tls_write_cb, tls);
-            free(resp->file_path);
-            resp->file_path = NULL;
-        }
-        if (resp->body) free(resp->body);
-        nl_http_headers_free(resp->headers, resp->header_count);
-        if (req->body) free(req->body);
-        nl_http_headers_free(req->headers, req->header_count);
-        free(req);
-        free(resp);
-        free(buffer);
-    }
+static void nlh_tls_server_close(void* conn) {
+    if (conn) NL_HTTPS_TLS_destroy((NL_HTTPS_TLS_CTX*)conn);
 }
 
-/* 每连接处理体（accept 线程内一线程一连接）：
- * TLS 创建/配置/握手 + 按 ALPN 分派 H1/H2 会话。
- * 线程入口签名平台相关（void* / DWORD WINAPI），故本体独立成函数。 */
-typedef struct {
-    NL_HTTPS_SOCK sock;
-    nlh_tls_server_t* srv;
-} nlh_tls_conn_args_t;
+static const nl_http_tls_ops_t g_nlh_tls_ops = {
+    nlh_tls_server_accept,
+    nlh_tls_server_recv,
+    nlh_tls_server_send,
+    nlh_tls_server_close,
+    nlh_tls_server_ctx_free
+};
 
-static void nlh_tls_conn_process(nlh_tls_server_t* srv, NL_HTTPS_SOCK sock) {
-    NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
-    if (!tls) { nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_CREATE_FAIL, "[nlh-tls] TLS_create failed"); NL_HTTPS_CLOSOBJ(sock); return; }
+/* 给 core HTTP 服务端挂上 TLS 传输：之后该服务端 accept 的连接自动走 TLS，
+ * 复用 core 同一套 HTTP/1.1、HTTP/2 与 WS 会话循环（成为 HTTPS/WSS）。 */
+int nl_http_server_enable_tls(nl_http_server_t* server,
+                              const nl_http_tls_server_cfg_t* cfg) {
+    if (!server || !cfg || !cfg->cert_file || !cfg->key_file) return -1;
+    if (!NL_HTTPS_TLS_is_available()) return NL_HTTP_TLS_UNAVAILABLE;
 
-    NL_HTTPS_TLS_CONFIG cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.cert_file = srv->cert_file;
-    cfg.key_file  = srv->key_file;
-    cfg.key_pass  = srv->key_pass;
-    cfg.is_server = 1;
-    cfg.client_auth = srv->client_auth;
-    cfg.handshake_timeout_ms = 10000;
-    static const char* const alpn_full[] = { "h2", "http/1.1", NULL };
-    static const char* const alpn_h1[]   = { "http/1.1", NULL };
-    cfg.alpn = srv->enable_http2 ? alpn_full : alpn_h1;
-
-    int rc_cfg = NL_HTTPS_TLS_configure(tls, &cfg);
-    if (rc_cfg != NL_HTTPS_TLS_OK) {
-        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_CFG_FAIL, "[nlh-tls] configure failed rc=%d", rc_cfg);
-        NL_HTTPS_TLS_destroy(tls);
-        NL_HTTPS_CLOSOBJ(sock);
-        return;
+    nlh_tls_server_ctx_t* c = (nlh_tls_server_ctx_t*)calloc(1, sizeof(*c));
+    if (!c) return -1;
+    c->cert_file = NL_HTTPS_STRDUP(cfg->cert_file);
+    c->key_file  = NL_HTTPS_STRDUP(cfg->key_file);
+    c->key_pass  = cfg->key_pass ? NL_HTTPS_STRDUP(cfg->key_pass) : NULL;
+    c->client_auth = cfg->client_auth;
+    if (!c->cert_file || !c->key_file || (cfg->key_pass && !c->key_pass)) {
+        nlh_tls_server_ctx_free(c);
+        return -1;
     }
-    int rc_hs = NL_HTTPS_TLS_handshake_ex(tls, NL_HTTPS_TO_INT(sock), 10000);
-    if (rc_hs != NL_HTTPS_TLS_OK) {
-        nl_log_localized(NL_HTTP_LOG_ERROR, NL_LOGMSG_TLS_HS_FAIL, "[nlh-tls] handshake failed rc=%d", rc_hs);
-        NL_HTTPS_TLS_destroy(tls);
-        NL_HTTPS_CLOSOBJ(sock);
-        return;
+    if (nl_http_server_attach_tls(server, &g_nlh_tls_ops, c) != 0) {
+        nlh_tls_server_ctx_free(c);
+        return -1;
     }
-
-    const char* proto = NL_HTTPS_TLS_get_alpn(tls);
-    if (proto && strcmp(proto, "h2") == 0) {
-        nlh_tls_h2_session(tls, sock, srv->handler, srv->user_data);
-    } else {
-        nlh_tls_h1_session(tls, srv->handler, srv->user_data,
-                           srv->ws_on_message, srv->ws_on_close,
-                           srv->ws_user_data);
-    }
-
-    NL_HTTPS_TLS_destroy(tls);
-    NL_HTTPS_CLOSOBJ(sock);
+    return 0;
 }
 
-/* ============================================================
- * 服务端回调注册与销毁
- * ============================================================ */
+/* ------------------------------------------------------------------
+ * nlh_tls_server_*：core HTTP 服务端 + TLS 传输的薄封装
+ * ------------------------------------------------------------------ */
+struct nlh_tls_server {
+    nl_http_server_t* core;
+    nlh_ws_on_message on_message;
+    nlh_ws_on_close   on_close;
+    void*             ws_user_data;
+};
+
+/* 同端口 WS 升级接管：101 由 core 构造，帧会话由 core nl_ws_session_run 运行 */
+static int nlh_tls_ws_takeover(void* ud, nl_http_request_t* req,
+                               const char* raw, size_t raw_len,
+                               nl_http_stream_t* st) {
+    (void)raw_len;
+    nlh_tls_server_t* srv = (nlh_tls_server_t*)ud;
+    if (!srv || !srv->on_message || !nl_http_is_ws_upgrade(req)) return 0;
+    char resp101[NL_WS_101_RESP_MAX];
+    size_t r101 = 0;
+    if (nl_ws_build_101_response(raw, resp101, sizeof(resp101), &r101) != 0)
+        return 0;   /* 构造失败：回落普通 HTTP handler */
+    if (st->send(st->ctx, resp101, r101) != 0) return 1;
+    nl_ws_stream_t ws;
+    ws.ctx = st->ctx;
+    ws.recv = st->recv;
+    ws.send = st->send;
+    (void)nl_ws_session_run(&ws, srv->on_message, srv->on_close,
+                            srv->ws_user_data);
+    return 1;
+}
+
+nlh_tls_server_t* nlh_tls_server_create(int port,
+                                        const nl_http_tls_server_cfg_t* cfg) {
+    if (!NL_HTTPS_TLS_is_available()) return NULL;
+    if (!cfg || !cfg->cert_file || !cfg->key_file) return NULL;
+
+    nlh_tls_server_t* srv = (nlh_tls_server_t*)calloc(1, sizeof(*srv));
+    if (!srv) return NULL;
+    nl_http_server_t* core = nl_http_server_create(port);
+    if (!core) { free(srv); return NULL; }
+
+    nl_http_server_enable_http2(core, 1);   /* 原 TLS 服务端默认开启 HTTP/2 */
+    nl_http_server_set_ws_takeover(core, nlh_tls_ws_takeover, srv);
+    if (nl_http_server_enable_tls(core, cfg) != 0) {
+        nl_http_server_set_ws_takeover(core, NULL, NULL);
+        nl_http_server_destroy(core);
+        free(srv);
+        return NULL;
+    }
+    srv->core = core;
+    return srv;
+}
+
+void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable) {
+    if (srv && srv->core) nl_http_server_enable_http2(srv->core, enable);
+}
+
+int nlh_tls_server_start(nlh_tls_server_t* srv) {
+    if (!srv || !srv->core) return -1;
+    return nl_http_server_start(srv->core);
+}
+
+void nlh_tls_server_stop(nlh_tls_server_t* srv) {
+    if (!srv || !srv->core) return;
+    nl_http_server_stop(srv->core);
+}
+
+void nlh_tls_server_destroy(nlh_tls_server_t* srv) {
+    if (!srv) return;
+    if (srv->core) {
+        nl_http_server_stop(srv->core);
+        nl_http_server_set_ws_takeover(srv->core, NULL, NULL);
+        nl_http_server_destroy(srv->core);
+        srv->core = NULL;
+    }
+    free(srv);
+}
+
 void nlh_tls_server_set_handler(nlh_tls_server_t* srv,
                                 nl_http_handler handler, void* user_data) {
-    if (!srv) return;
-    srv->handler = handler;
-    srv->user_data = user_data;
+    if (srv && srv->core) nl_http_server_set_handler(srv->core, handler, user_data);
 }
 
-/* 第206轮 WSS：注册同一端口上的 WS 回调（须在 start 前调用） */
 void nlh_tls_server_set_ws_handler(nlh_tls_server_t* srv,
                                    nlh_ws_on_message on_message,
                                    nlh_ws_on_close on_close,
                                    void* user_data) {
     if (!srv) return;
-    srv->ws_on_message = on_message;
-    srv->ws_on_close = on_close;
+    srv->on_message = on_message;
+    srv->on_close = on_close;
     srv->ws_user_data = user_data;
 }
 
-void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable) {
-    if (srv) srv->enable_http2 = enable ? 1 : 0;
-}
-
-void nlh_tls_server_destroy(nlh_tls_server_t* srv) {
-    if (!srv) return;
-    if (srv->running) nlh_tls_server_stop(srv);
-    if (NL_HTTPS_SOCK_VALID(srv->fd)) NL_HTTPS_CLOSOBJ(srv->fd);
-    free(srv->cert_file);
-    free(srv->key_file);
-    free(srv->key_pass);
-    free(srv);
+int nlh_tls_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    return nl_ws_session_send(conn, data, len, opcode);
 }
 
 /* ============================================================
  * TLS 短名（nlh_*，随 netleaf_https 导出）：与公共头声明一一对应。
- * 核心库的 shortnames.c 因 NL_HTTPS_ENABLE 门控不含 TLS 转发，
- * 这些符号由本扩展补全。
  * ============================================================ */
-
-int nlh_server_enable_tls(nl_http_server_t* server, const nl_http_tls_server_cfg_t* cfg) {
+int nlh_server_enable_tls(nl_http_server_t* server,
+                          const nl_http_tls_server_cfg_t* cfg) {
     return nl_http_server_enable_tls(server, cfg);
 }
 

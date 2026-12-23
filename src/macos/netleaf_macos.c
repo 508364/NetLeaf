@@ -2919,11 +2919,16 @@ static int pr_mig_export(nl_web_macos_engine_t* eng, int idx, pr_mig_item_t* it,
 /* 源侧安全点：按 TODO 步骤4/6 扫描空闲槽、限量导出、入目标队列。 */
 static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
     nl_web_server_t* s = eng->server;
-    int dst_idx = __atomic_exchange_n(&eng->mig_to, -1, __ATOMIC_ACQ_REL);
+    int dst_idx = __atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE);
     if (dst_idx < 0 || dst_idx >= s->engine_count || dst_idx == eng->idx) return;
     nl_web_macos_engine_t* dst = &s->engines[dst_idx];
     if (__atomic_load_n(&dst->scale_state, __ATOMIC_ACQUIRE) != 1) return;
-    int dst_free = dst->cap - __atomic_load_n(&dst->count, __ATOMIC_RELAXED);
+    int dst_cap = __atomic_load_n(&dst->cap, __ATOMIC_ACQUIRE);
+    if (dst_cap <= 0) return;      /* 目标引擎尚未完成 init：保留 mig_to 稍后重试 */
+    if (!__atomic_compare_exchange_n(&eng->mig_to, &dst_idx, -1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    int dst_free = dst_cap - __atomic_load_n(&dst->count, __ATOMIC_RELAXED);
     if (dst_free <= 0) return;
 
     /* 收集空闲候选（完整判定在 export 内，这里只做粗筛减少 malloc） */
@@ -3553,7 +3558,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
 
     // 初始化 ring 容量（P6: 多实例时按 ring_cap_override 指定，否则 ncpu*64 自动）
     int cap = (ring_cap_override > 0) ? ring_cap_override : nl_web_proxy_ring_capacity();
-    eng->cap = cap;
+    __atomic_store_n(&eng->cap, cap, __ATOMIC_RELEASE);
     eng->pr_fd_client   = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_fd_upstream = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_route_idx   = (int*)calloc((size_t)cap, sizeof(int));
@@ -3666,8 +3671,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             if (pr_pool_now_ms() - retire_since >= NL_ENGINE_DRAIN_MS) break;
         }
         struct timespec timeout;
-        timeout.tv_sec = 1;
-        timeout.tv_nsec = 0;
+        if (__atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE) >= 0) {
+            timeout.tv_sec = 0;
+            timeout.tv_nsec = 10000000L;   /* 10ms：目标就绪后快速重试迁移 */
+        } else {
+            timeout.tv_sec = 1;
+            timeout.tv_nsec = 0;
+        }
         int n = kevent(eng->kqfd, NULL, 0, events, 256, &timeout);
         if (n < 0) { if (errno == EINTR) continue; break; }
         nl_px_pool_reap(eng->up_pool, pr_pool_now_ms());   // 每轮回收空闲超时上游连接
@@ -5650,17 +5660,22 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
             /* >0：目标/源线程未建 pipe（-1 初值）时靠各自安全点自检兜底，
              * 不 write(0)（0 是 stdin）；跨线程读一律原子 load */
             int src_wp = __atomic_load_n(&s->engines[src].wake_pipe[1], __ATOMIC_ACQUIRE);
-            if (src_wp > 0 && dst_wp > 0) {
+            if (src_wp > 0) {
                 char b = 1;
                 ssize_t wn = write(src_wp, &b, 1);
                 (void)wn;           /* 唤醒失败则源引擎下轮自检 mig_to 兜底 */
+                /* 目标 pipe 尚未就绪（新引擎线程 init 未完成）时也要先唤醒源：
+                 * 源立即导出到目标队列，目标 init 尾自检消费；否则源只能等
+                 * kevent 超时自检，可能错过迁移窗口（如活跃 TLS 隧道）。 */
                 /* 第109轮：scaler 同时直接通知目标 —— 源可能在本等待窗口内
                  * 已被连接事件唤醒并抢先完成导出入队，其 flush 时 dst pipe
                  * 未建（0）跳过 write，随后 scaler 迟到的 src write 只会让源
                  * 二次 flush（n_ok=0 早退）不再通知目标 → 目标睡满 kevent 超时。
                  * 这里补一发直达通知（目标 init 尾自检为第二道防线）。 */
-                ssize_t wn2 = write(dst_wp, &b, 1);
-                (void)wn2;
+                if (dst_wp > 0) {
+                    ssize_t wn2 = write(dst_wp, &b, 1);
+                    (void)wn2;
+                }
             }
         }
     }

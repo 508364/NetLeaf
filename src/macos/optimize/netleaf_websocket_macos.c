@@ -244,7 +244,11 @@ void nl_ws_server_stop(nl_websocket_server_t* server) {
     if (!server || !server->running) return;
     
     server->running = 0;
-    close(server->fd);
+    if (server->fd >= 0) {
+        shutdown(server->fd, SHUT_RDWR);   /* 唤醒阻塞 accept（仅 close 不保证） */
+        close(server->fd);
+        server->fd = -1;
+    }
     pthread_join(server->thread, NULL);
 }
 

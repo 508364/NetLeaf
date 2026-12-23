@@ -17,6 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>   /* SIZE_MAX（Content-Length 溢出防护上限） */
+#include <strings.h>  /* strcasecmp（keep-alive / WS 升级判定） */
+#if defined(_WIN32) && !defined(strcasecmp)
+#define strcasecmp _stricmp
+#endif
 
 /* ============================================================
  * 公共静态数据
@@ -626,6 +630,227 @@ int nl_http_stream_file_chunks(const char* path, size_t max_size,
     free(buf);
     fclose(f);
     return rc;
+}
+
+/* ============================================================
+ * 平台无关连接会话（core HTTP 协议状态机单一实现）
+ *
+ * 明文 socket 与 TLS 会话都经 nl_http_stream_t 接入：core 负责 HTTP/1.1、
+ * HTTP/2 与 WS 升级后的协议处理；netleaf_https 只用 tls2/3 提供 TLS 传输，
+ * 负责把 core 的 HTTP/WS 变成 HTTPS/WSS。
+ * ============================================================ */
+
+/* 不区分大小写子串查找（Connection 多值如 "keep-alive, Upgrade"） */
+static int nl_http_contains_ci(const char* s, const char* needle) {
+    if (!s || !needle) return 0;
+    size_t nl2 = strlen(needle);
+    for (; *s; s++) {
+        size_t i = 0;
+        for (; i < nl2; i++) {
+            char a = s[i], b = needle[i];
+            if (!a) return 0;
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (i == nl2) return 1;
+    }
+    return 0;
+}
+
+int nl_http_is_ws_upgrade(const nl_http_request_t* req) {
+    if (!req) return 0;
+    const char* up = nl_http_request_get_header(req, "Upgrade");
+    const char* ck = nl_http_request_get_header(req, "Connection");
+    const char* wk = nl_http_request_get_header(req, "Sec-WebSocket-Key");
+    if (!up || !ck || !wk || !wk[0]) return 0;
+    if (strcasecmp(up, "websocket") != 0) return 0;
+    return nl_http_contains_ci(ck, "upgrade");
+}
+
+int nl_http_run_h1_session(nl_http_stream_t* st, nl_http_handler handler,
+                           void* user_data, nl_http_ws_takeover_fn ws_takeover,
+                           void* ws_ud) {
+    if (!st || !st->recv || !st->send) return -1;
+
+    int keep_alive = 1;
+    while (keep_alive) {
+        size_t total = 0;
+        int bc = -1;
+        char* buffer = nl_http_read_request_full(st->recv, st->ctx,
+                                                 st->send, st->ctx,
+                                                 BUFFER_SIZE, NL_HTTP_MAX_REQUEST,
+                                                 &total, &bc);
+        if (!buffer || total == 0) { free(buffer); break; }
+
+        /* 非法请求（dup-CL 冲突 / chunked / 坏 CL 值）→ 400 关闭 */
+        if (bc < 0) {
+            static const char r400[] = "HTTP/1.1 400 Bad Request\r\n"
+                                       "Connection: close\r\nContent-Length: 0\r\n\r\n";
+            (void)st->send(st->ctx, r400, sizeof(r400) - 1);
+            free(buffer);
+            break;
+        }
+        /* 请求体超上限（64MiB）→ 413 关闭 */
+        if (bc == 0) {
+            static const char r413[] = "HTTP/1.1 413 Request Entity Too Large\r\n"
+                                       "Connection: close\r\nContent-Length: 0\r\n\r\n";
+            (void)st->send(st->ctx, r413, sizeof(r413) - 1);
+            free(buffer);
+            break;
+        }
+
+        nl_http_request_t* req = (nl_http_request_t*)malloc(sizeof(*req));
+        nl_http_response_t* resp = (nl_http_response_t*)malloc(sizeof(*resp));
+        if (!req || !resp) { free(req); free(resp); free(buffer); break; }
+        memset(resp, 0, sizeof(*resp));
+        resp->status = 200;
+        int parsed = 0;
+
+        int parse_rc = nl_http_parse_request(req, buffer, total);
+        if (parse_rc == 0) {
+            parsed = 1;
+            const char* conn_hdr = nl_http_request_get_header(req, "Connection");
+            if (conn_hdr && strcasecmp(conn_hdr, "close") == 0) keep_alive = 0;
+            if (req->version == NL_HTTP_VERSION_1_0) {
+                const char* ka = nl_http_request_get_header(req, "Keep-Alive");
+                if (!ka) keep_alive = 0;
+            }
+            /* 同端口 WS 升级：由接管钩子负责 101 + 帧会话（core WS 层） */
+            if (ws_takeover &&
+                ws_takeover(ws_ud, req, buffer, total, st)) {
+                if (req->body) free(req->body);
+                nl_http_headers_free(req->headers, req->header_count);
+                nl_http_headers_free(resp->headers, resp->header_count);
+                free(req);
+                free(resp);
+                free(buffer);
+                break;
+            }
+            if (handler) {
+                handler(req, resp, user_data);
+            } else {
+                nl_http_response_set_body(resp,
+                    "<html><body><h1>Hello, NetLeaf HTTP/1.1!</h1></body></html>", 53);
+            }
+        } else if (parse_rc == -2) {
+            keep_alive = 0;
+            resp->status = 431;
+            nl_http_response_set_header(resp, "Connection", "close");
+            nl_http_response_set_body(resp, "", 0);
+        } else if (parse_rc == -3) {
+            keep_alive = 0;
+            resp->status = 414;
+            nl_http_response_set_header(resp, "Connection", "close");
+            nl_http_response_set_body(resp, "", 0);
+        } else {
+            keep_alive = 0;
+            resp->status = 400;
+            nl_http_response_set_header(resp, "Connection", "close");
+            nl_http_response_set_body(resp, "", 0);
+        }
+
+        char* response_data = NULL;
+        size_t response_len = 0;
+        if (keep_alive && parsed)
+            nl_http_response_set_header(resp, "Connection", "keep-alive");
+        nl_http_generate_response_http1(resp, &response_data, &response_len);
+        if (response_data && response_len > 0)
+            (void)st->send(st->ctx, response_data, response_len);
+        free(response_data);
+
+        if (resp->file_path) {
+            nl_http_stream_file_chunks(resp->file_path, resp->file_size,
+                                       st->send, st->ctx);
+            free(resp->file_path);
+            resp->file_path = NULL;
+        }
+        if (resp->body) free(resp->body);
+        nl_http_headers_free(resp->headers, resp->header_count);
+        if (req->body) free(req->body);
+        nl_http_headers_free(req->headers, req->header_count);
+        free(req);
+        free(resp);
+        free(buffer);
+    }
+    return 0;
+}
+
+/* H2 写帧经 stream 发送（协议帧构造/状态机在 core，传输由 stream 提供） */
+static int nl_http_stream_h2_write(struct nl_http_io* io, nl_http_handle_t handle,
+                                   const uint8_t* data, size_t len) {
+    (void)handle;
+    nl_http_stream_t* st = (nl_http_stream_t*)io->user;
+    if (!st || !st->send) return -1;
+    return st->send(st->ctx, (const char*)data, len) == 0 ? (int)len : -1;
+}
+
+int nl_http_run_h2_session(nl_http_stream_t* st, nl_http_handler handler,
+                           void* user_data) {
+    if (!st || !st->recv || !st->send) return -1;
+
+    struct nl_http2_connection conn;
+    h2_connection_init(&conn, (nl_http_handle_t)0);
+    NL_HTTP_MUTEX_INIT(&conn.mutex);
+
+    struct nl_http_io io;
+    memset(&io, 0, sizeof(io));
+    io.write_h2_frame = nl_http_stream_h2_write;
+    io.user = st;
+
+    /* 累积缓冲：传输边界与 H2 帧边界无关，帧头与载荷可能被拆分到多次读 */
+    size_t cap = BUFFER_SIZE;
+    uint8_t* acc = (uint8_t*)malloc(cap);
+    if (!acc) {
+        NL_HTTP_MUTEX_DESTROY(&conn.mutex);
+        h2_connection_cleanup(&conn);
+        return -1;
+    }
+    size_t have = 0;
+    int preface_done = 0;
+
+    for (;;) {
+        if (have == cap) {
+            size_t ncap = cap * 2;
+            uint8_t* nacc = (uint8_t*)realloc(acc, ncap);
+            if (!nacc) break;
+            acc = nacc;
+            cap = ncap;
+        }
+        long n = st->recv(st->ctx, (char*)acc + have, cap - have);
+        if (n <= 0) break;
+        have += (size_t)n;
+
+        size_t offset = 0;
+        if (!preface_done) {
+            if (have < H2_PREFACE_LEN) continue;
+            if (memcmp(acc, h2_preface, H2_PREFACE_LEN) != 0) break;
+            preface_done = 1;
+            conn.preface_sent = 1;
+            h2_send_settings(&io, (nl_http_handle_t)0, &conn);
+            offset = H2_PREFACE_LEN;
+        }
+
+        while (offset + 9 <= have) {
+            struct nl_h2_frame_header header;
+            h2_frame_header_read(acc + offset, &header);
+            if (header.length > H2_MAX_FRAME_SIZE) { have = 0; goto done; }
+            if (offset + 9 + header.length > have) break;
+            h2_process_frame(&io, (nl_http_handle_t)0, &conn,
+                             acc + offset, 9 + header.length,
+                             handler, user_data);
+            offset += 9 + header.length;
+        }
+        if (offset > 0) {
+            memmove(acc, acc + offset, have - offset);
+            have -= offset;
+        }
+    }
+done:
+    free(acc);
+    NL_HTTP_MUTEX_DESTROY(&conn.mutex);
+    h2_connection_cleanup(&conn);
+    return 0;
 }
 
 /* ============================================================

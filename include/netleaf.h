@@ -13,10 +13,10 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.1-12/21-1b"
+#define NETLEAF_VERSION "3.1.2-12/23-1c"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
-#define NETLEAF_VERSION_PATCH 1
+#define NETLEAF_VERSION_PATCH 2
 
 // Network types
 typedef enum {

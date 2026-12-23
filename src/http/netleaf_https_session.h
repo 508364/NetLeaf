@@ -17,6 +17,11 @@ extern "C" {
  * 成功后底层 socket 被置为非阻塞，并返回会话句柄。 */
 NL_API void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn);
 
+/* 在已 accept 的 TCP 连接上完成服务端 TLS 握手；失败返回 NULL（不关闭 socket）。
+ * 供 core 的 WS 等协议经 https 扩展契约把明文连接升级为 TLS（WSS）。 */
+NL_API void* nlh_tls_conn_accept(int sock, const char* cert_file,
+                                 const char* key_file, const char** out_alpn);
+
 /* >0 字节数；0 暂时不可读/写（WANT_*）；<0 EOF/错误。 */
 NL_API int nlh_tls_conn_read(void* conn, void* buf, int len);
 NL_API int nlh_tls_conn_write(void* conn, const void* buf, int len);

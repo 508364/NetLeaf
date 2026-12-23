@@ -24,9 +24,13 @@
 #include <string.h>
 
 #include "netleaf_module.h"
-#include "netleaf.h"   /* nl_log / NL_LOG_WARN：握手失败记录到统一日志 */
 #include "netleaf_https_session.h"
 #include "netleaf_https_backend.h"
+
+/* 日志接口：与 netleaf_http_tls_common.inc.c 同款无属性声明（本目标定义
+ * NL_EXPORTS，不直接 include netleaf.h 以免 NL_API 展开为 dllexport）。 */
+void nl_log(int level, const char* format, ...);
+#define NL_HTTPS_LOG_WARN 2   /* 值同 nl_log_level_t 的 NL_LOG_WARN */
 
 #if defined(_WIN32)
     #include <winsock2.h>
@@ -161,7 +165,7 @@ void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn) {
         if (r == NL_HTTPS_TLS_WANT_READ)       wr = 0;
         else if (r == NL_HTTPS_TLS_WANT_WRITE) wr = 1;
         else {
-            nl_log(NL_LOG_WARN,
+            nl_log(NL_HTTPS_LOG_WARN,
                    "proxy: TLS client handshake failed rc=%d (host=%s)",
                    r, host && *host ? host : "?");
             NL_HTTPS_TLS_destroy(tls);
@@ -169,7 +173,7 @@ void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn) {
         }
         long long remain = deadline - nlh_now_ms();
         if (remain <= 0 || !nlh_wait_io(sock, wr, (int)remain)) {
-            nl_log(NL_LOG_WARN,
+            nl_log(NL_HTTPS_LOG_WARN,
                    "proxy: TLS client handshake timeout (%dms, host=%s)",
                    timeout_ms, host && *host ? host : "?");
             NL_HTTPS_TLS_destroy(tls);
@@ -188,6 +192,55 @@ void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn) {
     const char* proto = NL_HTTPS_TLS_get_alpn(tls);
     if (proto && *proto) {
         /* 只保留短协议名，避免未来协议串变长溢出 */
+        size_t n = strlen(proto);
+        if (n >= sizeof(conn->alpn)) n = sizeof(conn->alpn) - 1;
+        memcpy(conn->alpn, proto, n);
+        conn->alpn[n] = '\0';
+    }
+    if (out_alpn) *out_alpn = conn->alpn[0] ? conn->alpn : NULL;
+    return conn;
+}
+
+/* 服务端角色：在已 accept 的连接上完成 TLS 握手，返回同一 nlh_tls_conn
+ * 会话句柄（read/write/free 复用客户端实现）。供 core WS 经 https 扩展
+ * 把连接升级为 WSS（TLS 由 tls2/3 后端完成）。 */
+void* nlh_tls_conn_accept(int sock, const char* cert_file,
+                          const char* key_file, const char** out_alpn) {
+    if (out_alpn) *out_alpn = NULL;
+    if (sock <= 0 || !cert_file || !key_file || !NL_HTTPS_TLS_is_available())
+        return NULL;
+
+    int timeout_ms = nlh_env_int("NETLEAF_TLS_HANDSHAKE_TIMEOUT_MS", 10000, 100);
+    NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
+    if (!tls) return NULL;
+
+    NL_HTTPS_TLS_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.is_server = 1;
+    cfg.cert_file = cert_file;
+    cfg.key_file = key_file;
+    cfg.handshake_timeout_ms = timeout_ms;
+    if (NL_HTTPS_TLS_configure(tls, &cfg) != NL_HTTPS_TLS_OK) {
+        nl_log(NL_HTTPS_LOG_WARN, "https: server TLS configure failed");
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    int r = NL_HTTPS_TLS_handshake_ex(tls, sock, timeout_ms);
+    if (r != NL_HTTPS_TLS_OK) {
+        nl_log(NL_HTTPS_LOG_WARN, "https: server TLS handshake failed rc=%d", r);
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+
+    nlh_tls_conn* conn = (nlh_tls_conn*)calloc(1, sizeof(*conn));
+    if (!conn) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    conn->tls = tls;
+    conn->sock = sock;
+    const char* proto = NL_HTTPS_TLS_get_alpn(tls);
+    if (proto && *proto) {
         size_t n = strlen(proto);
         if (n >= sizeof(conn->alpn)) n = sizeof(conn->alpn) - 1;
         memcpy(conn->alpn, proto, n);

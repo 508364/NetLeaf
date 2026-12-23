@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/23-1c（2026-12-23）
+
+### HTTPS/WSS 职责修正：https 库回归 tls2/3 与 core HTTP/WS 之间的传输适配层
+
+- **职责边界修正**：core（`netleaf_http_common.c` + 平台 HTTP/WS 实现）只持有 HTTP/1.1、HTTP/2、WS 协议状态机与服务端生命周期；`netleaf_tls2`/`netleaf_tls3` 只提供 TLS 上下文与握手/加解密原语；`netleaf_https` 只做 TLS 传输适配，把 core HTTP 变成 HTTPS、把 core WS 变成 WSS，不再内含独立的 HTTP/WS 服务端协议实现。
+- **协议会话下沉 core**：新增 `nl_http_run_h1_session()` / `nl_http_run_h2_session()` / `nl_http_is_ws_upgrade()`（`src/http/netleaf_http_common.c`）与 `nl_ws_session_run()` / `nl_ws_session_send()`（`src/common/nl_ws_frame.c`，经 `NL_WS_API` 导出）。三平台 core HTTP 连接线程（`http_conn_thread`）与 https 扩展的 TLS 连接共用同一套协议循环；删除 https 目标在 `netleaf_http_tls_common.inc.c` 中重复的 H1/H2 会话与 `src/http/nl_http_tls_ws.c/.h`，并移除 https 对 `nl_ws_frame.c` 的重复编译。
+- **core HTTP 服务端可直接启用 HTTPS**：`nl_http_server` 结构统一到 `src/http/netleaf_http_internal.h`，新增 TLS 传输适配表（`nl_http_tls_ops_t`）与 `nl_http_server_attach_tls()` / `detach_tls()` / `set_ws_takeover()`；三平台 accept 线程按 TLS 握手协商的 ALPN 选择 core H2/H1 会话并支持同端口 WS 接管。`nl_http_server_enable_tls()` 恢复为真实可用接口（调用后 core HTTP 服务端即变 HTTPS，返回 0 成功），不再固定返回 `NL_HTTP_TLS_UNAVAILABLE`；`nlh_server_enable_tls` 同步恢复。
+- **`nlh_tls_server_*` 改为薄封装**：内部即 `nl_http_server_create` + `nl_http_server_enable_tls` + core WS 接管钩子；HTTPS/WSS 同端口复用 core HTTP 与 core WS 会话，不再维护独立 accept 循环与 HTTP/WS 解析。`nlh_tls_ws_send()` 转发 core `nl_ws_session_send()`。
+- **core WS 的 WSS 经 https 扩展桥接**：`src/common/nl_ws_tls.c` 不再自行 dlopen `netleaf_tls2/tls3`，改为经扩展系统查找 https 扩展导出的 `nlh_tls_conn_accept/read/write/free`（`netleaf_https_session.c` 新增服务端握手接口 `nlh_tls_conn_accept()`）。
+- **联动修复**：Linux/macOS 的 core HTTP 服务端与 WS 服务端 `stop()` 增加 `shutdown()` 唤醒阻塞 `accept`（仅 `close()` 不保证唤醒，曾导致 `nlh_tls_server_stop` 挂起），关闭后置 fd 无效避免 `destroy()` 重复关闭；macOS/Windows 的 H2 会话统一使用 core 累积拼帧逻辑。
+- **扩容迁移窗口可靠性**：scaler 在目标管道尚未就绪时也先唤醒源引擎；源 `pr_mig_src_flush` 在目标 `cap` 未发布（引擎尚在 init）时不再消费 `mig_to` 而是保留待重试，引擎主循环见 `mig_to>=0` 将 `epoll_wait`/`kevent` 超时降到 10ms 快速重试，避免高负载下活跃 TLS 隧道槽错过迁移窗口。
+- **回归测试**：`test_https_ws.c` 扩展为 34 项断言，新增 core `nl_http_server` + `nl_http_server_enable_tls` 直接 HTTPS、core `nl_ws_server_enable_tls` 经 https 扩展契约 WSS、core 明文 HTTP 路径用例。Linux glibc 与 musl 构建通过，`ctest` **17/17** 通过。
+- **版本号**：`3.1.2-12/23-1c`。
+
 ## v3.1.1-12/21-1b（2026-12-21）
 
 ### TLS 迁移端到端用例、公共层去重与错误日志增强

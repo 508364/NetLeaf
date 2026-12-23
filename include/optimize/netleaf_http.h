@@ -101,24 +101,27 @@ typedef struct nl_http_tls_client_cfg {
 } nl_http_tls_client_cfg_t;
 
 /**
- * 启动 HTTPS 服务端（在已有 nl_http_server_t 上附加 TLS 层）。
- * @deprecated 自 v3.1.0 起本接口不再工作：核心库 nl_http_server_t 的
- * accept 线程不感知 TLS（扩展与核心库的结构体布局不一致，历史实现会
- * 越界写）。服务端 TLS / HTTPS 2 请改用 nlh_tls_server_*（见下），
- * 本接口保留仅为维持符号兼容，固定返回 NL_HTTP_TLS_UNAVAILABLE。
- * @return 恒为 NL_HTTP_TLS_UNAVAILABLE。
+ * 给核心库 HTTP 服务端附加 TLS 层（在已有 nl_http_server_t 上启用 HTTPS）。
+ *
+ * 职责边界：HTTP/1.1 / HTTP/2 协议会话由 netleaf_core 承担；netleaf_https
+ * 扩展只作为 tls2/tls3 的适配层，把 TLS 传输挂到该服务端上。调用后服务端
+ * accept 的连接自动完成服务端 TLS 握手并复用 core 的 HTTP 会话循环。
+ * 须在 nl_http_server_start() 之前调用；开启 HTTP/2 时按 ALPN 协商结果
+ * 自动选择 HTTP/2 或 HTTP/1.1。
+ * @return 0 = 成功；NL_HTTP_TLS_UNAVAILABLE = TLS 后端不可用；其他负数 = 参数/内存错误。
  */
-NL_API NL_HTTP_DEPRECATED int nl_http_server_enable_tls(nl_http_server_t* server,
+NL_API int nl_http_server_enable_tls(nl_http_server_t* server,
                                      const nl_http_tls_server_cfg_t* cfg);
 
 /* ============================================================
  * TLS 服务端（HTTPS / HTTPS-2，由 netleaf_https 扩展导出）
  *
- * 独立于核心库 nl_http_server_t 的完整 TLS 服务端：
- *  - accept 后对每个连接执行 TLS 握手；
- *  - 通过 ALPN 协商协议：开启 HTTP/2（默认）时提供 "h2" 与
- *    "http/1.1"，协商结果为 h2 的连接走 HTTP/2 帧循环（TLS 收发），
- *    否则走 HTTP/1.1（TLS 收发）；
+ * 核心库 HTTP 服务端 + TLS 传输适配的便捷封装（netleaf_https 仅做
+ * tls2/tls3 适配，HTTP/1.1、HTTP/2 与 WS 协议逻辑都在 netleaf_core）：
+ *  - 底层即 nl_http_server_create + nl_http_server_enable_tls；
+ *  - 通过 ALPN 协商协议：开启 HTTP/2（默认）时提供 "h2" 与 "http/1.1"，
+ *    协商为 h2 走 core HTTP/2 会话，否则走 core HTTP/1.1 会话；
+ *  - 可注册同端口 WS 回调（set_ws_handler），WSS 帧会话复用 core WS；
  *  - 需链接 netleaf_https（NL_HTTPS_ENABLE 构建），否则符号缺失。
  * ============================================================ */
 typedef struct nlh_tls_server nlh_tls_server_t;
@@ -321,10 +324,8 @@ NL_API void nlh_resp_body(nl_http_response_t* resp, const char* body, size_t len
 NL_API void nlh_resp_file(nl_http_response_t* resp, const char* path, size_t size);
 
 #ifdef NL_HTTPS_ENABLE
-/** @deprecated 自 v3.1.0 起本短名同长名一样是固定返回 NL_HTTP_TLS_UNAVAILABLE
- * 的桩（历史实现向核心库结构体越界写 TLS 字段），调用时会在日志输出错误提示。
- * 服务端 TLS / HTTPS 2 请改用 nlh_tls_server_*。保留仅为维持符号兼容。 */
-NL_API NL_HTTP_DEPRECATED int nlh_server_enable_tls(nl_http_server_t* server,
+/** 短名同 nl_http_server_enable_tls：给 core HTTP 服务端附加 TLS（HTTPS）。 */
+NL_API int nlh_server_enable_tls(nl_http_server_t* server,
                                  const nl_http_tls_server_cfg_t* cfg);
 /**
  * 创建 HTTP/1.1 客户端连接。
