@@ -2,6 +2,15 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### 非阻塞 TLS 传输适配与 HTTPS/WSS 事件路径（Linux，可选开启）
+
+- **非阻塞 TLS 操作表**（`src/http/netleaf_http_internal.h`）：`nl_http_tls_ops_t` 追加可选的非阻塞回调 `start_nb` / `handshake_nb` / `alpn_nb` / `recv_nb` / `send_nb` / `close_nb`，并定义 `NL_HTTP_TLS_WANT_READ/WRITE` 返回码（与 tls2/tls3 的 `WANT_*` 对齐）。未提供这些回调的操作表（如 macOS/Windows 当前实现）不受影响，仍走每连接线程路径。
+- **https 扩展的非阻塞实现**（`src/http/netleaf_http_tls_common.inc.c`）：新增 `nlh_tls_nb_*` 包装 tls2/tls3 的非阻塞模式（`set_nonblocking(1)` + `handshake_ex(...,0)` 增量推进，`recv/send` 返回 `WANT_READ/WANT_WRITE`），并填入 `g_nlh_tls_ops`；`src/http/nl_http_tls_backend.h` 补齐 `NL_HTTPS_TLS_set_nonblocking` / `WANT_READ` / `WANT_WRITE` 别名。
+- **Linux HTTPS/WSS 事件路径**（`src/linux/optimize/netleaf_http_linux.c`）：当 TLS 操作表提供非阻塞回调**且**设置环境变量 `NETLEAF_HTTP_EVENT_TLS=1` 时，监听 fd 与 TLS 连接注册到 reactor：accept 后 `start_nb` 建会话，事件回调推进 `handshake_nb` 并按 `WANT_READ/WANT_WRITE` 切换读写关注，握手完成后按 ALPN 选 H1 或 H2 增量状态机，数据收发经 `recv_nb/send_nb`，关闭调用 `close_nb`，全部在 owner 线程完成。
+- **为什么默认关闭**：事件路径下同步 handler 在 owner 线程执行，长时间阻塞的 handler 会阻塞该监听上其余连接。现有 `TlsMigrationTest` 的慢响应上游依赖每连接线程的并发 handler 语义，默认开启会导致其迁移窗口错过，因此 TLS 事件路径设为 opt-in；默认仍走原每连接线程路径，行为不变。
+- **回归测试**：`HttpsWsTest` 在进程内显式开启 `NETLEAF_HTTP_EVENT_TLS`，验证 HTTPS（含 H2）与 WSS/101 在事件 TLS 路径下通过（33 项断言）；`TlsMigrationTest` 在默认路径下 13 项断言恢复通过；Linux glibc 与 musl `ctest` **19/19** 通过。
+- **关闭顺序修正**：事件连接在 `ev_conn_close` 中先释放 H1/H2 状态机（WS `on_close` 在此触发）再销毁 TLS 会话并关闭 fd，保证对端收到回帧/close_notify/EOF 时 `on_close` 已经执行；同时 `HttpsWsTest` 的 CLOSE 断言改为轮询等待计数器到位。修复了 musl 下偶发的 `on_close 恰好 1 次` 失败。
+
 ### Linux 明文 h2c 与增量 HTTP/2 连接状态机事件驱动
 
 - **增量 H2 连接状态机**（`src/http/netleaf_http_common.c`，接口见 `netleaf_http_internal.h`）：新增 `nl_http_h2_conn_*`，把阻塞版 `nl_http_run_h2_session` 的「recv 等数据 + write_h2_frame 同步写完整帧」改为「调用方 feed 已收字节 + 从输出缓冲取走待发帧」。协议仍复用 `h2_connection_init` / `h2_process_frame` / `h2_connection_cleanup`，支持 preface 检测与初始 SETTINGS 发送、帧头/载荷拆包累积（帧上限 16384+9，跨多次 feed 的残帧保留）、RFC 8441 Extended CONNECT 与 H2 WebSocket 增量 `nl_ws_session_feed`，逐流发送队列与窗口流控沿用原有实现；输出队列上限 16MB 作背压保护。

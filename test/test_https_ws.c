@@ -142,6 +142,12 @@ static int read_until(nl_http_client_t* c, char* buf, int cap,
 }
 
 int main(void) {
+    /* 本进程显式启用非阻塞 TLS 事件路径，验证 HTTPS/WSS 服务端在该路径下的行为 */
+#ifdef _WIN32
+    _putenv_s("NETLEAF_HTTP_EVENT_TLS", "1");
+#else
+    setenv("NETLEAF_HTTP_EVENT_TLS", "1", 0);
+#endif
     /* 固定端口无回退：被占用即起服失败。本测试与 test_linkagg_pull（原同用
      * 18991，已改 18960）错开；若仍被外部进程占用则顺延 5 个端口重试。 */
     int base_port = 18991;
@@ -225,6 +231,9 @@ int main(void) {
                clen > 0 && nlh_client_write(c1, frame, (size_t)clen) == 0);
         (void)nlh_client_read(c1, buf, sizeof(buf) - 1);   /* 可能收到回帧或 EOF */
         (void)nlh_client_read(c1, buf, sizeof(buf) - 1);   /* 再读确认断开 */
+        /* on_close 由服务端事件线程在连接关闭时触发：轮询等待计数到位，
+         * 不依赖两次 read 的副作用计时，消除断言与事件线程的竞争。 */
+        for (int i = 0; i < 200 && g_close_count == 0; i++) msleep(10);
         expect("on_close 恰好 1 次", g_close_count == 1);
         nlh_client_close(c1);
     }

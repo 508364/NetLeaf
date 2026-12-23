@@ -338,12 +338,120 @@ static void nlh_tls_server_close(void* conn) {
     if (conn) NL_HTTPS_TLS_destroy((NL_HTTPS_TLS_CTX*)conn);
 }
 
+/* ------------------------------------------------------------------
+ * 非阻塞 TLS 传输适配（事件驱动服务端使用）
+ * 会话对象包一层：记住 accept 时的 socket，供 handshake_ex 的增量调用。
+ * ------------------------------------------------------------------ */
+typedef struct nlh_tls_nb_conn {
+    NL_HTTPS_TLS_CTX* tls;
+    NL_HTTPS_SOCK sock;
+} nlh_tls_nb_conn_t;
+
+static int nlh_tls_nb_start(void* ctx, intptr_t fd, int enable_h2, void** out_conn) {
+    if (!out_conn) return -1;
+    *out_conn = NULL;
+    nlh_tls_server_ctx_t* c = (nlh_tls_server_ctx_t*)ctx;
+    if (!c) return -1;
+    NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
+    if (!tls) return -1;
+
+    NL_HTTPS_TLS_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cert_file = c->cert_file;
+    cfg.key_file  = c->key_file;
+    cfg.key_pass  = c->key_pass;
+    cfg.is_server = 1;
+    cfg.client_auth = c->client_auth;
+    cfg.handshake_timeout_ms = 10000;
+    static const char* const alpn_full[] = { "h2", "http/1.1", NULL };
+    static const char* const alpn_h1[]   = { "http/1.1", NULL };
+    cfg.alpn = enable_h2 ? alpn_full : alpn_h1;
+
+    if (NL_HTTPS_TLS_configure(tls, &cfg) != NL_HTTPS_TLS_OK ||
+        NL_HTTPS_TLS_set_nonblocking(tls, 1) != NL_HTTPS_TLS_OK) {
+        NL_HTTPS_TLS_destroy(tls);
+        return -1;
+    }
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)calloc(1, sizeof(*conn));
+    if (!conn) {
+        NL_HTTPS_TLS_destroy(tls);
+        return -1;
+    }
+    conn->tls = tls;
+    conn->sock = (NL_HTTPS_SOCK)fd;
+    *out_conn = conn;
+    return 0;
+}
+
+static int nlh_tls_nb_handshake(void* conn_) {
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)conn_;
+    if (!conn || !conn->tls) return -1;
+    int r = NL_HTTPS_TLS_handshake_ex(conn->tls, NL_HTTPS_TO_INT(conn->sock), 0);
+    if (r == NL_HTTPS_TLS_OK) return 0;
+    if (r == NL_HTTPS_TLS_WANT_READ) return NL_HTTP_TLS_WANT_READ;
+    if (r == NL_HTTPS_TLS_WANT_WRITE) return NL_HTTP_TLS_WANT_WRITE;
+    return -1;
+}
+
+static const char* nlh_tls_nb_alpn(void* conn_) {
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)conn_;
+    if (!conn || !conn->tls) return NULL;
+    return NL_HTTPS_TLS_get_alpn(conn->tls);
+}
+
+static long nlh_tls_nb_recv(void* conn_, char* buf, size_t len, int* out_want) {
+    if (out_want) *out_want = 0;
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)conn_;
+    if (!conn || !conn->tls || !buf || len == 0) return -1;
+    int r = NL_HTTPS_TLS_recv(conn->tls, buf, len);
+    if (r > 0) return r;
+    if (r == NL_HTTPS_TLS_WANT_READ) {
+        if (out_want) *out_want = NL_HTTP_TLS_WANT_READ;
+        return 0;
+    }
+    if (r == NL_HTTPS_TLS_WANT_WRITE) {
+        if (out_want) *out_want = NL_HTTP_TLS_WANT_WRITE;
+        return 0;
+    }
+    return r == 0 ? 0 : -1;   /* 0 = 对端关闭；其它负值按传输错误 */
+}
+
+static long nlh_tls_nb_send(void* conn_, const char* data, size_t len, int* out_want) {
+    if (out_want) *out_want = 0;
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)conn_;
+    if (!conn || !conn->tls || !data || len == 0) return -1;
+    int r = NL_HTTPS_TLS_send(conn->tls, data, len);
+    if (r > 0) return r;
+    if (r == NL_HTTPS_TLS_WANT_READ) {
+        if (out_want) *out_want = NL_HTTP_TLS_WANT_READ;
+        return 0;
+    }
+    if (r == NL_HTTPS_TLS_WANT_WRITE) {
+        if (out_want) *out_want = NL_HTTP_TLS_WANT_WRITE;
+        return 0;
+    }
+    return -1;
+}
+
+static void nlh_tls_nb_close(void* conn_) {
+    nlh_tls_nb_conn_t* conn = (nlh_tls_nb_conn_t*)conn_;
+    if (!conn) return;
+    if (conn->tls) NL_HTTPS_TLS_destroy(conn->tls);
+    free(conn);
+}
+
 static const nl_http_tls_ops_t g_nlh_tls_ops = {
     nlh_tls_server_accept,
     nlh_tls_server_recv,
     nlh_tls_server_send,
     nlh_tls_server_close,
-    nlh_tls_server_ctx_free
+    nlh_tls_server_ctx_free,
+    nlh_tls_nb_start,
+    nlh_tls_nb_handshake,
+    nlh_tls_nb_alpn,
+    nlh_tls_nb_recv,
+    nlh_tls_nb_send,
+    nlh_tls_nb_close
 };
 
 /* 给 core HTTP 服务端挂上 TLS 传输：之后该服务端 accept 的连接自动走 TLS，

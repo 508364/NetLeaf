@@ -230,11 +230,13 @@ static void* http2_server_thread(void* arg) {
  * ============================================================ */
 
 /* ============================================================
- * 事件驱动传输（仅明文 HTTP/1.1 与同端口 H1 WebSocket）
+ * 事件驱动传输（明文 HTTP/1.1、h2c 与支持非阻塞传输的 TLS）
  *
  * 监听 fd 与每个连接都注册到 reactor：accept、读写与协议推进都在
  * owner 线程的 reactor 回调中完成，不再为每个连接创建线程。
- * TLS（netleaf_https）与 h2c（enable_http2）仍走每连接线程路径。
+ * 明文按 enable_http2 选 H1/H2 增量状态机；TLS 在 tls_ops 提供
+ * start_nb/handshake_nb/recv_nb/send_nb 时也走本路径（握手完成后
+ * 按 ALPN 选 H1/H2），否则回退到每连接线程的阻塞路径。
  * ============================================================ */
 typedef struct nl_http_server_ev nl_http_server_ev_t;
 
@@ -244,6 +246,8 @@ typedef struct http_ev_conn {
     int is_h2;
     nl_http_h1_conn_t* h1;
     nl_http_h2_conn_t* h2;
+    void* tls_conn;        /* 非阻塞 TLS 会话（NULL = 明文） */
+    int tls_handshaked;
     struct http_ev_conn* next;
 } http_ev_conn_t;
 
@@ -261,8 +265,18 @@ static void ev_conn_close(nl_http_server_ev_t* ev, http_ev_conn_t* c) {
         while (*pp && *pp != c) pp = &(*pp)->next;
         if (*pp) *pp = c->next;
     }
+    /* 先释放协议状态机（其中 WS on_close 在此触发），再销毁 TLS 会话与
+     * 底层 socket：保证客户端收到回帧 / close_notify / EOF 时 on_close
+     * 必已执行，消除回调计数与对端观察之间的竞争。 */
     if (c->h1) nl_http_h1_conn_free(c->h1);
     if (c->h2) nl_http_h2_conn_free(c->h2);
+    if (c->tls_conn && ev && ev->server->tls_ops) {
+        if (ev->server->tls_ops->close_nb)
+            ev->server->tls_ops->close_nb(c->tls_conn);
+        else if (ev->server->tls_ops->close)
+            ev->server->tls_ops->close(c->tls_conn);
+        c->tls_conn = NULL;
+    }
     if (c->fd >= 0) close(c->fd);
     free(c);
 }
@@ -292,15 +306,81 @@ static int ev_conn_should_close(http_ev_conn_t* c) {
                     : nl_http_h1_conn_should_close(c->h1);
 }
 
+/* 按监听配置 / ALPN 结果为连接建立 H1 或 H2 增量状态机 */
+static int ev_conn_init_state(http_ev_conn_t* c, int is_h2) {
+    nl_http_server_t* server = c->ev->server;
+    if (is_h2) {
+        if (nl_http_h2_conn_init(&c->h2, server->handler, server->user_data,
+                                 server->ws_on_message, server->ws_on_close,
+                                 server->ws_user_data) != 0)
+            return -1;
+        c->is_h2 = 1;
+    } else {
+        if (nl_http_h1_conn_init(&c->h1, server->handler, server->user_data,
+                                 server->ws_on_message, server->ws_on_close,
+                                 server->ws_user_data) != 0)
+            return -1;
+        c->is_h2 = 0;
+    }
+    return 0;
+}
+
 static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
                           uint32_t events) {
     http_ev_conn_t* c = (http_ev_conn_t*)ud;
     nl_http_server_ev_t* ev = c->ev;
+    nl_http_server_t* server = ev->server;
+    const nl_http_tls_ops_t* tls = server->tls_ops;
     int peer_eof = 0;
+    int want_write = 0;
+    int want_read = 0;
+
+    /* TLS 握手阶段：推进 handshake，按 WANT 挂读写关注；完成后按 ALPN 建状态机 */
+    if (c->tls_conn && !c->tls_handshaked) {
+        int hrc = tls->handshake_nb(c->tls_conn);
+        if (hrc == NL_HTTP_TLS_WANT_READ) {
+            (void)nl_reactor_mod(r, fd, NL_REACTOR_READ);
+            return;
+        }
+        if (hrc == NL_HTTP_TLS_WANT_WRITE) {
+            (void)nl_reactor_mod(r, fd, NL_REACTOR_WRITE);
+            return;
+        }
+        if (hrc != 0) { ev_conn_close(ev, c); return; }
+        c->tls_handshaked = 1;
+        int is_h2 = server->enable_http2;
+        if (is_h2 && tls->alpn_nb) {
+            const char* alpn = tls->alpn_nb(c->tls_conn);
+            is_h2 = (alpn && strcmp(alpn, "h2") == 0);
+        }
+        if (ev_conn_init_state(c, is_h2) != 0) {
+            ev_conn_close(ev, c);
+            return;
+        }
+        events = NL_REACTOR_READ;
+    }
 
     if (events & (NL_REACTOR_READ | NL_REACTOR_ERROR)) {
         char buf[16384];
         for (;;) {
+            if (c->tls_conn) {
+                int want = 0;
+                long n = tls->recv_nb(c->tls_conn, buf, sizeof(buf), &want);
+                if (n > 0) {
+                    int frc = ev_conn_feed(c, buf, (size_t)n);
+                    if (frc < 0) { ev_conn_close(ev, c); return; }
+                    if (frc == 1) break;
+                } else if (n == 0) {
+                    if (want == NL_HTTP_TLS_WANT_READ) break;
+                    if (want == NL_HTTP_TLS_WANT_WRITE) { want_write = 1; break; }
+                    peer_eof = 1;
+                    break;
+                } else {
+                    peer_eof = 1;   /* 读错误/EOF：冲刷完输出后关闭 */
+                    break;
+                }
+                continue;
+            }
             ssize_t n = read((int)fd, buf, sizeof(buf));
             if (n > 0) {
                 int frc = ev_conn_feed(c, buf, (size_t)n);
@@ -324,6 +404,21 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
             size_t len = 0;
             const char* p = ev_conn_output(c, &len);
             if (!p || len == 0) break;
+            if (c->tls_conn) {
+                int want = 0;
+                long w = tls->send_nb(c->tls_conn, p, len, &want);
+                if (w > 0) {
+                    ev_conn_consume(c, (size_t)w);
+                    continue;
+                }
+                if (w == 0) {
+                    if (want == NL_HTTP_TLS_WANT_WRITE) want_write = 1;
+                    else if (want == NL_HTTP_TLS_WANT_READ) want_read = 1;
+                    break;
+                }
+                ev_conn_close(ev, c);
+                return;
+            }
             ssize_t w = send((int)fd, p, len, MSG_NOSIGNAL);
             if (w > 0) {
                 ev_conn_consume(c, (size_t)w);
@@ -341,9 +436,13 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
     if (closing && !pending) { ev_conn_close(ev, c); return; }
 
     uint32_t mask;
-    if (closing) mask = NL_REACTOR_WRITE;
-    else if (pending) mask = NL_REACTOR_READ | NL_REACTOR_WRITE;
-    else mask = NL_REACTOR_READ;
+    if (closing) {
+        mask = NL_REACTOR_WRITE;
+    } else {
+        mask = NL_REACTOR_READ;
+        if (!want_read && (pending || want_write))
+            mask |= NL_REACTOR_WRITE;
+    }
     if (nl_reactor_mod(r, fd, mask) != NL_REACTOR_OK) ev_conn_close(ev, c);
 }
 
@@ -369,38 +468,31 @@ static void ev_accept_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
             int nd = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
-        int is_h2 = server->enable_http2;
-        nl_http_h1_conn_t* h1 = NULL;
-        nl_http_h2_conn_t* h2 = NULL;
-        int init_rc = is_h2
-            ? nl_http_h2_conn_init(&h2, server->handler, server->user_data,
-                                   server->ws_on_message, server->ws_on_close,
-                                   server->ws_user_data)
-            : nl_http_h1_conn_init(&h1, server->handler, server->user_data,
-                                   server->ws_on_message, server->ws_on_close,
-                                   server->ws_user_data);
-        if (init_rc != 0) {
-            close(cfd);
-            continue;
-        }
         http_ev_conn_t* c = (http_ev_conn_t*)calloc(1, sizeof(*c));
         if (!c) {
-            if (h1) nl_http_h1_conn_free(h1);
-            if (h2) nl_http_h2_conn_free(h2);
             close(cfd);
             continue;
         }
         c->ev = ev;
         c->fd = cfd;
-        c->is_h2 = is_h2;
-        c->h1 = h1;
-        c->h2 = h2;
+        if (server->tls_ops) {
+            void* tconn = NULL;
+            if (server->tls_ops->start_nb(server->tls_ctx,
+                                          (intptr_t)cfd, server->enable_http2,
+                                          &tconn) != 0 || !tconn) {
+                free(c);
+                close(cfd);
+                continue;
+            }
+            c->tls_conn = tconn;
+        } else if (ev_conn_init_state(c, server->enable_http2) != 0) {
+            free(c);
+            close(cfd);
+            continue;
+        }
         if (nl_reactor_add(ev->r, (nl_reactor_fd_t)cfd, NL_REACTOR_READ,
                            ev_conn_io_cb, c) != NL_REACTOR_OK) {
-            if (h1) nl_http_h1_conn_free(h1);
-            if (h2) nl_http_h2_conn_free(h2);
-            close(cfd);
-            free(c);
+            ev_conn_close(ev, c);
             continue;
         }
         c->next = ev->conns;
@@ -463,9 +555,20 @@ void nl_http_server_destroy(nl_http_server_t* server) {
     free(server);
 }
 
+/* TLS 事件路径为 opt-in：默认仍走每连接线程路径，保持同步 handler 的
+ * 阻塞语义兼容；设置 NETLEAF_HTTP_EVENT_TLS=1 后 TLS 服务端也走 reactor。
+ * 注意事件路径下 handler 在 owner 线程执行，慢 handler 会阻塞其他连接。 */
+static int ev_tls_enabled(void) {
+    const char* v = getenv("NETLEAF_HTTP_EVENT_TLS");
+    return v && v[0] && v[0] != '0';
+}
+
 int nl_http_server_start(nl_http_server_t* server) {
     if (!server || server->running) return -1;
-    if (!server->tls_ops && server->fd >= 0) {
+    int can_event = !server->tls_ops ||
+                    (server->tls_ops->start_nb && server->tls_ops->handshake_nb &&
+                     ev_tls_enabled());
+    if (can_event && server->fd >= 0) {
         nl_http_server_ev_t* ev =
             (nl_http_server_ev_t*)calloc(1, sizeof(*ev));
         if (!ev) return -1;

@@ -23,6 +23,9 @@
 #define NL_HTTPS_TLS_recv      nl_tls3_recv
 #define NL_HTTPS_TLS_is_available nl_tls3_is_available
 #define NL_HTTPS_TLS_get_alpn  nl_tls3_get_alpn
+#define NL_HTTPS_TLS_set_nonblocking nl_tls3_set_nonblocking
+#define NL_HTTPS_TLS_WANT_READ  NL_TLS3_WANT_READ
+#define NL_HTTPS_TLS_WANT_WRITE NL_TLS3_WANT_WRITE
 #else
 #define NL_HTTPS_TLS_CTX       nl_tls2_ctx_t
 #define NL_HTTPS_TLS_CONFIG    nl_tls2_config_t
@@ -36,6 +39,9 @@
 #define NL_HTTPS_TLS_recv      nl_tls2_recv
 #define NL_HTTPS_TLS_is_available nl_tls2_is_available
 #define NL_HTTPS_TLS_get_alpn  nl_tls2_get_alpn
+#define NL_HTTPS_TLS_set_nonblocking nl_tls2_set_nonblocking
+#define NL_HTTPS_TLS_WANT_READ  NL_TLS2_WANT_READ
+#define NL_HTTPS_TLS_WANT_WRITE NL_TLS2_WANT_WRITE
 #endif
 
 #endif /* NL_HTTP_TLS_BACKEND_H */

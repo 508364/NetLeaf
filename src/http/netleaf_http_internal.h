@@ -276,6 +276,8 @@ typedef void (*nl_http_ws_on_close_fn)(void* conn, void* user_data);
 
 /* TLS 传输适配表：netleaf_https 扩展实现（tls2/3）。core HTTP 服务端
  * 只通过该表把 accept 后的连接包成 TLS 会话并复用同一套会话循环。 */
+#define NL_HTTP_TLS_WANT_READ  (-20)   /* 与非阻塞 TLS 后端返回值对齐 */
+#define NL_HTTP_TLS_WANT_WRITE (-21)
 typedef struct nl_http_tls_ops {
     /* 在已 accept 的 fd 上完成服务端 TLS 握手；enable_h2 决定 ALPN 列表。
      * 成功返回 TLS 会话句柄并回填协商 ALPN（可 NULL），失败返回 NULL。 */
@@ -284,6 +286,19 @@ typedef struct nl_http_tls_ops {
     int   (*send)(void* conn, const char* data, size_t len);
     void  (*close)(void* conn);     /* 销毁 TLS 会话（不关底层 socket） */
     void  (*ctx_free)(void* ctx);   /* 释放 attach 的配置上下文 */
+
+    /* 可选非阻塞 TLS 传输（NULL = 只能走阻塞的每连接线程路径）。
+     * start_nb/handshake_nb: 0 完成；NL_HTTP_TLS_WANT_* 表示需等待；
+     *                          其它 <0 失败。
+     * recv_nb: >0 字节数；0 且 *out_want 为 WANT_* 需等待；
+     *          0 且 want==0 表示对端关闭；<0 失败。
+     * send_nb: >0 写出字节数；0 且 *out_want 为 WANT_* 需等待；<0 失败。 */
+    int         (*start_nb)(void* ctx, intptr_t fd, int enable_h2, void** out_conn);
+    int         (*handshake_nb)(void* conn);
+    const char* (*alpn_nb)(void* conn);
+    long        (*recv_nb)(void* conn, char* buf, size_t len, int* out_want);
+    long        (*send_nb)(void* conn, const char* data, size_t len, int* out_want);
+    void        (*close_nb)(void* conn);
 } nl_http_tls_ops_t;
 
 /* H1 服务端（三平台布局一致，统一在内部头定义，供 TLS 传输挂钩与
