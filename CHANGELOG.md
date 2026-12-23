@@ -2,6 +2,14 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### TLS 迁移端到端用例、公共层去重与错误日志增强
+
+- **TLS 迁移端到端测试**：新增 `test/test_tls_migration.c`（`TlsMigrationTest`，Linux/macOS + HTTPS 构建启用）。构造慢响应 HTTPS 上游（1.2s）让两个 TLS 隧道槽保持活跃，待上游命中确认槽位进入 `PR_ST_TLS` 且过伸缩冷却后触发 auto 扩容，断言迁移期间两个客户端仍收到完整响应、日志出现 TLS 槽迁移与迁移完成。`ctest` 由 16 项增至 **17 项**。
+- **偶发 TLS 握手失败修复**：`nlh_tls_conn_wrap()` 非阻塞握手原实现每步只等 50ms（200 步硬上限），对端并发加载证书或稍慢即误判失败，导致 HTTPS 上游偶发 502；改为按剩余总超时（默认 10s）等待并补充失败/超时日志。并发首次探测 TLS 扩展契约时对 `g_tls_api` 的读写加自旋锁，消除半初始化函数表导致的随机 502。
+- **去重提公共层**：TLS/H2 隧道所有权句柄状态机（create/destroy/finish/redirect/rebind/orphan）由 Linux/macOS 各写一份收敛到 `src/common/nl_px_tls_owner.{h,c}`（平台只提供槽位完成标记、唤醒 fd、线程计数回调）；`pr_connect_direct` 收敛为 `nl_px_connect_timeout()`、ring 容量公式收敛为 `nl_px_ring_capacity_from_cpus()`、三平台访问日志槽位辅助收敛为 `nl_px_acc_slot_begin/status/take()`（均位于 `nl_proxy_core.{h,c}`）。
+- **错误日志增强**：公共层 HTTPS 隧道（初始写/双向转发/select/recv/握手超时）、H2 桥接与上游 H2（参数/分配/线程创建/握手前校验/上游失败 502）、WSS TLS 后端加载与握手、本地文件路由打开/尺寸/分配失败；平台层 TLS/H2 隧道启动拒绝、参数与 owner 分配失败、线程创建失败；迁移导出/导入 TLS 槽与完成唤醒管道写失败均输出 WARN/ERROR 日志（含引擎/槽位/fd 等标识），不再静默失败。
+- **验证**：Linux glibc 与 musl 构建通过，`ctest` **17/17** 通过（含新增 `TlsMigrationTest` 连续多次通过）；`git diff --check` 通过；macOS 无本机工具链未实机编译。
+
 ### 线程模式迁移支持 TLS/H2 隧道连接
 
 - **TLS 迁移句柄**：Web 引擎 `nl_web_engine_t`/`nl_web_macos_engine_t` 新增 `pr_tls_hdl`（TLS/H2 隧道所有权句柄数组）与 `pr_tls_owner_t`。隧道线程结束经 `pr_tls_thread_finish()` 把完成标记与唤醒投递到“当前所属引擎槽位”，而非写死源引擎；使 TLS/H2 隧道槽可以在引擎线程间迁移而不中断会话。

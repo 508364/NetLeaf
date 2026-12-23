@@ -23,6 +23,7 @@
 /* nl_util.h 先行：其 NL_API 宏与 netleaf_module.h / netleaf_tls*.h 展开
  * 一致（同为 NL_EXPORTS 条件），后续头的 #ifndef NL_API 会跳过重复定义。 */
 #include "nl_util.h"
+#include "netleaf.h"     /* nl_log：后端加载/握手失败记录 */
 #include "netleaf_tls3.h"
 #include "netleaf_tls2.h"
 
@@ -179,6 +180,9 @@ static void ws_tls_do_load(void) {
             ws_close_lib(h);   /* 库在但符号不齐（版本过旧）：回退下一后端 */
         }
     }
+    if (!g_be_ok)
+        nl_log(NL_LOG_WARN,
+               "wss: TLS backend unavailable (netleaf_tls3/netleaf_tls2 not loadable)");
 }
 
 int nl_ws_tls_load(void) {
@@ -198,10 +202,17 @@ nl_ws_tls_conn_t* nl_ws_tls_accept(uintptr_t sock,
     int rc;
     nl_ws_tls_conn_t* conn;
 
-    if (!g_be_ok || !cert_file || !key_file) return NULL;
+    if (!g_be_ok || !cert_file || !key_file) {
+        nl_log(NL_LOG_WARN, "wss: TLS accept rejected (backend=%d cert=%d key=%d)",
+               g_be_ok ? 1 : 0, cert_file ? 1 : 0, key_file ? 1 : 0);
+        return NULL;
+    }
 
     ctx = g_be.create();
-    if (!ctx) return NULL;
+    if (!ctx) {
+        nl_log(NL_LOG_ERROR, "wss: TLS context allocation failed");
+        return NULL;
+    }
 
     /* 第205轮 WSS：服务端角色；cert/key 为调用方传入的 PEM 路径（不硬编码） */
     if (g_be.is_tls3) {
@@ -222,18 +233,22 @@ nl_ws_tls_conn_t* nl_ws_tls_accept(uintptr_t sock,
         rc = g_be.configure(ctx, &cfg);
     }
     if (rc != 0) {                      /* NL_TLS3_OK / NL_TLS2_OK 均为 0 */
+        nl_log(NL_LOG_ERROR, "wss: TLS configure failed rc=%d", rc);
         g_be.destroy(ctx);
         return NULL;
     }
 
     /* 阻塞式 TLS 握手：与现有 ws 客户端线程（accept 后单线程处理）一致 */
-    if (g_be.handshake(ctx, (int)sock, NL_WS_TLS_HS_TIMEOUT_MS) != 0) {
+    rc = g_be.handshake(ctx, (int)sock, NL_WS_TLS_HS_TIMEOUT_MS);
+    if (rc != 0) {
+        nl_log(NL_LOG_WARN, "wss: TLS handshake failed rc=%d", rc);
         g_be.destroy(ctx);
         return NULL;
     }
 
     conn = (nl_ws_tls_conn_t*)malloc(sizeof(*conn));
     if (!conn) {
+        nl_log(NL_LOG_ERROR, "wss: TLS connection allocation failed");
         g_be.destroy(ctx);
         return NULL;
     }

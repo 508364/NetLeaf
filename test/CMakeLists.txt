@@ -184,6 +184,19 @@ if(NL_TEST_HAVE_HTTPS)
         NL_HTTPS_ENABLE
         NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
     add_test(NAME HttpsWsTest COMMAND test_https_ws)
+
+    # TLS 隧道线程间迁移端到端测试（auto 扩容窗口；Windows IOCP 无迁移路径）
+    if(NOT WIN32)
+        add_executable(test_tls_migration test_tls_migration.c)
+        target_link_libraries(test_tls_migration PRIVATE ${NL_TEST_HTTPS_LINKS} netleaf_core)
+        target_include_directories(test_tls_migration PRIVATE
+            ${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/include/optimize)
+        target_compile_definitions(test_tls_migration PRIVATE
+            NL_HTTPS_ENABLE
+            NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
+        add_test(NAME TlsMigrationTest COMMAND test_tls_migration)
+    endif()
 endif()
 
 # ----------------------------------------------------------------

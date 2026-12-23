@@ -77,9 +77,14 @@ static int nl_tun_tls_write(intptr_t up_fd, const nl_px_tls_api* api,
         int w = api->conn_write(tls_conn, p + off, len - off);
         if (w > 0) { off += w; continue; }
         if (w == 0) {
-            if (!nl_tun_wait(up_fd, 1, 1, NL_TUN_WRITE_TIMEOUT)) return -1;
+            if (!nl_tun_wait(up_fd, 1, 1, NL_TUN_WRITE_TIMEOUT)) {
+                nl_log(NL_LOG_WARN, "proxy: TLS tunnel upstream write wait timeout");
+                return -1;
+            }
             continue;
         }
+        nl_log(NL_LOG_WARN, "proxy: TLS tunnel upstream write failed (errno=%d)",
+               nl_tun_errno());
         return -1;
     }
     return 0;
@@ -92,9 +97,15 @@ static int nl_tun_send_all(intptr_t cfd, const char* p, int len) {
         int w = (int)send((NL_TUN_FD)cfd, p + off, len - off, 0);
         if (w > 0) { off += w; continue; }
         if (w < 0 && NL_TUN_WOULDBLOCK(nl_tun_errno())) {
-            if (!nl_tun_wait(cfd, 0, 1, NL_TUN_WRITE_TIMEOUT)) return -1;
+            if (!nl_tun_wait(cfd, 0, 1, NL_TUN_WRITE_TIMEOUT)) {
+                nl_log(NL_LOG_WARN, "proxy: TLS tunnel client send wait timeout");
+                return -1;
+            }
             continue;
         }
+        if (w < 0)
+            nl_log(NL_LOG_WARN, "proxy: TLS tunnel client send failed (errno=%d)",
+                   nl_tun_errno());
         return -1;
     }
     return 0;
@@ -105,7 +116,10 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
                          const char* initial, int initial_len,
                          int idle_timeout_ms) {
     if (!api || !tls_conn || !api->conn_read || !api->conn_write || !api->conn_free)
+    {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel invalid arguments (tls api incomplete)");
         return -1;
+    }
     if (idle_timeout_ms <= 0) idle_timeout_ms = NL_TUN_IDLE_DEFAULT;
 
     int status = 0;
@@ -126,10 +140,19 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
         for (;;) {
             int n = api->conn_read(tls_conn, buf, NL_TUN_BUF);
             if (n > 0) {
-                if (nl_tun_send_all(client_fd, buf, n) != 0) { status = -1; goto done; }
+                if (nl_tun_send_all(client_fd, buf, n) != 0) {
+                    nl_log(NL_LOG_WARN,
+                           "proxy: TLS tunnel upstream->client forwarding failed (cfd=%lld)",
+                           (long long)client_fd);
+                    status = -1;
+                    goto done;
+                }
                 continue;
             }
             if (n == 0) break;          /* 暂无数据 */
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS tunnel upstream read failed (ufd=%lld)",
+                   (long long)upstream_fd);
             status = 0;                 /* 上游 EOF/错误：正常收尾 */
             goto done;
         }
@@ -151,9 +174,15 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
             int maxfd = (int)(client_fd > upstream_fd ? client_fd : upstream_fd);
             int r = select(maxfd + 1, &rs, NULL, NULL, &tv);
 #endif
-            if (r == 0) goto done;                       /* 空闲超时 */
+            if (r == 0) {                                /* 空闲超时 */
+                nl_log(NL_LOG_DEBUG, "proxy: TLS tunnel idle timeout (%dms)",
+                       idle_timeout_ms);
+                goto done;
+            }
             if (r < 0) {
                 if (NL_TUN_WOULDBLOCK(nl_tun_errno())) continue;
+                nl_log(NL_LOG_WARN, "proxy: TLS tunnel select failed (errno=%d)",
+                       nl_tun_errno());
                 status = -1;
                 goto done;
             }
@@ -163,12 +192,17 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
                 int n = (int)recv(cf, buf, NL_TUN_BUF, 0);
                 if (n > 0) {
                     if (nl_tun_tls_write(upstream_fd, api, tls_conn, buf, n) != 0) {
+                        nl_log(NL_LOG_WARN,
+                               "proxy: TLS tunnel client->upstream forwarding failed (cfd=%lld)",
+                               (long long)client_fd);
                         status = -1;
                         goto done;
                     }
                 } else if (n == 0) {
                     goto done;                            /* 客户端关闭 */
                 } else if (!NL_TUN_WOULDBLOCK(nl_tun_errno())) {
+                    nl_log(NL_LOG_WARN, "proxy: TLS tunnel client recv failed (errno=%d)",
+                           nl_tun_errno());
                     status = -1;
                     goto done;
                 }

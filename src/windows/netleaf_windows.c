@@ -2407,11 +2407,8 @@ typedef struct {
 static int nl_web_proxy_ring_capacity(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int cap = (int)si.dwNumberOfProcessors * 64;
-    if (cap < 1) cap = 1;
-    if (cap > 4096) cap = 4096;
-    if (cap < 64)   cap = 64;
-    return cap;
+    /* 容量公式已收敛到公共层 nl_px_ring_capacity_from_cpus（三平台同源） */
+    return nl_px_ring_capacity_from_cpus((int)si.dwNumberOfProcessors);
 }
 
 static int pr_alloc_slot(nl_web_server_t* s) {
@@ -2433,33 +2430,24 @@ static void pr_ws_notify_close(nl_web_server_t* s, int idx);
 static void pr_acc_begin(nl_web_server_t* s, int idx, const char* method, const char* path) {
     if (nl_log_get_level() != NL_LOG_INFO) return;   /* 非 INFO 档不登记，与 DEBUG 档互斥 */
     if (!s->pr_acc) return;
-    free(s->pr_acc[idx]);
-    s->pr_acc[idx] = NULL;
-    size_t pl = path ? strlen(path) : 1;
-    size_t ml = method ? strlen(method) : 1;
-    char* line = (char*)malloc(pl + ml + 2);
-    if (!line) return;
-    memcpy(line, path ? path : "?", pl);
-    line[pl] = ' ';
-    memcpy(line + pl + 1, method ? method : "?", ml);
-    line[pl + 1 + ml] = '\0';
-    s->pr_acc[idx] = line;
-    if (s->pr_acc_st) s->pr_acc_st[idx] = 0;
+    nl_px_acc_slot_begin(&s->pr_acc[idx],
+                         s->pr_acc_st ? &s->pr_acc_st[idx] : NULL,
+                         method, path);
 }
 
 static void pr_acc_status(nl_web_server_t* s, int idx, int status) {
-    if (s->pr_acc && s->pr_acc[idx] && s->pr_acc_st)
-        s->pr_acc_st[idx] = status;
+    nl_px_acc_slot_status(s->pr_acc ? &s->pr_acc[idx] : NULL,
+                          s->pr_acc_st ? &s->pr_acc_st[idx] : NULL, status);
 }
 
 static void pr_acc_flush(nl_web_server_t* s, int idx) {
     int tls = nl_filesrv_acc_take_status();   /* 每次必取走清零，不残留到下一请求 */
-    if (!s->pr_acc || !s->pr_acc[idx]) return;
-    int st = (s->pr_acc_st ? s->pr_acc_st[idx] : 0);
-    nl_filesrv_acc_emit(s->pr_acc[idx], st ? st : tls);
-    free(s->pr_acc[idx]);
-    s->pr_acc[idx] = NULL;
-    if (s->pr_acc_st) s->pr_acc_st[idx] = 0;
+    int st = 0;
+    char* line = nl_px_acc_slot_take(s->pr_acc ? &s->pr_acc[idx] : NULL,
+                                     s->pr_acc_st ? &s->pr_acc_st[idx] : NULL, &st);
+    if (!line) return;
+    nl_filesrv_acc_emit(line, st ? st : tls);
+    free(line);
 }
 
 static void pr_free_slot(nl_web_server_t* s, int idx) {

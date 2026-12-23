@@ -35,6 +35,7 @@
 #include "../common/nl_px_io.h"
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
+#include "../common/nl_px_tls_owner.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
 #include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 #include "nl_rest.h"                  /* REST 路由（nl_server / web 引擎共用） */
@@ -1673,7 +1674,7 @@ static struct nl_route* router_find_route(nl_router_t* router, const char* path,
     return NULL;
 }
 
-typedef struct pr_tls_owner pr_tls_owner_t;
+typedef nl_px_tls_owner_t pr_tls_owner_t;
 typedef struct {
     nl_router_t* router;
     int port;
@@ -2127,60 +2128,31 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PR_ST_ACTIVE  0x80   // 该槽活跃
 #define PR_PROXY_BUF_SZ 65536
 
-/* TLS/H2 隧道所有权句柄：隧道线程完成时通过它找到当前所属引擎与槽位。
- * 迁移时在锁内把 (eng, idx) 交给目标引擎，实现跨引擎线程槽位迁移而不中断
- * TLS 会话；completed=1 表示隧道线程已结束（可能尚未被引擎回收）。 */
-struct pr_tls_owner {
-    pthread_mutex_t lock;
-    nl_web_macos_engine_t* eng;
-    int idx;
-    int completed;
+/* TLS/H2 隧道所有权句柄的生命周期与迁移状态机已收敛到公共层
+ * src/common/nl_px_tls_owner.{h,c}；这里只提供平台宿主回调。 */
+static void pr_tls_ops_mark_done(void* host, int idx) {
+    nl_web_macos_engine_t* eng = (nl_web_macos_engine_t*)host;
+    if (!eng || idx < 0 || idx >= eng->cap) return;
+    eng->pr_fd_client[idx] = -1;
+    eng->pr_fd_upstream[idx] = 0;
+    __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
+}
+
+static int pr_tls_ops_wake_fd(void* host) {
+    nl_web_macos_engine_t* eng = (nl_web_macos_engine_t*)host;
+    return (eng && eng->wake_pipe[1] > 0) ? eng->wake_pipe[1] : -1;
+}
+
+static void pr_tls_ops_threads_add(void* host, int delta) {
+    nl_web_macos_engine_t* eng = (nl_web_macos_engine_t*)host;
+    if (!eng) return;
+    if (delta > 0) __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    else if (delta < 0) __atomic_sub_fetch(&eng->pr_tls_threads, -delta, __ATOMIC_ACQ_REL);
+}
+
+static const nl_px_tls_host_ops_t g_pr_tls_ops = {
+    pr_tls_ops_mark_done, pr_tls_ops_wake_fd, pr_tls_ops_threads_add
 };
-
-static void pr_tls_owner_free(pr_tls_owner_t* o) {
-    if (!o) return;
-    pthread_mutex_lock(&o->lock);
-    pthread_mutex_unlock(&o->lock);
-    pthread_mutex_destroy(&o->lock);
-    free(o);
-}
-
-static void pr_tls_thread_finish(pr_tls_owner_t* o) {
-    if (!o) return;
-    nl_web_macos_engine_t* eng;
-    int idx, wp;
-    pthread_mutex_lock(&o->lock);
-    o->completed = 1;
-    eng = o->eng;
-    idx = o->idx;
-    if (eng && idx >= 0 && idx < eng->cap) {
-        eng->pr_fd_client[idx] = -1;
-        eng->pr_fd_upstream[idx] = 0;
-        __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
-    }
-    wp = (eng && eng->wake_pipe[1] > 0) ? eng->wake_pipe[1] : -1;
-    pthread_mutex_unlock(&o->lock);
-    if (wp > 0) {
-        char b = 1;
-        ssize_t wn = write(wp, &b, 1);
-        (void)wn;
-    }
-    if (eng) __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
-}
-
-/* 放弃尚未完成的隧道句柄：置 eng=NULL 让线程结束时不写任何引擎，并接管其
- * pr_tls_threads 计数（线程不会再递减）。返回 1=线程已完成，可安全释放。 */
-static int pr_tls_owner_orphan(pr_tls_owner_t* o) {
-    if (!o) return 1;
-    int done;
-    nl_web_macos_engine_t* prev = NULL;
-    pthread_mutex_lock(&o->lock);
-    done = o->completed;
-    if (!done) { prev = o->eng; o->eng = NULL; o->idx = -1; }
-    pthread_mutex_unlock(&o->lock);
-    if (!done && prev) __atomic_sub_fetch(&prev->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
-    return done;
-}
 
 // 上游响应 framing / chunked 状态与公共层（src/common/nl_proxy_core.h）共用同一套取值；
 // 槽位数组按平台生命周期存储，解析逻辑只此一份（三平台不再各写一遍）。
@@ -2202,43 +2174,12 @@ static int pr_tls_owner_orphan(pr_tls_owner_t* o) {
 // 前置声明：引擎使用，定义见后文
 static int nl_proxy_connect_upstream(const nl_web_route_t* route);
 
-/* 第205轮 CONNECT：直连隧道目标（getaddrinfo → socket → connect），逐地址族
- * 尝试（IPv4/IPv6），5 秒收发超时防挂死。不复用 nl_proxy_connect_upstream
- * （它按 route 取地址且解析失败回退回环 —— CONNECT 语义绝不允许回退）。
- * 成功返回 fd（仍为阻塞态，调用方用完切非阻塞），失败返回 -1。 */
-static int pr_connect_direct(const char* host, int port) {
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
-    int fd = -1;
-    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        struct timeval tv;
-        tv.tv_sec = 5;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
+/* 第205轮 CONNECT 直连隧道目标：实现已收敛到公共层 nl_px_connect_timeout
+ * （与 Linux 共用同一份 getaddrinfo→socket→connect 逻辑，5 秒收发超时）。 */
 
 static int nl_web_proxy_ring_capacity(void) {
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 1) ncpu = 1;
-    int cap = (int)ncpu * 64;
-    if (cap > 4096) cap = 4096;
-    if (cap < 64)  cap = 64;
-    return cap;
+    /* 容量公式已收敛到公共层 nl_px_ring_capacity_from_cpus（三平台同源） */
+    return nl_px_ring_capacity_from_cpus((int)sysconf(_SC_NPROCESSORS_ONLN));
 }
 
 static int pr_alloc_slot(nl_web_macos_engine_t* eng) {
@@ -2259,40 +2200,31 @@ static void pr_ws_notify_close(nl_web_macos_engine_t* eng, int idx);
 static void pr_acc_begin(nl_web_macos_engine_t* eng, int idx, const char* method, const char* path) {
     if (nl_log_get_level() != NL_LOG_INFO) return;   /* 非 INFO 档不登记，与 DEBUG 档互斥 */
     if (!eng->pr_acc) return;
-    free(eng->pr_acc[idx]);
-    eng->pr_acc[idx] = NULL;
-    size_t pl = path ? strlen(path) : 1;
-    size_t ml = method ? strlen(method) : 1;
-    char* line = (char*)malloc(pl + ml + 2);
-    if (!line) return;
-    memcpy(line, path ? path : "?", pl);
-    line[pl] = ' ';
-    memcpy(line + pl + 1, method ? method : "?", ml);
-    line[pl + 1 + ml] = '\0';
-    eng->pr_acc[idx] = line;
-    if (eng->pr_acc_st) eng->pr_acc_st[idx] = 0;
+    nl_px_acc_slot_begin(&eng->pr_acc[idx],
+                         eng->pr_acc_st ? &eng->pr_acc_st[idx] : NULL,
+                         method, path);
 }
 
 static void pr_acc_status(nl_web_macos_engine_t* eng, int idx, int status) {
-    if (eng->pr_acc && eng->pr_acc[idx] && eng->pr_acc_st)
-        eng->pr_acc_st[idx] = status;
+    nl_px_acc_slot_status(eng->pr_acc ? &eng->pr_acc[idx] : NULL,
+                          eng->pr_acc_st ? &eng->pr_acc_st[idx] : NULL, status);
 }
 
 static void pr_acc_flush(nl_web_macos_engine_t* eng, int idx) {
     int tls = nl_filesrv_acc_take_status();   /* 每次必取走清零，不残留到下一请求 */
-    if (!eng->pr_acc || !eng->pr_acc[idx]) return;
-    int st = (eng->pr_acc_st ? eng->pr_acc_st[idx] : 0);
-    nl_filesrv_acc_emit(eng->pr_acc[idx], st ? st : tls);
-    free(eng->pr_acc[idx]);
-    eng->pr_acc[idx] = NULL;
-    if (eng->pr_acc_st) eng->pr_acc_st[idx] = 0;
+    int st = 0;
+    char* line = nl_px_acc_slot_take(eng->pr_acc ? &eng->pr_acc[idx] : NULL,
+                                     eng->pr_acc_st ? &eng->pr_acc_st[idx] : NULL, &st);
+    if (!line) return;
+    nl_filesrv_acc_emit(line, st ? st : tls);
+    free(line);
 }
 
 static void pr_free_slot(nl_web_macos_engine_t* eng, int idx) {
     if (idx < 0 || idx >= eng->cap) return;
     pr_acc_flush(eng, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
     if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx]) {
-        pr_tls_owner_free(eng->pr_tls_hdl[idx]);
+        nl_px_tls_owner_destroy(eng->pr_tls_hdl[idx]);
         eng->pr_tls_hdl[idx] = NULL;
     }
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
@@ -2557,7 +2489,7 @@ static void* pr_tls_tunnel_thread_macos(void* param) {
 
     (void)eng;
     (void)idx;
-    pr_tls_thread_finish(owner);
+    nl_px_tls_owner_finish(owner, &g_pr_tls_ops);
     return NULL;
 }
 
@@ -2567,6 +2499,9 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     int slot_ok = (eng && idx >= 0 && idx < eng->cap &&
                    eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
     if (!slot_ok || !init || init_len <= 0) {
+        nl_log(NL_LOG_WARN,
+               "proxy: TLS tunnel start rejected (slot_ok=%d init_len=%d)",
+               slot_ok, init_len);
         if (cfd >= 0) { send_http_error(cfd, 502, "Bad Gateway"); close(cfd); }
         if (ufd > 0) close(ufd);
         if (slot_ok) { eng->pr_fd_client[idx] = -1; eng->pr_fd_upstream[idx] = 0; pr_free_slot(eng, idx); }
@@ -2579,6 +2514,7 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
         if (!a->init) { free(a); a = NULL; }
     }
     if (!a) {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel argument allocation failed (slot %d)", idx);
         send_http_error(cfd, 502, "Bad Gateway");
         close(cfd);
         close(ufd);
@@ -2591,8 +2527,9 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     a->init_len = init_len;
     a->eng = eng;
     a->idx = idx;
-    pr_tls_owner_t* owner = (pr_tls_owner_t*)calloc(1, sizeof(*owner));
+    pr_tls_owner_t* owner = nl_px_tls_owner_create(eng, idx);
     if (!owner) {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel owner allocation failed (slot %d)", idx);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -2603,10 +2540,6 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
         pr_free_slot(eng, idx);
         return 0;
     }
-    pthread_mutex_init(&owner->lock, NULL);
-    owner->eng = eng;
-    owner->idx = idx;
-    owner->completed = 0;
     a->owner = owner;
     if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
     a->cfd = cfd;
@@ -2622,9 +2555,10 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
     if (nl_thread_create(&th, pr_tls_tunnel_thread_macos, a) != 0) {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel thread creation failed (slot %d)", idx);
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
-        pr_tls_owner_free(owner);
+        nl_px_tls_owner_destroy(owner);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -2787,7 +2721,7 @@ static void* pr_h2_thread_macos(void* param) {
 
     (void)eng;
     (void)idx;
-    pr_tls_thread_finish(owner);
+    nl_px_tls_owner_finish(owner, &g_pr_tls_ops);
     return NULL;
 }
 
@@ -2797,6 +2731,9 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
     int slot_ok = (eng && idx >= 0 && idx < eng->cap &&
                    eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
     if (!slot_ok || !init || init_len <= 0) {
+        nl_log(NL_LOG_WARN,
+               "proxy: h2c bridge start rejected (slot_ok=%d init_len=%d)",
+               slot_ok, init_len);
         if (cfd >= 0) { send_http_error(cfd, 502, "Bad Gateway"); close(cfd); }
         if (slot_ok) { eng->pr_fd_client[idx] = -1; eng->pr_fd_upstream[idx] = 0; pr_free_slot(eng, idx); }
         return 0;
@@ -2808,6 +2745,7 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
         if (!a->init) { free(a); a = NULL; }
     }
     if (!a) {
+        nl_log(NL_LOG_ERROR, "proxy: h2c bridge argument allocation failed (slot %d)", idx);
         send_http_error(cfd, 502, "Bad Gateway");
         close(cfd);
         eng->pr_fd_client[idx] = -1;
@@ -2819,8 +2757,9 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
     a->init_len = init_len;
     a->eng = eng;
     a->idx = idx;
-    pr_tls_owner_t* owner = (pr_tls_owner_t*)calloc(1, sizeof(*owner));
+    pr_tls_owner_t* owner = nl_px_tls_owner_create(eng, idx);
     if (!owner) {
+        nl_log(NL_LOG_ERROR, "proxy: h2c bridge owner allocation failed (slot %d)", idx);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -2830,10 +2769,6 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
         pr_free_slot(eng, idx);
         return 0;
     }
-    pthread_mutex_init(&owner->lock, NULL);
-    owner->eng = eng;
-    owner->idx = idx;
-    owner->completed = 0;
     a->owner = owner;
     if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
     a->cfd = cfd;
@@ -2848,9 +2783,10 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
     __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
     pthread_t th;
     if (nl_thread_create(&th, pr_h2_thread_macos, a) != 0) {
+        nl_log(NL_LOG_ERROR, "proxy: h2c bridge thread creation failed (slot %d)", idx);
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
-        pr_tls_owner_free(owner);
+        nl_px_tls_owner_destroy(owner);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -2901,16 +2837,11 @@ static int pr_mig_export_tls(nl_web_macos_engine_t* eng, int idx, pr_mig_item_t*
                              nl_web_macos_engine_t* dst) {
     if (!eng->pr_tls_hdl || !eng->pr_tls_hdl[idx]) return -1;
     pr_tls_owner_t* o = eng->pr_tls_hdl[idx];
-    pthread_mutex_lock(&o->lock);
-    if (o->completed || eng->pr_tls_done[idx]) {
-        pthread_mutex_unlock(&o->lock);
-        return -1;
-    }
-    o->eng = dst;
-    o->idx = -1;
-    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&dst->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&o->lock);
+    if (__atomic_load_n(&eng->pr_tls_done[idx], __ATOMIC_ACQUIRE)) return -1;
+    if (nl_px_tls_owner_redirect(o, eng, dst, &g_pr_tls_ops) != 0) return -1;
+    nl_log(NL_LOG_INFO,
+           "Web: TLS tunnel slot migrated (engine %d -> %d, slot %d)",
+           eng->idx, dst->idx, idx);
 
     it->is_tls = 1;
     it->tls_owner = o;
@@ -3114,8 +3045,8 @@ static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
                 if (it->ufd > 0) close(it->ufd);
                 free(it->hbuf); free(it->hbuf_out); free(it->up_buf);
                 free(it->up_key); free(it->acc);
-                if (pr_tls_owner_orphan(it->tls_owner))
-                    pr_tls_owner_free(it->tls_owner);
+                if (nl_px_tls_owner_orphan(it->tls_owner, &g_pr_tls_ops))
+                    nl_px_tls_owner_destroy(it->tls_owner);
             } else {
                 close(it->cfd);
                 free(it->hbuf);
@@ -3148,15 +3079,12 @@ static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
             if (eng->pr_tls_done) eng->pr_tls_done[idx] = 0;
             if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = it->tls_owner;
 
-            int completed = 0;
-            if (it->tls_owner) {
-                pthread_mutex_lock(&it->tls_owner->lock);
-                it->tls_owner->eng = eng;
-                it->tls_owner->idx = idx;
-                completed = it->tls_owner->completed;
-                pthread_mutex_unlock(&it->tls_owner->lock);
-            }
+            int completed = it->tls_owner
+                ? nl_px_tls_owner_rebind(it->tls_owner, eng, idx) : 0;
             if (completed) {
+                nl_log(NL_LOG_DEBUG,
+                       "Web: TLS tunnel slot imported (engine %d, slot %d, already completed)",
+                       eng->idx, idx);
                 __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
                 eng->pr_state[idx] &= (uint8_t)~PR_ST_ACTIVE;
                 eng->pr_fd_client[idx] = -1;
@@ -3984,7 +3912,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                             continue;
                         }
                         /* b. 建连：阻塞 connect（5 秒超时），不走 route/up_pool */
-                        int nfdu = pr_connect_direct(thost, tport);
+                        int nfdu = nl_px_connect_timeout(thost, tport, 5);
                         if (nfdu < 0) {
                             send_http_error(cfd, 502, "Bad Gateway");
                             pr_mac_conn_close(eng, idx);
@@ -4565,8 +4493,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             if (mi->ufd > 0) close(mi->ufd);
             free(mi->hbuf); free(mi->hbuf_out); free(mi->up_buf);
             free(mi->up_key); free(mi->acc);
-            if (pr_tls_owner_orphan(mi->tls_owner))
-                pr_tls_owner_free(mi->tls_owner);
+            if (nl_px_tls_owner_orphan(mi->tls_owner, &g_pr_tls_ops))
+                nl_px_tls_owner_destroy(mi->tls_owner);
         } else {
             if (mi->cfd >= 0) close(mi->cfd);
             free(mi->hbuf);
@@ -4636,9 +4564,9 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             pr_tls_owner_t* o = eng->pr_tls_hdl[i];
             if (!o) continue;
             if (threads_left <= 0) {
-                pr_tls_owner_free(o);
-            } else if (pr_tls_owner_orphan(o)) {
-                pr_tls_owner_free(o);
+                nl_px_tls_owner_destroy(o);
+            } else if (nl_px_tls_owner_orphan(o, &g_pr_tls_ops)) {
+                nl_px_tls_owner_destroy(o);
             }
         }
         free(eng->pr_tls_hdl);

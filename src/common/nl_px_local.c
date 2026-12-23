@@ -524,16 +524,20 @@ static int pl_file_response(const char* fpath, const char* ct_hint, int is_head,
         return pl_simple_response(404, out_status, out_hdrs, out_hlen,
                                   out_body, out_blen);
     FILE* f = fopen(fpath, "rb");
-    if (!f)
+    if (!f) {
+        nl_log(NL_LOG_WARN, "local: file route open failed: %s", fpath);
         return pl_simple_response(404, out_status, out_hdrs, out_hlen,
                                   out_body, out_blen);
+    }
     if (fseek(f, 0, SEEK_END) != 0) {
+        nl_log(NL_LOG_ERROR, "local: file seek failed: %s", fpath);
         fclose(f);
         return pl_simple_response(500, out_status, out_hdrs, out_hlen,
                                   out_body, out_blen);
     }
     long sz = ftell(f);
     if (sz < 0 || (unsigned long)sz > NL_PX_LOCAL_FILE_MAX) {
+        nl_log(NL_LOG_ERROR, "local: file size invalid/too large: %s (%ld)", fpath, sz);
         fclose(f);
         return pl_simple_response(500, out_status, out_hdrs, out_hlen,
                                   out_body, out_blen);
@@ -544,6 +548,8 @@ static int pl_file_response(const char* fpath, const char* ct_hint, int is_head,
     if (!is_head && sz > 0) {
         body = (char*)malloc((size_t)sz);
         if (!body) {
+            nl_log(NL_LOG_ERROR, "local: file body allocation failed: %s (%ldB)",
+                   fpath, sz);
             fclose(f);
             return NL_PX_LOCAL_ERROR;
         }
@@ -554,6 +560,7 @@ static int pl_file_response(const char* fpath, const char* ct_hint, int is_head,
     size_t hl = strlen(ct) + 32;
     char* hdrs = (char*)malloc(hl);
     if (!hdrs) {
+        nl_log(NL_LOG_ERROR, "local: file response header allocation failed: %s", fpath);
         free(body);
         return NL_PX_LOCAL_ERROR;
     }

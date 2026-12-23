@@ -3,6 +3,10 @@
  * 语义来源：Windows 版 pr_build_upstream_http / pr_up_parse_headers /
  * pr_up_parse_chunked / pr_parse_upstream_bytes（已修好的版本），三平台共用。
  */
+#ifndef _GNU_SOURCE   /* c99 严格模式下暴露 getaddrinfo/AI_NUMERICSERV */
+#define _GNU_SOURCE
+#endif
+
 #include "nl_proxy_core.h"
 #include "nl_upload.h"
 #include "nl_uri.h"
@@ -13,6 +17,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <unistd.h>
+#endif
 
 /* netleaf_module.h 中的扩展查函数（避免公共头互相包含） */
 extern void* nl_extension_get_func_by_id(const char* ext_id, const char* func_name);
@@ -1187,12 +1202,26 @@ int nl_px_connect_allowed(char (*allow_host)[256], int* allow_port, int cnt,
 static int g_tls_state = 0;                 /* 0=未探测, 1=满足, -1=不满足 */
 static nl_px_tls_api g_tls_api;
 static char g_tls_missing[192];
+/* 并发探测保护：多个 TLS 隧道线程可能同时首次调用（此前无锁，
+ * 一方 memset g_tls_api 时另一方会复制到半初始化函数表，导致偶发 502）。 */
+static volatile int g_tls_probe_lock = 0;
+
+static void px_tls_probe_lock(void) {
+    while (__atomic_test_and_set(&g_tls_probe_lock, __ATOMIC_ACQUIRE)) {
+        /* spin (探测只发生一次，持锁时间极短) */
+    }
+}
+
+static void px_tls_probe_unlock(void) {
+    __atomic_clear(&g_tls_probe_lock, __ATOMIC_RELEASE);
+}
 
 static void* px_ext_fn(const char* name) {
     return nl_extension_get_func_by_id("https", name);
 }
 
 int nl_px_tls_contract_get(nl_px_tls_api* api) {
+    px_tls_probe_lock();
     if (g_tls_state == 0) {
         /* 宿主可能只调了 web API（nl_web_create/start）而未调 nl_modules_init，
          * 扩展从未加载 → 契约必然失败、HTTPS 上游恒 502。首次探测前先做一次
@@ -1229,13 +1258,87 @@ int nl_px_tls_contract_get(nl_px_tls_api* api) {
     }
     if (g_tls_state == 1) {
         if (api) *api = g_tls_api;
+        px_tls_probe_unlock();
         return 1;
     }
     if (api) memset(api, 0, sizeof(*api));
+    px_tls_probe_unlock();
     return 0;
 }
 
 const char* nl_px_tls_contract_missing(void) {
-    if (g_tls_state == 0) { nl_px_tls_api tmp; (void)nl_px_tls_contract_get(&tmp); }
+    nl_px_tls_api tmp;
+    (void)nl_px_tls_contract_get(&tmp);   /* 强制完成一次性探测并同步状态 */
     return g_tls_state == 1 ? "" : g_tls_missing;
+}
+
+int nl_px_ring_capacity_from_cpus(int ncpu) {
+    if (ncpu < 1) ncpu = 1;
+    int cap = ncpu * 64;
+    if (cap > 4096) cap = 4096;
+    if (cap < 64) cap = 64;
+    return cap;
+}
+
+int nl_px_connect_timeout(const char* host, int port, int timeout_sec) {
+#if defined(_WIN32)
+    (void)host; (void)port; (void)timeout_sec;
+    return -1;   /* Windows 平台保留 SOCKET 专用实现（netleaf_windows.c） */
+#else
+    if (!host || !host[0] || port <= 0 || port > 65535) return -1;
+    if (timeout_sec <= 0) timeout_sec = 5;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv;
+        tv.tv_sec = timeout_sec;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+#endif
+}
+
+void nl_px_acc_slot_begin(char** slot, int* st, const char* method, const char* path) {
+    if (!slot) return;
+    free(*slot);
+    *slot = NULL;
+    size_t pl = path ? strlen(path) : 1;
+    size_t ml = method ? strlen(method) : 1;
+    char* line = (char*)malloc(pl + ml + 2);
+    if (!line) return;
+    memcpy(line, path ? path : "?", pl);
+    line[pl] = ' ';
+    memcpy(line + pl + 1, method ? method : "?", ml);
+    line[pl + 1 + ml] = '\0';
+    *slot = line;
+    if (st) *st = 0;
+}
+
+void nl_px_acc_slot_status(char** slot, int* st, int status) {
+    if (slot && *slot && st) *st = status;
+}
+
+char* nl_px_acc_slot_take(char** slot, int* st, int* out_status) {
+    if (out_status) *out_status = 0;
+    if (!slot || !*slot) return NULL;
+    char* line = *slot;
+    *slot = NULL;
+    if (out_status) *out_status = st ? *st : 0;
+    if (st) *st = 0;
+    return line;
 }

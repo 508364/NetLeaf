@@ -24,17 +24,20 @@
 #include <string.h>
 
 #include "netleaf_module.h"
+#include "netleaf.h"   /* nl_log / NL_LOG_WARN：握手失败记录到统一日志 */
 #include "netleaf_https_session.h"
 #include "netleaf_https_backend.h"
 
 #if defined(_WIN32)
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <windows.h>
     #define NLH_FD SOCKET
 #else
     #include <sys/select.h>
     #include <sys/socket.h>
     #include <fcntl.h>
+    #include <time.h>
     #include <unistd.h>
     #define NLH_FD int
 #endif
@@ -95,6 +98,17 @@ static int nlh_wait_io(int sock, int for_write, int timeout_ms) {
     return r > 0 ? 1 : 0;
 }
 
+/* 单调毫秒（握手整体超时计时用） */
+static long long nlh_now_ms(void) {
+#if defined(_WIN32)
+    return (long long)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
 /*
  * 建立客户端 TLS 会话。
  *   host     上游主机名（SNI / 证书主机名校验；NULL 表示不带 SNI）
@@ -136,24 +150,28 @@ void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn) {
         return NULL;
     }
 
-    /* 非阻塞握手：WANT_* 时等 fd 就绪再推进，整体受 timeout_ms 约束 */
-    int steps = timeout_ms / 50;
-    if (steps < 1) steps = 1;
-    for (int i = 0; i < steps; i++) {
+    /* 非阻塞握手：WANT_* 时等 fd 就绪再推进，整体受 timeout_ms 约束。
+     * 旧实现每步只等 50ms（200 步硬上限）：对端证书加载或网络稍慢就
+     * 误判失败（实测并发 TLS 上游偶发 502），改为按剩余总超时等待。 */
+    long long deadline = nlh_now_ms() + timeout_ms;
+    for (;;) {
         int r = NL_HTTPS_TLS_handshake_ex(tls, sock, 0);
         if (r == NL_HTTPS_TLS_OK) break;
         int wr;
         if (r == NL_HTTPS_TLS_WANT_READ)       wr = 0;
         else if (r == NL_HTTPS_TLS_WANT_WRITE) wr = 1;
         else {
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS client handshake failed rc=%d (host=%s)",
+                   r, host && *host ? host : "?");
             NL_HTTPS_TLS_destroy(tls);
             return NULL;
         }
-        if (!nlh_wait_io(sock, wr, 50)) {
-            NL_HTTPS_TLS_destroy(tls);
-            return NULL;
-        }
-        if (i == steps - 1) {
+        long long remain = deadline - nlh_now_ms();
+        if (remain <= 0 || !nlh_wait_io(sock, wr, (int)remain)) {
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS client handshake timeout (%dms, host=%s)",
+                   timeout_ms, host && *host ? host : "?");
             NL_HTTPS_TLS_destroy(tls);
             return NULL;
         }

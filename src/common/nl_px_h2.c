@@ -19,6 +19,7 @@
 #endif
 
 #include "nl_px_h2.h"
+#include "../include/netleaf.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,12 +170,18 @@ static void nl_h2_cv_broadcast(nl_h2_cv_t* c) {
 static int nl_h2_thread_start(nl_h2_thread_fn fn, void* arg) {
 #if defined(_WIN32)
     uintptr_t h = _beginthreadex(NULL, 0, fn, arg, 0, NULL);
-    if (!h) return -1;
+    if (!h) {
+        nl_log(NL_LOG_ERROR, "h2c: worker thread creation failed (errno=%d)", nl_h2_errno());
+        return -1;
+    }
     CloseHandle((HANDLE)h);
     return 0;
 #else
     pthread_t t;
-    if (pthread_create(&t, NULL, fn, arg) != 0) return -1;
+    if (pthread_create(&t, NULL, fn, arg) != 0) {
+        nl_log(NL_LOG_ERROR, "h2c: worker thread creation failed (errno=%d)", nl_h2_errno());
+        return -1;
+    }
     pthread_detach(t);
     return 0;
 #endif
@@ -1404,10 +1411,18 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
                         const char* initial, size_t initial_len,
                         int is_upgrade, int idle_timeout_ms,
                         void* local_ctx, const nl_px_local_ops* local_ops) {
-    if (client_fd == (intptr_t)NL_H2_INVALID || local_port <= 0) return -1;
+    if (client_fd == (intptr_t)NL_H2_INVALID || local_port <= 0) {
+        nl_log(NL_LOG_ERROR, "h2c: invalid bridge arguments (fd=%lld, port=%d)",
+               (long long)client_fd, local_port);
+        return -1;
+    }
 
     nl_px_h2sess* s = (nl_px_h2sess*)calloc(1, sizeof(*s));
-    if (!s) return -1;
+    if (!s) {
+        nl_log(NL_LOG_ERROR, "h2c: session allocation failed (fd=%lld)",
+               (long long)client_fd);
+        return -1;
+    }
     s->fd = client_fd;
     s->local_port = local_port;
     s->local_ctx = local_ctx;
@@ -1446,7 +1461,12 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
      * prior-knowledge 路径 initial 本身即预流字节，照常灌入。 */
     if (initial && initial_len && !is_upgrade) {
         s->in = (char*)malloc(initial_len);
-        if (!s->in) { nl_h2sess_unref(s); return -1; }
+        if (!s->in) {
+            nl_log(NL_LOG_ERROR, "h2c: initial buffer allocation failed (len=%zu)",
+                   initial_len);
+            nl_h2sess_unref(s);
+            return -1;
+        }
         memcpy(s->in, initial, initial_len);
         s->in_len = initial_len;
     }
@@ -1467,6 +1487,8 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
             "Connection: Upgrade\r\n"
             "Upgrade: h2c\r\n\r\n";
         if (nl_h2_send_fd(client_fd, sw101, sizeof(sw101) - 1) != 0) {
+            nl_log(NL_LOG_WARN, "h2c: failed to send 101 Switching Protocols (fd=%lld)",
+                   (long long)client_fd);
             nl_h2sess_shutdown(s);
             nl_h2sess_unref(s);
             return -1;
@@ -1478,6 +1500,8 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
         char magic[NL_PX_H2_PREFACE_LEN];
         if (nl_h2s_read(s, magic, sizeof(magic)) != 0 ||
             memcmp(magic, nl_h2_magic, sizeof(magic)) != 0) {
+            nl_log(NL_LOG_WARN, "h2c: client connection preface invalid (fd=%lld)",
+                   (long long)client_fd);
             nl_h2sess_shutdown(s);
             nl_h2sess_unref(s);
             return -1;
@@ -1488,6 +1512,8 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
     nl_h2s_write_frame(s, H2_TYPE_SETTINGS, 0, 0, NULL, 0);
 
     if (is_upgrade && nl_h2s_seed_upgrade(s, initial ? initial : "", initial ? initial_len : 0) != 0) {
+        nl_log(NL_LOG_WARN, "h2c: upgrade request seed failed (fd=%lld)",
+               (long long)client_fd);
         nl_h2sess_shutdown(s);
         nl_h2sess_unref(s);
         return -1;
@@ -1959,6 +1985,9 @@ int nl_px_h2_upstream_run(intptr_t client_fd, intptr_t upstream_fd,
 
 done:
     if (rc != 0) {
+        nl_log(NL_LOG_WARN,
+               "h2c: upstream h2 request failed -> 502 (cfd=%lld, ufd=%lld)",
+               (long long)client_fd, (long long)upstream_fd);
         static const char err502[] =
             "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         (void)nl_h2_send_fd(client_fd, err502, sizeof(err502) - 1);

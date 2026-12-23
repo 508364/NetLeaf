@@ -352,6 +352,25 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
                          const char* initial, int initial_len,
                          int idle_timeout_ms);
 
+/* ==================================================================
+ * 平台公共小工具（三平台/两平台同构实现收敛）
+ * ================================================================== */
+
+/* 代理连接槽容量：按逻辑核数 × 64，下限 64、上限 4096。 */
+NL_API int nl_px_ring_capacity_from_cpus(int ncpu);
+
+/* 直连 TCP 目标（getaddrinfo → socket → connect，逐地址族尝试 IPv4/IPv6），
+ * 设置 timeout_sec 收发超时防挂死；成功返回 fd（阻塞态），失败返回 -1。
+ * POSIX 路径（Linux/macOS）共用；Windows 由平台 SOCKET 实现处理。 */
+NL_API int nl_px_connect_timeout(const char* host, int port, int timeout_sec);
+
+/* 每槽位 INFO 档访问日志行（三平台引擎都有等价的 pr_acc/pr_acc_st 字段）：
+ * begin 记录 "路径 方法"；status 写状态码；take 取出并清空（返回 malloc 行，
+ * 调用方 free）。平台层只负责 INFO 档判定与 nl_filesrv_acc_emit 输出。 */
+void nl_px_acc_slot_begin(char** slot, int* st, const char* method, const char* path);
+void nl_px_acc_slot_status(char** slot, int* st, int status);
+char* nl_px_acc_slot_take(char** slot, int* st, int* out_status);
+
 #ifdef __cplusplus
 }
 #endif

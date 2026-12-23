@@ -261,6 +261,8 @@ set(NETLEAF_COMMON_SOURCES
     src/common/nl_px_io.c
     src/common/nl_px_h2.c
     src/common/nl_px_local.c
+    # TLS/H2 隧道槽位所有权句柄（Linux/macOS 公共实现，供线程间迁移使用）
+    src/common/nl_px_tls_owner.c
     src/common/nl_uri.c
     src/common/nl_filesrv.c
     src/common/nl_logsys.c
