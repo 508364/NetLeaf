@@ -827,7 +827,8 @@ static void h2_ws_on_close(void* conn, void* ud) {
 }
 
 static int build_h2_connect_headers(const char* method, const char* protocol,
-                                    const char* path, uint8_t* frame, size_t cap) {
+                                    const char* path, uint32_t stream_id,
+                                    uint8_t* frame, size_t cap) {
     struct hpack_context enc;
     hpack_init(&enc);
     uint8_t blk[512];
@@ -858,7 +859,7 @@ static int build_h2_connect_headers(const char* method, const char* protocol,
     h.length = (uint32_t)blen;
     h.type = NL_H2_FRAME_HEADERS;
     h.flags = 0x04;   /* END_HEADERS；不置 END_STREAM（隧道需双向） */
-    h.stream_id = 1;
+    h.stream_id = stream_id;
     h2_frame_header_write(frame, &h);
     memcpy(frame + 9, blk, blen);
     return 9 + (int)blen;
@@ -898,7 +899,7 @@ static void test_h2_websocket(void) {
 
     /* 3) 客户端发 Extended CONNECT HEADERS */
     uint8_t req[1024];
-    int reqlen = build_h2_connect_headers("CONNECT", "websocket", "/ws",
+    int reqlen = build_h2_connect_headers("CONNECT", "websocket", "/ws", 1,
                                           req, sizeof(req));
     expect("构造 Extended CONNECT 头块", reqlen > 0 ? 1 : 0, 1);
     g_ws_cap_len = 0;
@@ -995,6 +996,87 @@ static void test_h2_websocket(void) {
     h2_connection_cleanup(&conn);
 }
 
+static void test_h2_ws_flow_control(void) {
+    printf("\n[用例] H2 WebSocket 逐流窗口流控\n");
+    struct nl_http2_connection conn;
+    h2_connection_init(&conn, 0);
+    conn.ws_on_message = h2_ws_on_msg;
+    conn.ws_on_close = h2_ws_on_close;
+    conn.local_settings.enable_connect_protocol = 1;
+    g_ws_cap_len = 0;
+    g_h2_ws_msgs = 0;
+    g_h2_ws_closes = 0;
+
+    uint8_t req[1024];
+    int reqlen = build_h2_connect_headers("CONNECT", "websocket", "/ws", 1,
+                                          req, sizeof(req));
+    expect("建立 WS 流",
+           h2_process_frame(&g_ws_io, 0, &conn, req, (size_t)reqlen, NULL, NULL), 0);
+    struct nl_http2_stream* st = conn.streams;
+    expect("WS 流存在", (st && st->ws && st->ws_ctx) ? 1 : 0, 1);
+    if (!st || !st->ws) { h2_connection_cleanup(&conn); return; }
+
+    /* 流窗口只给 3 字节：发 5 字节 TEXT（WS 帧 7 字节）→ 先发 3 字节 DATA，余 4 字节入队 */
+    st->window_size = 3;
+    conn.connection_window_size = 1000;
+    g_ws_cap_len = 0;
+    expect("WS 发送（流窗口受限）",
+           nl_ws_session_send(st->ws, "hello", 5, 1), 0);
+    expect("首帧受窗口限制为 3 字节",
+           (g_ws_cap_len == 9 + 3) ? 1 : 0, 1);
+    if (g_ws_cap_len >= 9) {
+        int flen = ((int)g_ws_cap[0] << 16) | ((int)g_ws_cap[1] << 8) | g_ws_cap[2];
+        expect("首 DATA 帧长度=3", flen, 3);
+    }
+    expect("剩余数据在逐流队列中",
+           (st->ws_out_len > st->ws_out_off) ? 1 : 0, 1);
+
+    /* 流 1 WINDOW_UPDATE(+10) → 续发剩余 4 字节 */
+    uint8_t wu[9 + 4];
+    struct nl_h2_frame_header h;
+    memset(&h, 0, sizeof(h));
+    h.length = 4;
+    h.type = NL_H2_FRAME_WINDOW_UPDATE;
+    h.flags = 0;
+    h.stream_id = 1;
+    h2_frame_header_write(wu, &h);
+    wu[9] = 0; wu[10] = 0; wu[11] = 0; wu[12] = 10;
+    g_ws_cap_len = 0;
+    expect("处理流 WINDOW_UPDATE",
+           h2_process_frame(&g_ws_io, 0, &conn, wu, sizeof(wu), NULL, NULL), 0);
+    expect("续发剩余 4 字节", (g_ws_cap_len == 9 + 4) ? 1 : 0, 1);
+    if (g_ws_cap_len >= 9) {
+        int flen = ((int)g_ws_cap[0] << 16) | ((int)g_ws_cap[1] << 8) | g_ws_cap[2];
+        expect("续发 DATA 帧长度=4", flen, 4);
+        expect("续发字节顺序正确", memcmp(g_ws_cap + 9, "ello", 4), 0);
+    }
+    expect("逐流发送队列已清空",
+           st->ws_out_off == st->ws_out_len ? 1 : 0, 1);
+
+    /* 连接窗口限制：流窗口足够、连接窗口=2 → 先发 2 字节 DATA，其余入队 */
+    st->window_size = 1000;
+    conn.connection_window_size = 2;
+    g_ws_cap_len = 0;
+    expect("WS 发送（连接窗口受限）",
+           nl_ws_session_send(st->ws, "abc", 3, 1), 0);
+    expect("连接窗口受限只发 2 字节",
+           (g_ws_cap_len == 9 + 2) ? 1 : 0, 1);
+    memset(&h, 0, sizeof(h));
+    h.length = 4;
+    h.type = NL_H2_FRAME_WINDOW_UPDATE;
+    h.flags = 0;
+    h.stream_id = 0;
+    h2_frame_header_write(wu, &h);
+    wu[9] = 0; wu[10] = 0; wu[11] = 0; wu[12] = 10;
+    g_ws_cap_len = 0;
+    expect("处理连接 WINDOW_UPDATE",
+           h2_process_frame(&g_ws_io, 0, &conn, wu, sizeof(wu), NULL, NULL), 0);
+    expect("连接更新后续发剩余 3 字节",
+           (g_ws_cap_len == 9 + 3) ? 1 : 0, 1);
+
+    h2_connection_cleanup(&conn);
+}
+
 /* 端到端（内存流）验证 nl_http_run_h2_session：SETTINGS 广告、Extended
  * CONNECT 建隧道、DATA 驱动 WS 回调、回调内推送回写 DATA 帧。 */
 typedef struct mock_h2_stream_ctx {
@@ -1056,7 +1138,7 @@ static void test_h2_ws_runner(void) {
     }
     /* 客户端 Extended CONNECT HEADERS */
     {
-        int n = build_h2_connect_headers("CONNECT", "websocket", "/ws",
+        int n = build_h2_connect_headers("CONNECT", "websocket", "/ws", 1,
                                          inbuf + in_len,
                                          sizeof(inbuf) - in_len);
         if (n > 0) in_len += (size_t)n;
@@ -1142,6 +1224,7 @@ int main(void) {
     test_dechunk_safety();
     test_h2_send_headers_split();
     test_h2_websocket();
+    test_h2_ws_flow_control();
     test_h2_ws_runner();
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",

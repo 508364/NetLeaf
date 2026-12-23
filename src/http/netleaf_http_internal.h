@@ -138,6 +138,13 @@ struct nl_http2_stream {
     char protocol[32];
     struct nl_ws_session* ws;   /* 非空=该流已升级为 H2 WebSocket 隧道 */
     void* ws_ctx;               /* H2 WS 发送上下文（common.c 内部类型） */
+    /* 逐流发送队列：按本流/连接流控窗口发送 DATA 帧，窗口不足先暂存，
+     * 收到 WINDOW_UPDATE 后继续；发送队列仅由连接线程访问（无锁）。 */
+    uint8_t* ws_out;
+    size_t   ws_out_len;
+    size_t   ws_out_off;
+    size_t   ws_out_cap;
+    int      ws_window_blocked;
     struct nl_http2_stream* next;
 };
 

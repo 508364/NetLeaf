@@ -8,6 +8,7 @@
 - **接口澄清**：`nl_http_server_*` 只启动明文 HTTP（HTTP/1.1 或 h2c），不再公开 `nl_http_server_enable_tls` / `nlh_server_enable_tls`；HTTPS 服务端统一由 **`nl_https_server_*`** 启动（`nl_https_server_create/enable_http2/start/stop/destroy/set_handler/set_ws_handler/ws_send`）。旧 `nlh_tls_server_*` / `nlh_tls_ws_send` 保留为 deprecated 兼容别名（转发到 `nl_https_server_*`）。明文 HTTP 服务端新增公共 `nl_http_server_set_ws_handler` / `nl_http_ws_send`（短名 `nlh_server_set_ws_handler` / `nlh_ws_send`）。
 - **同端口规则（文档同步）**：h1 的 HTTP 与 h1 WS（Upgrade/101）可同端口；h2 与 h2 WS（RFC 8441 Extended CONNECT）可同端口；h1 连接不能使用 h2 WS（Extended CONNECT），h2 连接也不能使用 h1 WS Upgrade（RFC 9113 禁止 Upgrade），反之亦然。明文 `nl_http_server` 的 `enable_http2` 是监听级开关（h1/h2 互斥）；TLS `nl_https_server` 按 ALPN 每连接选择 h2（Extended CONNECT）或 h1（Upgrade）。
 - **回归测试**：`HttpFramesTest` 新增 H2 WebSocket 协议用例（SETTINGS 广告、Extended CONNECT 200、掩码 TEXT 入站、DATA 封装 TEXT 出站、CLOSE 释放、内存流端到端 `nl_http_run_h2_session`），共 144 项断言；`HttpsWsTest` 改用 `nl_https_server_*` 并保留 core HTTPS/WSS/明文路径用例；Linux glibc 与 musl `ctest` **17/17** 通过。
+- **H2 WS 逐流发送与窗口流控**：每条 H2 WebSocket 流新增独立发送队列（`ws_out` FIFO）与 `ws_window_blocked` 状态；发送按本流 `window_size` 与连接 `connection_window_size` 取最小可用信用切成 DATA 帧（受 remote max_frame_size 上限约束），窗口不足时只入队不阻塞连接线程，收到流级/连接级 `WINDOW_UPDATE` 后按 FIFO 续发；单流待发队列上限 4MB 作为背压保护。队列仅由连接线程访问（无锁单所有者）。`HttpFramesTest` 新增逐流窗口/连接窗口流控用例，总断言 **159 项**通过。
 
 ### HTTPS/WSS 职责修正：https 库回归 tls2/3 与 core HTTP/WS 之间的传输适配层
 

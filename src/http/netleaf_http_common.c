@@ -1619,6 +1619,9 @@ static void h2_ws_stream_cleanup(struct nl_http2_stream* stream) {
         free(stream->ws_ctx);
         stream->ws_ctx = NULL;
     }
+    free(stream->ws_out);
+    stream->ws_out = NULL;
+    stream->ws_out_len = stream->ws_out_off = stream->ws_out_cap = 0;
 }
 
 /* 摘链并释放流：END_STREAM 双向完成或收到 RST 后立即调用，防止
@@ -1955,21 +1958,39 @@ typedef struct h2_ws_ctx {
     struct nl_http_io* io;
     nl_http_handle_t fd;
     uint32_t stream_id;
+    struct nl_http2_stream* stream;
 } h2_ws_ctx_t;
 
-/* WS 帧发送回调：把完整 RFC6455 帧按 remote max_frame_size 切成 DATA 帧 */
-static int h2_ws_send_frame(void* ctx, const void* frame, size_t len) {
-    h2_ws_ctx_t* c = (h2_ws_ctx_t*)ctx;
-    if (!c || !c->io || !c->io->write_h2_frame) return -1;
+/* 逐流发送队列刷新：按本流与连接发送窗口把待发 WS 帧字节切成 DATA 帧发出。
+ * 窗口不足时保留队列并标记 ws_window_blocked，待 WINDOW_UPDATE 续发。
+ * 队列仅由连接线程访问（无锁，单所有者）。 */
+static int h2_ws_flush_stream(struct nl_http2_connection* conn,
+                              struct nl_http_io* io, nl_http_handle_t fd,
+                              struct nl_http2_stream* stream) {
+    if (!conn || !io || !io->write_h2_frame || !stream) return -1;
+    if (stream->ws_out_off >= stream->ws_out_len) {
+        stream->ws_out_off = stream->ws_out_len = 0;
+        stream->ws_window_blocked = 0;
+        return 0;
+    }
     size_t max_chunk = H2_MAX_FRAME_SIZE;
-    if (c->conn && c->conn->remote_settings.max_frame_size > 0 &&
-        c->conn->remote_settings.max_frame_size < max_chunk)
-        max_chunk = c->conn->remote_settings.max_frame_size;
-    const char* p = (const char*)frame;
-    size_t off = 0;
-    while (off < len) {
-        size_t chunk = len - off;
+    if (conn->remote_settings.max_frame_size > 0 &&
+        conn->remote_settings.max_frame_size < max_chunk)
+        max_chunk = conn->remote_settings.max_frame_size;
+
+    while (stream->ws_out_off < stream->ws_out_len) {
+        int credit = stream->window_size;
+        if (conn->connection_window_size < credit)
+            credit = conn->connection_window_size;
+        if (credit <= 0) {
+            stream->ws_window_blocked = 1;   /* 等 WINDOW_UPDATE 续发 */
+            return 0;
+        }
+        size_t avail = stream->ws_out_len - stream->ws_out_off;
+        size_t chunk = avail;
+        if (chunk > (size_t)credit) chunk = (size_t)credit;
         if (chunk > max_chunk) chunk = max_chunk;
+
         uint8_t* buf = (uint8_t*)malloc(9 + chunk);
         if (!buf) return -1;
         struct nl_h2_frame_header h;
@@ -1977,15 +1998,54 @@ static int h2_ws_send_frame(void* ctx, const void* frame, size_t len) {
         h.length = (uint32_t)chunk;
         h.type = NL_H2_FRAME_DATA;
         h.flags = 0;                 /* 隧道保持打开，不置 END_STREAM */
-        h.stream_id = c->stream_id;
+        h.stream_id = stream->id;
         h2_frame_header_write(buf, &h);
-        memcpy(buf + 9, p + off, chunk);
-        int w = c->io->write_h2_frame(c->io, c->fd, buf, 9 + chunk);
+        memcpy(buf + 9, stream->ws_out + stream->ws_out_off, chunk);
+        int w = io->write_h2_frame(io, fd, buf, 9 + chunk);
         free(buf);
         if (w < 0) return -1;
-        off += chunk;
+        stream->window_size -= (int)chunk;
+        if (conn->connection_window_size >= (int)chunk)
+            conn->connection_window_size -= (int)chunk;
+        else
+            conn->connection_window_size = 0;
+        stream->ws_out_off += chunk;
     }
+    stream->ws_out_off = stream->ws_out_len = 0;
+    stream->ws_window_blocked = 0;
     return 0;
+}
+
+/* WS 帧发送回调：按流排队（窗口不足异步续发），不阻塞连接线程 */
+static int h2_ws_send_frame(void* ctx, const void* frame, size_t len) {
+    h2_ws_ctx_t* c = (h2_ws_ctx_t*)ctx;
+    if (!c || !c->io || !c->stream) return -1;
+    if (len == 0) return 0;
+    struct nl_http2_stream* stream = c->stream;
+
+    /* 回收已发前缀（FIFO 保持 WS 帧字节顺序） */
+    if (stream->ws_out_off > 0 && stream->ws_out_off < stream->ws_out_len) {
+        memmove(stream->ws_out, stream->ws_out + stream->ws_out_off,
+                stream->ws_out_len - stream->ws_out_off);
+        stream->ws_out_len -= stream->ws_out_off;
+        stream->ws_out_off = 0;
+    } else if (stream->ws_out_off == stream->ws_out_len) {
+        stream->ws_out_len = stream->ws_out_off = 0;
+    }
+    if (stream->ws_out_len + len > stream->ws_out_cap) {
+        size_t ncap = stream->ws_out_cap ? stream->ws_out_cap : 4096;
+        while (ncap < stream->ws_out_len + len) {
+            if (ncap > (size_t)4 * 1024 * 1024) return -1;  /* 单流背压上限 4MB */
+            ncap *= 2;
+        }
+        uint8_t* nb = (uint8_t*)realloc(stream->ws_out, ncap);
+        if (!nb) return -1;
+        stream->ws_out = nb;
+        stream->ws_out_cap = ncap;
+    }
+    memcpy(stream->ws_out + stream->ws_out_len, frame, len);
+    stream->ws_out_len += len;
+    return h2_ws_flush_stream(c->conn, c->io, c->fd, stream);
 }
 
 /* 发 200 HEADERS 接受 Extended CONNECT（无 END_STREAM，流保持双向） */
@@ -2034,6 +2094,7 @@ static int h2_ws_try_extended_connect(struct nl_http_io* io, nl_http_handle_t fd
     wc->io = io;
     wc->fd = fd;
     wc->stream_id = stream->id;
+    wc->stream = stream;
     if (nl_ws_session_init(ws, h2_ws_send_frame, wc,
                            (nl_ws_session_on_message)conn->ws_on_message,
                            (nl_ws_session_on_close)conn->ws_on_close,
@@ -2319,6 +2380,11 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
                 if (header.stream_id == 0) {
                     int64_t nw = (int64_t)conn->connection_window_size + (int64_t)inc;
                     conn->connection_window_size = (nw > INT32_MAX) ? INT32_MAX : (int)nw;
+                    /* 连接窗口扩大：所有仍有待发 WS 数据的流逐流续发 */
+                    for (struct nl_http2_stream* s = conn->streams; s; s = s->next) {
+                        if (s->ws && s->ws_out_off < s->ws_out_len)
+                            (void)h2_ws_flush_stream(conn, io, fd, s);
+                    }
                 } else {
                     /* 只查不建：迟到的窗口更新不为已释放流重新分配内存 */
                     struct nl_http2_stream* stream = conn->streams;
@@ -2326,6 +2392,8 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
                     if (stream) {
                         int64_t nw = (int64_t)stream->window_size + (int64_t)inc;
                         stream->window_size = (nw > INT32_MAX) ? INT32_MAX : (int)nw;
+                        if (stream->ws && stream->ws_out_off < stream->ws_out_len)
+                            (void)h2_ws_flush_stream(conn, io, fd, stream);
                     }
                 }
             }
