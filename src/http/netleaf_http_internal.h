@@ -304,11 +304,55 @@ struct nl_http_server {
     nl_http_ws_on_message_fn ws_on_message;
     nl_http_ws_on_close_fn ws_on_close;
     void* ws_user_data;
+    /* 事件驱动传输（reactor）的服务器状态；为 NULL 表示走每连接线程路径。
+     * 由平台层按需分配与释放（当前仅在明文 HTTP/1.1 路径启用）。 */
+    void* ev_state;
 };
 
 NL_HTTP_INT_API int nl_http_server_attach_tls(nl_http_server_t* server,
                                               const nl_http_tls_ops_t* ops, void* ctx);
 NL_HTTP_INT_API void nl_http_server_detach_tls(nl_http_server_t* server);
+
+/* ============================================================
+ * 增量 H1 连接状态机（事件驱动传输用）
+ *
+ * 阻塞式 nl_http_run_h1_session 需要一个线程常驻在 recv 上；事件驱动
+ * 传输（reactor）不能阻塞，因此把同一套解析/派发/响应逻辑拆成可喂入
+ * 的增量状态机：调用方负责收字节并喂给 feed，再按 next_output 取走
+ * 待发字节写回 socket。协议语义（keep-alive、400/413/431/414、
+ * Expect: 100-continue、WS 升级、文件流式响应）与阻塞版保持一致。
+ *
+ * 若设置 ws_handler，升级成功后状态机进入 WS 模式：输入字节交给
+ * core WS 会话增量拆帧，WS 回调内推送的帧进入同一输出队列。
+ * ============================================================ */
+typedef struct nl_http_h1_conn nl_http_h1_conn_t;
+
+/* 单连接输出与输入缓冲上限（背压保护：超过则关闭连接） */
+#define NL_HTTP_H1_OUT_LIMIT (16u * 1024u * 1024u)
+
+/* 建立状态机。返回 0 成功，<0 失败（内存）。 */
+NL_HTTP_INT_API int nl_http_h1_conn_init(nl_http_h1_conn_t** out,
+                                         nl_http_handler handler, void* user_data,
+                                         nl_http_ws_on_message_fn ws_on_message,
+                                         nl_http_ws_on_close_fn ws_on_close,
+                                         void* ws_user_data);
+/* 释放状态机及其缓冲（若 WS 会话仍活，先触发 on_close 恰好一次）。 */
+NL_HTTP_INT_API void nl_http_h1_conn_free(nl_http_h1_conn_t* c);
+
+/* 喂入已收到的字节。返回 0=继续，1=需要关闭连接，<0=内部错误。 */
+NL_HTTP_INT_API int nl_http_h1_conn_feed(nl_http_h1_conn_t* c, const char* data, size_t len);
+
+/* 取待发数据（内部缓冲，调用方写出成功字节数后调 consume）。 */
+NL_HTTP_INT_API const char* nl_http_h1_conn_output(const nl_http_h1_conn_t* c, size_t* len);
+NL_HTTP_INT_API void nl_http_h1_conn_consume(nl_http_h1_conn_t* c, size_t n);
+/* 是否还有待发数据 */
+NL_HTTP_INT_API int nl_http_h1_conn_pending_output(const nl_http_h1_conn_t* c);
+/* 连接是否应关闭（对端关闭 / 协议错误 / keep-alive 结束） */
+NL_HTTP_INT_API int nl_http_h1_conn_should_close(const nl_http_h1_conn_t* c);
+/* 是否已升级为 WebSocket（此后输入为 WS 帧） */
+NL_HTTP_INT_API int nl_http_h1_conn_is_ws(const nl_http_h1_conn_t* c);
+/* WS 会话句柄（已升级时非 NULL，供推送用） */
+NL_HTTP_INT_API void* nl_http_h1_conn_ws_handle(const nl_http_h1_conn_t* c);
 
 /* 平台无关连接会话（core HTTP 与 https TLS 适配共用同一份协议状态机）。 */
 NL_HTTP_INT_API int nl_http_run_h1_session(nl_http_stream_t* st,

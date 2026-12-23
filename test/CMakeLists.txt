@@ -326,3 +326,16 @@ if(WIN32)
 endif()
 add_test(NAME ReactorRingTest COMMAND test_reactor)
 set_tests_properties(ReactorRingTest PROPERTIES TIMEOUT 30)
+
+# ----------------------------------------------------------------
+# 15. test_http_event — 事件驱动明文 HTTP/1.1 与 WS 服务端回归
+# ----------------------------------------------------------------
+if(NOT WIN32)
+    add_executable(test_http_event test_http_event.c)
+    target_link_libraries(test_http_event PRIVATE netleaf_core Threads::Threads)
+    if(TARGET netleaf_https)
+        target_link_libraries(test_http_event PRIVATE netleaf_https)
+    endif()
+    add_test(NAME HttpEventTest COMMAND test_http_event)
+    set_tests_properties(HttpEventTest PROPERTIES TIMEOUT 30)
+endif()

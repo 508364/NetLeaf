@@ -2,6 +2,13 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### Linux 明文 HTTP/1.1 服务端改为事件驱动（reactor + 增量连接状态机）
+
+- **增量 H1 连接状态机**（`src/http/netleaf_http_common.c`，接口见 `netleaf_http_internal.h`）：把原先阻塞在 `recv` 上的 `nl_http_run_h1_session` 拆成可喂入的 `nl_http_h1_conn_*`：调用方收字节后 `feed`，再从输出缓冲取走待发字节写回 socket，解析、keep-alive、400/413/431/414、`Expect: 100-continue`、WS 升级与文件响应均与阻塞版同一套扫描/生成逻辑。文件响应只在待发水位低于 64KB 时续读一块，不把整个文件读入内存；输出队列上限 16MB 作背压保护。升级为 WebSocket 后输入交给 core WS 会话增量拆帧，回调内推送进入同一输出队列。
+- **Linux 事件驱动服务端**（`src/linux/optimize/netleaf_http_linux.c`）：明文 `nl_http_server`（未启用 `enable_http2` 且未挂载 TLS 传输）的监听 fd 与每个连接都注册到 `nl_reactor`，accept、读写与协议推进都在 owner 线程回调中完成，不再每连接创建一个线程；accept 使用 `accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)`，监听 fd 转为非阻塞，写返回 `EAGAIN` 时改为关注可写事件，待发空且需要关闭后才关闭连接。TLS（`netleaf_https` 经 `tls_ops`）与 h2c（`enable_http2`）仍走原每连接线程路径，未在本轮变更：TLS 传输适配表目前仍是阻塞 recv/send，若直接放进事件线程会卡住整个 owner，需后续先把 TLS 适配非阻塞化。
+- **回归测试**：新增 `HttpEventTest`（`test/test_http_event.c`，29 项断言）：keep-alive 连续两条请求（第二条带请求体）、请求头/体分片慢客户端、4 条并发连接、`Connection: close` 后服务端主动关闭、WS Upgrade/101 与掩码 TEXT 帧回显。Linux glibc 与 musl `ctest` **19/19** 通过。
+- **范围**：本轮只改了 Linux 平台；macOS 与 Windows 的同类路径仍为每连接线程，待后续迁移。handler 现在在 owner 线程执行，长时间阻塞的 handler 会阻塞该服务器上其余连接。
+
 ### 事件驱动基础设施：无锁 MPMC 环与跨平台 reactor
 
 - **无锁有界 MPMC 环**（`src/common/nl_mpmc_ring.{h,c}`）：基于槽位序号发布协议的多生产者多消费者队列，`push`/`pop` 全程无锁、无系统调用；容量向上取 2 的幂，满时返回 `NL_RING_FULL`、空时返回 `NL_RING_EMPTY`，不阻塞也不丢数据；`close` 后拒绝新入队，消费者仍可取完剩余元素再得到 `NL_RING_CLOSED`。队列只搬运调用方持有的 `void*`，不管理元素生命周期；销毁前须先停止全部生产者与消费者。

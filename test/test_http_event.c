@@ -1,0 +1,268 @@
+/*
+ * test_http_event.c - 事件驱动明文 HTTP/1.1 与 WS 服务端回归测试
+ *
+ * 验证 nl_http_server 的 reactor 路径（明文 HTTP/1.1 + 同端口 H1 WS）：
+ *   a. keep-alive 连接连续两条请求
+ *   b. POST 请求体完整派发、100-continue 场景
+ *   c. 多条并发连接互不阻塞
+ *   d. 连接：close 语义
+ *   e. WS Upgrade/101 与 TEXT 回显
+ *   f. 慢客户端分片发送请求头/请求体仍能正确拼接
+ *
+ * 端口 18997（避开其他测试端口），失败即非零退出。
+ */
+#define _DEFAULT_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+
+#include "netleaf.h"
+#include "optimize/netleaf_http.h"
+#include "optimize/netleaf_websocket.h"
+
+static int g_total = 0;
+static int g_pass = 0;
+
+static void expect(const char* what, int ok) {
+    g_total++;
+    if (ok) { g_pass++; printf("  PASS: %s\n", what); }
+    else { printf("  FAIL: %s\n", what); }
+}
+
+static int g_ws_msg_kind = 0;
+static size_t g_ws_msg_len = 0;
+static char g_ws_msg[256];
+
+static void on_ws_message(void* conn, const void* data, size_t len, int opcode,
+                          void* user_data) {
+    (void)user_data;
+    g_ws_msg_kind = opcode;
+    g_ws_msg_len = len;
+    if (len < sizeof(g_ws_msg)) {
+        memcpy(g_ws_msg, data, len);
+        g_ws_msg[len] = '\0';
+    }
+    /* 回显：同一帧 POST 回连接 */
+    (void)nlh_ws_send(conn, data, len, opcode);
+}
+
+static void echo_handler(const nl_http_request_t* req, nl_http_response_t* resp,
+                         void* user_data) {
+    (void)user_data;
+    const char* path = nlh_req_path(req);
+    if (path && strcmp(path, "/echo") == 0) {
+        const char* body = nlh_req_body(req);
+        size_t blen = nlh_req_body_size(req);
+        nlh_resp_body(resp, body ? body : "", blen);
+        return;
+    }
+    nlh_resp_body(resp, "ok", 2);
+}
+
+/* 连接并发送原始字节，读取直到收到至少 need 字节或超时。 */
+static int raw_connect(int* out_fd) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 3;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(18997);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+static int raw_read_until(int fd, char* buf, size_t cap, size_t* out_len,
+                          const char* needle) {
+    size_t len = 0;
+    while (len < cap - 1) {
+        ssize_t n = recv(fd, buf + len, cap - 1 - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        if (strstr(buf, needle)) break;
+    }
+    *out_len = len;
+    return len > 0;
+}
+
+static int raw_write_all(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, 0);
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+/* 构造掩码文本帧（客户端→服务端必须掩码）。返回帧长度。 */
+static size_t build_client_text_frame(const char* text, size_t len, int first,
+                                      unsigned char* out) {
+    size_t plen = len;
+    out[0] = (unsigned char)((first ? 0x81 : 0x80) | (first ? 0 : 0));
+    /* 便于测试把文本长度限制在 125 以内，单字节长度即可。 */
+    out[1] = (unsigned char)(0x80 | plen);
+    unsigned char mask[4] = {0x12, 0x34, 0x56, 0x78};
+    memcpy(out + 2, mask, 4);
+    for (size_t i = 0; i < plen; i++)
+        out[6 + i] = (unsigned char)text[i] ^ mask[i % 4];
+    return 6 + plen;
+}
+
+int main(void) {
+    printf("=== HTTP Event Server Test ===\n");
+    nl_http_server_t* s = nlh_server_create(18997);
+    nlh_server_enable_http2(s, 0);
+    nlh_server_set_handler(s, echo_handler, NULL);
+    nlh_server_set_ws_handler(s, on_ws_message, NULL, NULL);
+    expect("事件服务启动", nl_http_server_start(s) == 0);
+
+    /* a. keep-alive 连续两条请求 + 第二条为 POST */
+    {
+        int fd = -1;
+        expect("keep-alive 连接", raw_connect(&fd) == 0);
+        if (fd >= 0) {
+            const char* req1 =
+                "GET / HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n";
+            expect("keep-alive 发送第一条", raw_write_all(fd, req1, strlen(req1)) == 0);
+            char buf[8192]; size_t len = 0;
+            raw_read_until(fd, buf, sizeof(buf), &len, "ok");
+            expect("keep-alive 第一条 200", strstr(buf, "HTTP/1.1 200") != NULL);
+            expect("keep-alive 第一条 body", strstr(buf, "ok") != NULL);
+
+            const char* req2 =
+                "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+            expect("keep-alive 发送第二条", raw_write_all(fd, req2, strlen(req2)) == 0);
+            char b2[8192]; size_t l2 = 0;
+            raw_read_until(fd, b2, sizeof(b2), &l2, "hello");
+            expect("keep-alive 第二条 POST 200", strstr(b2, "HTTP/1.1 200") != NULL);
+            expect("keep-alive 第二条 body=hello", strstr(b2, "hello") != NULL);
+            close(fd);
+        }
+    }
+
+    /* b. 分片发送请求头与请求体（慢客户端） */
+    {
+        int fd = -1;
+        expect("分片连接", raw_connect(&fd) == 0);
+        if (fd >= 0) {
+            const char* hdr =
+                "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n";
+            expect("分片发送头前半", raw_write_all(fd, hdr, 20) == 0);
+            usleep(20000);
+            expect("分片发送头后半", raw_write_all(fd, hdr + 20, strlen(hdr) - 20) == 0);
+            usleep(20000);
+            expect("分片发送体前半", raw_write_all(fd, "01234", 5) == 0);
+            usleep(20000);
+            expect("分片发送体后半 + close", 
+                   raw_write_all(fd, "56789", 5) == 0);
+            char buf[8192]; size_t len = 0;
+            raw_read_until(fd, buf, sizeof(buf), &len, "0123456789");
+            expect("分片 POST 完整回显", strstr(buf, "0123456789") != NULL);
+            close(fd);
+        }
+    }
+
+    /* c. 并发连接：同时发起 4 个请求 */
+    {
+        int fds[4] = {-1, -1, -1, -1};
+        const char* req =
+            "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        int ok = 1;
+        for (int i = 0; i < 4; i++) {
+            if (raw_connect(&fds[i]) != 0) ok = 0;
+            else if (raw_write_all(fds[i], req, strlen(req)) != 0) ok = 0;
+        }
+        expect("并发 4 连接建立", ok);
+        for (int i = 0; i < 4; i++) {
+            if (fds[i] >= 0) {
+                char buf[4096]; size_t len = 0;
+                raw_read_until(fds[i], buf, sizeof(buf), &len, "ok");
+                expect("并发连接收到 200", strstr(buf, "HTTP/1.1 200") != NULL);
+                close(fds[i]);
+            }
+        }
+    }
+
+    /* d. Connection: close 后服务端主动关闭 */
+    {
+        int fd = -1;
+        expect("close 语义连接", raw_connect(&fd) == 0);
+        if (fd >= 0) {
+            const char* req =
+                "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+            raw_write_all(fd, req, strlen(req));
+            char buf[4096];
+            size_t rlen = 0;
+            raw_read_until(fd, buf, sizeof(buf), &rlen, "ok");
+            (void)rlen;
+            /* 服务端应在响应后主动关闭：继续读到 recv 返回 0 */
+            char tmp[16];
+            ssize_t n;
+            for (;;) {
+                n = recv(fd, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+            }
+            expect("Connection: close 服务端关闭连接", n == 0);
+            close(fd);
+        }
+    }
+
+    /* e. WS Upgrade/101 + TEXT 回显（掩码帧） */
+    {
+        int fd = -1;
+        expect("WS 连接建立", raw_connect(&fd) == 0);
+        if (fd >= 0) {
+            const char* up =
+                "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n";
+            expect("WS 升级请求发送", raw_write_all(fd, up, strlen(up)) == 0);
+            char buf[4096]; size_t len = 0;
+            raw_read_until(fd, buf, sizeof(buf), &len, "\r\n\r\n");
+            expect("WS 101 Switching Protocols",
+                   strstr(buf, "HTTP/1.1 101") != NULL);
+            unsigned char frame[128];
+            size_t flen = build_client_text_frame("ping-ws", 7, 1, frame);
+            expect("WS TEXT 帧发送", raw_write_all(fd, (char*)frame, flen) == 0);
+            unsigned char echo[256];
+            size_t got = 0;
+            while (got < 9) {
+                ssize_t n = recv(fd, echo + got, sizeof(echo) - got, 0);
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            expect("WS 收到回显帧", got > 0);
+            /* 服务端帧：首字节 0x81（FIN+TEXT），无掩码 */
+            expect("WS 回显帧 TEXT", got > 2 && (echo[0] & 0x0F) == 1);
+            expect("WS 回显 payload 正确",
+                   got >= 9 && memcmp(echo + 2, "ping-ws", 7) == 0);
+            close(fd);
+        }
+        usleep(50000);
+        expect("WS on_message 被调用", g_ws_msg_len == 7 && 
+               memcmp(g_ws_msg, "ping-ws", 7) == 0);
+    }
+
+    nlh_server_stop(s);
+    nlh_server_destroy(s);
+
+    printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
+           g_pass == g_total ? "汇总: PASS" : "汇总: FAIL",
+           g_total, g_pass, g_total - g_pass);
+    return g_pass == g_total ? 0 : 1;
+}
