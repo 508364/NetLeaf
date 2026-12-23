@@ -2,6 +2,15 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### 事件驱动基础设施：无锁 MPMC 环与跨平台 reactor
+
+- **无锁有界 MPMC 环**（`src/common/nl_mpmc_ring.{h,c}`）：基于槽位序号发布协议的多生产者多消费者队列，`push`/`pop` 全程无锁、无系统调用；容量向上取 2 的幂，满时返回 `NL_RING_FULL`、空时返回 `NL_RING_EMPTY`，不阻塞也不丢数据；`close` 后拒绝新入队，消费者仍可取完剩余元素再得到 `NL_RING_CLOSED`。队列只搬运调用方持有的 `void*`，不管理元素生命周期；销毁前须先停止全部生产者与消费者。
+- **固定 owner 线程的 reactor**（`src/common/nl_reactor.{h,c}`）：每个 reactor 由一个 owner 线程运行，`add/mod/del` 与 IO 回调只在 owner 线程执行，因此连接状态无需加锁；其它线程通过 `nl_reactor_post`（经上述无锁环）或 `nl_reactor_call_later/call_every` 投递任务，`nl_reactor_stop` 可跨线程调用并立即唤醒等待。定时器为 owner 线程私有链表，`cancel_timer` 支持在定时器回调内取消自身。
+- **平台后端**：Linux `epoll`、macOS `kqueue`（`nl_reactor_posix.c`，唤醒通道为非阻塞管道）、Windows `WSAPoll`（`nl_reactor_win32.c`，唤醒通道为回环 socket 对）；上层接口一致。Windows 与 macOS 分支未做实机验证。
+- **等待语义修正**：`run_once` 取走任务后清空唤醒通道并复查队列，避免上一批任务残留的唤醒字节让下一次等待立即空转返回、未到期定时器被推迟一轮。
+- **回归测试**：新增 `ReactorRingTest`（`test/test_reactor.c`，35 项断言）：环的容量/FIFO/满空/关闭语义、4 生产者 × 10000 条并发入队无重复无丢失、socket 读事件、一次性与周期定时器、回调所在线程检查、定时器回调内自取消、跨线程 1000 次 post、跨线程 stop 提前返回。Linux glibc 与 musl `ctest` **18/18** 通过。
+- **范围**：本项只提供公共底座并接入构建，尚未改造任何现有服务端或引擎；HTTP/HTTPS/WS/H2 等仍保持每连接线程模型。跨线程投递仍需为每个任务分配一个小对象，无锁的是队列与唤醒路径。
+
 ### H2 WebSocket（RFC 8441 Extended CONNECT）与 HTTP/HTTPS 服务端接口澄清
 
 - **H2 WebSocket（RFC 8441）**：core HTTP/2 层新增加 SETTINGS `ENABLE_CONNECT_PROTOCOL`(0x8) 广告与 `:protocol` 伪头解析；收到 `:method=CONNECT` + `:protocol=websocket` 的扩展 CONNECT 时回 `:status=200` HEADERS（不置 END_STREAM）并保持流双向，DATA 帧载荷承载 RFC 6455 帧（客户端→服务端仍强制掩码）。WS 会话重构为 push 模型（`nl_ws_session_init/feed/finish/send`），H1 Upgrade 与 H2 DATA 帧共用同一份 core 帧解析/派发/控制帧逻辑；H2 WS 流释放、RST_STREAM 与连接清理均触发 on_close 恰好一次。`nl_http_server` 与 `nl_https_server` 均可通过 `set_ws_handler` 获得同端口 WS：h1 模式走 Upgrade/101，h2/h2c 模式走 Extended CONNECT。

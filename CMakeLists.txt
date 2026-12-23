@@ -266,6 +266,11 @@ set(NETLEAF_COMMON_SOURCES
     src/common/nl_uri.c
     src/common/nl_filesrv.c
     src/common/nl_logsys.c
+    # 无锁跨线程队列与固定 owner 线程事件层
+    src/common/nl_mpmc_ring.c
+    src/common/nl_reactor.c
+    $<$<PLATFORM_ID:Windows>:src/common/nl_reactor_win32.c>
+    $<$<NOT:$<PLATFORM_ID:Windows>>:src/common/nl_reactor_posix.c>
     # 第205轮 WSS：WS-over-TLS 运行时后端（三平台共用；运行时 dlopen
     # netleaf_tls3/tls2，核心库不直接链接 TLS 扩展以避免循环依赖）
     src/common/nl_ws_tls.c

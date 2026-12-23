@@ -315,3 +315,14 @@ if(WIN32)
 endif()
 target_include_directories(test_platforms PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME PlatformMetadataTest COMMAND test_platforms)
+
+# ----------------------------------------------------------------
+# 14. test_reactor — 无锁队列 / 跨平台事件层回归
+# ----------------------------------------------------------------
+add_executable(test_reactor test_reactor.c)
+target_link_libraries(test_reactor PRIVATE netleaf_core Threads::Threads)
+if(WIN32)
+    target_link_libraries(test_reactor PRIVATE ${NL_TEST_SYS_LIBS})
+endif()
+add_test(NAME ReactorRingTest COMMAND test_reactor)
+set_tests_properties(ReactorRingTest PROPERTIES TIMEOUT 30)
