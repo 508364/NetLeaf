@@ -2344,6 +2344,7 @@ static const nl_px_pool_ops g_pr_pool_ops = {
  * 把现有 pr_* 数组 + epfd 封装为独立引擎实例，
  * server 持有 engines[N]，单实例先跑通，后续扩展为 SO_REUSEPORT 多实例。
  * ------------------------------------------------------------------ */
+typedef struct pr_tls_owner pr_tls_owner_t;
 typedef struct {
     int      epfd;              // epoll fd（-1=未启用）
     int      sock;              // 本实例监听 socket
@@ -2389,6 +2390,7 @@ typedef struct {
     int64_t*  pr_last_active_ms; // [idx] -> 最后活跃时间（ms，clock_gettime(CLOCK_MONOTONIC)）
     // HTTPS 上游 TLS 隧道：线程完成回收 + 唤醒管道（单线程引擎不能被隧道线程直接改 ring）
     int*      pr_tls_done;      // [idx] -> 隧道线程已结束，等待引擎回收槽位
+    pr_tls_owner_t** pr_tls_hdl;// [idx] -> 活动 TLS/H2 隧道所有权句柄（可随槽位迁移）
     int       wake_pipe[2];     // [0]=读端（注册 epoll），[1]=隧道线程写端
     volatile int pr_tls_threads; // 存活隧道线程数（拆卸时等待归零）
     // 第188轮：运行时伸缩状态。scale_state 受 server->engine_lock 保护写入，
@@ -2439,6 +2441,22 @@ typedef struct pr_mig_item {
     nl_web_route_t* route_ptr;  // server 级路由表共享，跨实例直用（步骤2复核）
     nl_px_upstate up;           // 上游 framing 状态（空闲=reset 后快照）
     char*    hbuf;             // 8KB 首包缓冲（所有权转移）
+    /* ---- TLS/H2 隧道迁移扩展字段（is_tls=1 时有意义） ---- */
+    int  is_tls;               // 1=TLS/H2 隧道槽（线程独占 fd，迁移只需转移槽位与句柄）
+    int  ufd;                  // 上游 fd（TLS 隧道用；普通连接为 0）
+    pr_tls_owner_t* tls_owner; // 隧道线程完成通知所有权句柄（目标引擎接管）
+    char*    hbuf_out;
+    char*    up_buf;
+    char*    up_key;
+    char*    outbuf;
+    void*    body_src;
+    int64_t  body_remain;
+    int64_t  body_offset;
+    uint8_t  body_kind;
+    uint8_t  use_chunked;
+    int64_t  req_drain;
+    char*    acc;
+    int      acc_st;
     struct pr_mig_item* next;
 } pr_mig_item_t;
 
@@ -2846,6 +2864,65 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_BODY_FILE  2  // 文件流式（file 路由，fread 块）
 #define PR_BODY_SENDFILE 3  // P10: sendfile 零拷贝（file 路由，Linux 专用）
 
+/* TLS/H2 隧道所有权句柄：隧道线程完成时通过它找到当前所属引擎与槽位。
+ * 迁移时在锁内把 (eng, idx) 交给目标引擎，实现跨引擎线程槽位迁移而不中断
+ * TLS 会话；completed=1 表示隧道线程已结束（但可能尚未被引擎回收）。 */
+struct pr_tls_owner {
+    pthread_mutex_t lock;
+    nl_web_engine_t* eng;
+    int idx;
+    int completed;
+};
+
+static void pr_tls_owner_free(pr_tls_owner_t* o) {
+    if (!o) return;
+    /* 与 tunnel 线程完成路径的锁同步：若线程仍在锁内，等其解锁后再销毁。 */
+    pthread_mutex_lock(&o->lock);
+    pthread_mutex_unlock(&o->lock);
+    pthread_mutex_destroy(&o->lock);
+    free(o);
+}
+
+/* 隧道线程完成统一切口：写结束后把完成标记投递到当前所属引擎，并唤醒其
+ * 事件循环；若槽位正处于迁移途中（idx=-1），仅置 completed 并唤醒目标，
+ * 由目标导入时直接回收。 */
+static void pr_tls_thread_finish(pr_tls_owner_t* o) {
+    if (!o) return;
+    nl_web_engine_t* eng;
+    int idx, wp;
+    pthread_mutex_lock(&o->lock);
+    o->completed = 1;
+    eng = o->eng;
+    idx = o->idx;
+    if (eng && idx >= 0 && idx < eng->cap) {
+        eng->pr_fd_client[idx] = -1;
+        eng->pr_fd_upstream[idx] = 0;
+        __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
+    }
+    wp = (eng && eng->wake_pipe[1] > 0) ? eng->wake_pipe[1] : -1;
+    pthread_mutex_unlock(&o->lock);
+    if (wp > 0) {
+        char b = 1;
+        ssize_t wn = write(wp, &b, 1);
+        (void)wn;
+    }
+    if (eng) __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+}
+
+/* 放弃尚未完成的隧道句柄：置 eng=NULL 让线程结束时不写任何引擎，并接管其
+ * pr_tls_threads 计数（线程不会再递减）。返回 1=线程已完成，可安全释放。 */
+static int pr_tls_owner_orphan(pr_tls_owner_t* o) {
+    if (!o) return 1;
+    int done;
+    nl_web_engine_t* prev = NULL;
+    pthread_mutex_lock(&o->lock);
+    done = o->completed;
+    if (!done) { prev = o->eng; o->eng = NULL; o->idx = -1; }
+    pthread_mutex_unlock(&o->lock);
+    if (!done && prev) __atomic_sub_fetch(&prev->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    return done;
+}
+
 // 给 proxy 连接分配 ring 槽（O(1) 取回收栈顶），失败返回 -1
 static int pr_alloc_slot(nl_web_engine_t* eng) {
     if (eng->count >= eng->cap || eng->free_top < 0) return -1;
@@ -2895,6 +2972,10 @@ static void pr_acc_flush(nl_web_engine_t* eng, int idx) {
 static void pr_free_slot(nl_web_engine_t* eng, int idx) {
     if (idx < 0 || idx >= eng->cap) return;
     pr_acc_flush(eng, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
+    if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx]) {
+        pr_tls_owner_free(eng->pr_tls_hdl[idx]);
+        eng->pr_tls_hdl[idx] = NULL;
+    }
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
      * PR_PHASE_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
      * 必须在清理 pr_route_ptr/pr_state 之前执行（回调要取路由与 user_data）。 */
@@ -2955,6 +3036,7 @@ static void pr_free_slot(nl_web_engine_t* eng, int idx) {
 typedef struct pr_tls_tunnel_arg_linux {
     nl_web_engine_t* eng;
     int  idx;
+    pr_tls_owner_t* owner;
     int  cfd, ufd;
     int  init_len;
     char* init;
@@ -2967,6 +3049,7 @@ static void* pr_tls_tunnel_thread_linux(void* param) {
     int idx = a->idx, cfd = a->cfd, ufd = a->ufd;
     int init_len = a->init_len;
     char* init = a->init;
+    pr_tls_owner_t* owner = a->owner;
     char host[512];
     memcpy(host, a->host, sizeof(host));
     free(a);
@@ -2993,15 +3076,9 @@ static void* pr_tls_tunnel_thread_linux(void* param) {
                                    init, init_len, 60000);
     }
     free(init);
-
-    eng->pr_fd_client[idx] = -1;
-    eng->pr_fd_upstream[idx] = 0;
-    __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
-    char b = 1;
-    int wp1 = __atomic_load_n(&eng->wake_pipe[1], __ATOMIC_ACQUIRE);  /* 隧道线程跨线程读 */
-    ssize_t wn = wp1 > 0 ? write(wp1, &b, 1) : -1;
-    (void)wn;
-    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
+    (void)eng;
+    (void)idx;
+    pr_tls_thread_finish(owner);
     return NULL;
 }
 
@@ -3035,6 +3112,24 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
     a->init_len = init_len;
     a->eng = eng;
     a->idx = idx;
+    pr_tls_owner_t* owner = (pr_tls_owner_t*)calloc(1, sizeof(*owner));
+    if (!owner) {
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        close(ufd);
+        eng->pr_fd_client[idx] = -1;
+        eng->pr_fd_upstream[idx] = 0;
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    pthread_mutex_init(&owner->lock, NULL);
+    owner->eng = eng;
+    owner->idx = idx;
+    owner->completed = 0;
+    a->owner = owner;
+    if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
     a->cfd = cfd;
     a->ufd = ufd;
     snprintf(a->host, sizeof(a->host), "%s", host ? host : "");
@@ -3047,6 +3142,8 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
     pthread_t th;
     if (nl_thread_create(&th, pr_tls_tunnel_thread_linux, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        pr_tls_owner_free(owner);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -3067,6 +3164,7 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
 typedef struct pr_h2_arg_linux {
     nl_web_engine_t* eng;
     int  idx;
+    pr_tls_owner_t* owner;
     int  cfd;
     int  init_len;
     int  is_upgrade;
@@ -3079,6 +3177,7 @@ static void* pr_h2_thread_linux(void* param) {
     int idx = a->idx, cfd = a->cfd;
     int init_len = a->init_len, is_upgrade = a->is_upgrade;
     char* init = a->init;
+    pr_tls_owner_t* owner = a->owner;
     unsigned short port = (unsigned short)eng->server->port;
     free(a);
 
@@ -3087,14 +3186,9 @@ static void* pr_h2_thread_linux(void* param) {
                               eng->server, &g_pr_local_ops_linux);
     free(init);
 
-    eng->pr_fd_client[idx] = -1;
-    eng->pr_fd_upstream[idx] = 0;
-    __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
-    char b = 1;
-    int wp1 = __atomic_load_n(&eng->wake_pipe[1], __ATOMIC_ACQUIRE);  /* 隧道线程跨线程读 */
-    ssize_t wn = wp1 > 0 ? write(wp1, &b, 1) : -1;
-    (void)wn;
-    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_RELEASE);
+    (void)eng;
+    (void)idx;
+    pr_tls_thread_finish(owner);
     return NULL;
 }
 
@@ -3126,6 +3220,23 @@ static int pr_h2_start_bridge_linux(nl_web_engine_t* eng, int idx, int cfd,
     a->init_len = init_len;
     a->eng = eng;
     a->idx = idx;
+    pr_tls_owner_t* owner = (pr_tls_owner_t*)calloc(1, sizeof(*owner));
+    if (!owner) {
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        eng->pr_fd_client[idx] = -1;
+        eng->pr_fd_upstream[idx] = 0;
+        pr_free_slot(eng, idx);
+        return 0;
+    }
+    pthread_mutex_init(&owner->lock, NULL);
+    owner->eng = eng;
+    owner->idx = idx;
+    owner->completed = 0;
+    a->owner = owner;
+    if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
     a->cfd = cfd;
     a->is_upgrade = is_upgrade;
 
@@ -3136,6 +3247,8 @@ static int pr_h2_start_bridge_linux(nl_web_engine_t* eng, int idx, int cfd,
     pthread_t th;
     if (nl_thread_create(&th, pr_h2_thread_linux, a) != 0) {
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        pr_tls_owner_free(owner);
         free(a->init);
         free(a);
         send_http_error(cfd, 502, "Bad Gateway");
@@ -3292,10 +3405,73 @@ static int pr_register(nl_web_engine_t* eng, int idx, int cfd, int ufd) {
  * 与隧道一律不迁。
  * ============================================================ */
 
+/* TLS/H2 隧道槽导出：隧道线程仍持有 fd 与 TLS 会话，这里只把“槽位所有权 +
+ * 完成通知目标”交给目标引擎；不中断会话、不 close fd。 */
+static int pr_mig_export_tls(nl_web_engine_t* eng, int idx, pr_mig_item_t* it,
+                             nl_web_engine_t* dst) {
+    if (!eng->pr_tls_hdl || !eng->pr_tls_hdl[idx]) return -1;
+    pr_tls_owner_t* o = eng->pr_tls_hdl[idx];
+    pthread_mutex_lock(&o->lock);
+    if (o->completed || eng->pr_tls_done[idx]) {
+        pthread_mutex_unlock(&o->lock);
+        return -1;
+    }
+    /* 迁移途中 idx=-1：隧道线程完成时只置 completed 并唤醒目标，不写源槽。 */
+    o->eng = dst;
+    o->idx = -1;
+    __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&dst->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&o->lock);
+
+    it->is_tls = 1;
+    it->tls_owner = o;
+    it->cfd = eng->pr_fd_client[idx];
+    it->ufd = eng->pr_fd_upstream[idx];
+    it->src_slot = idx;
+    if (eng->pr_peer_ip) memcpy(it->peer_ip, eng->pr_peer_ip[idx], 48);
+    else it->peer_ip[0] = '\0';
+    it->state = eng->pr_state[idx];
+    it->hdr_len = eng->pr_hdr_len[idx];
+    it->remain = eng->pr_remain[idx];
+    it->role = eng->pr_role[idx];
+    it->phase = eng->pr_phase[idx];
+    it->out_len = eng->pr_out_len[idx];
+    it->out_off = eng->pr_out_off[idx];
+    it->last_active_ms = eng->pr_last_active_ms[idx];
+    it->route_idx = eng->pr_route_idx[idx];
+    it->route_ptr = eng->pr_route_ptr ? eng->pr_route_ptr[idx] : NULL;
+    it->up = eng->pr_up[idx];
+    it->hbuf = eng->pr_hbuf[idx];
+    eng->pr_hbuf[idx] = NULL;
+    it->hbuf_out = eng->pr_hbuf_out[idx];
+    eng->pr_hbuf_out[idx] = NULL;
+    it->up_buf = eng->pr_up_buf[idx];
+    eng->pr_up_buf[idx] = NULL;
+    it->up_key = eng->pr_up_key ? eng->pr_up_key[idx] : NULL;
+    if (eng->pr_up_key) eng->pr_up_key[idx] = NULL;
+    it->outbuf = eng->pr_outbuf[idx];
+    eng->pr_outbuf[idx] = NULL;
+    it->body_src = eng->pr_body_src[idx];
+    eng->pr_body_src[idx] = NULL;
+    it->body_remain = eng->pr_body_remain[idx];
+    it->body_offset = eng->pr_body_offset[idx];
+    it->body_kind = eng->pr_body_kind[idx];
+    it->use_chunked = eng->pr_use_chunked[idx];
+    it->req_drain = eng->pr_req_drain[idx];
+    it->acc = eng->pr_acc ? eng->pr_acc[idx] : NULL;
+    if (eng->pr_acc) eng->pr_acc[idx] = NULL;
+    it->acc_st = eng->pr_acc_st ? eng->pr_acc_st[idx] : 0;
+    /* 句柄已转移；源 free_slot 不得再释放它 */
+    eng->pr_tls_hdl[idx] = NULL;
+    return 0;
+}
+
 /* 源侧：把空闲槽状态搬进交接项（hbuf 所有权转移）。0=成功，-1=不满足条件。 */
-static int pr_mig_export(nl_web_engine_t* eng, int idx, pr_mig_item_t* it) {
+static int pr_mig_export(nl_web_engine_t* eng, int idx, pr_mig_item_t* it,
+                         nl_web_engine_t* dst) {
     if (!(eng->pr_state[idx] & PR_ST_ACTIVE)) return -1;
-    if (eng->pr_state[idx] & PR_ST_TLS) return -1;                    /* 隧道不迁 */
+    if (eng->pr_state[idx] & PR_ST_TLS)
+        return pr_mig_export_tls(eng, idx, it, dst);
     if (eng->pr_phase[idx] != PR_PHASE_READ_REQ) return -1;           /* WS/在途不迁 */
     if (eng->pr_role[idx] != PR_ROLE_LOCAL) return -1;                /* 首版只迁 LOCAL */
     if (eng->pr_out_len[idx] != eng->pr_out_off[idx]) return -1;      /* 有 in-flight 响应 */
@@ -3341,6 +3517,8 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
     if (dst_idx < 0 || dst_idx >= s->engine_count || dst_idx == eng->idx) return;
     nl_web_engine_t* dst = &s->engines[dst_idx];
     if (__atomic_load_n(&dst->scale_state, __ATOMIC_ACQUIRE) != 1) return;
+    int dst_free = dst->cap - __atomic_load_n(&dst->count, __ATOMIC_RELAXED);
+    if (dst_free <= 0) return;
 
     /* 收集空闲候选（完整判定在 export 内，这里只做粗筛减少 malloc） */
     int* cand = (int*)malloc(sizeof(int) * (size_t)(eng->cap > 0 ? eng->cap : 1));
@@ -3353,6 +3531,11 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
     int nc = 0;
     for (int si = 0; si < eng->cap; si++) {
         if (!(eng->pr_state[si] & PR_ST_ACTIVE)) continue;
+        if (eng->pr_state[si] & PR_ST_TLS) {
+            /* TLS/H2 隧道槽：隧道线程独占 fd，迁移只需转移槽位与完成通知句柄 */
+            if (eng->pr_tls_hdl && eng->pr_tls_hdl[si]) cand[nc++] = si;
+            continue;
+        }
         if (eng->pr_phase[si] != PR_PHASE_READ_REQ) continue;
         if (eng->pr_role[si] != PR_ROLE_LOCAL) continue;
         cand[nc++] = si;
@@ -3362,6 +3545,7 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
     int cb = __atomic_load_n(&dst->count, __ATOMIC_RELAXED);
     int diff = (ca - cb) / 2;
     int m = nc < diff ? nc : diff;
+    if (m > dst_free) m = dst_free;   /* 目标剩余槽位上限，降低导入失败概率 */
     if (m <= 0) { free(cand); return; }
 
     /* 第108轮：两遍执行——先全部导出（账目定稿），再入队（元数据就绪）。
@@ -3391,7 +3575,7 @@ static void pr_mig_src_flush(nl_web_engine_t* eng) {
             src_failed++;
             continue;
         }
-        if (pr_mig_export(eng, cand[i], it) != 0) { free(it); skipped++; continue; }
+        if (pr_mig_export(eng, cand[i], it, dst) != 0) { free(it); skipped++; continue; }
         /* 摘 epoll（fd 不 close）→ 归还源槽（free_slot 不碰 fd，hbuf 已转移） */
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, it->cfd, NULL);
         pr_free_slot(eng, cand[i]);
@@ -3450,10 +3634,79 @@ static void pr_mig_dst_drain(nl_web_engine_t* eng) {
             nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIGRATE_FAIL,
                              "Web: migration failed: target slot unavailable (engine %d -> %d, fd %d closed)",
                              it->src_eng, eng->idx, it->cfd);
-            close(it->cfd);
-            free(it->hbuf);
+            if (it->is_tls) {
+                /* TLS 项：隧道线程仍持有 fd 与 TLS 会话，不能只 close 客户端 fd；
+                 * 交还源引擎回收（句柄已在导出时指向目标，这里改回源会引发竞态）。
+                 * 安全做法：关闭双方 fd 让隧道线程自行收尾，句柄待线程结束后释放。 */
+                if (it->cfd >= 0) close(it->cfd);
+                if (it->ufd > 0) close(it->ufd);
+                if (it->hbuf) free(it->hbuf);
+                if (it->hbuf_out) free(it->hbuf_out);
+                if (it->up_buf) free(it->up_buf);
+                if (it->up_key) free(it->up_key);
+                if (it->outbuf) free(it->outbuf);
+                if (it->acc) free(it->acc);
+            } else {
+                close(it->cfd);
+                free(it->hbuf);
+            }
             free(it);
             failed++;
+            it = nx;
+            continue;
+        }
+        if (it->is_tls) {
+            /* TLS/H2 隧道槽导入：fd 与 TLS 会话仍由隧道线程持有，
+             * 这里接管槽位状态、缓冲与完成通知句柄，不登记 epoll。 */
+            eng->pr_fd_client[idx] = it->cfd;
+            eng->pr_fd_upstream[idx] = it->ufd;
+            if (eng->pr_peer_ip) memcpy(eng->pr_peer_ip[idx], it->peer_ip, 48);
+            eng->pr_state[idx] = it->state;
+            eng->pr_hbuf[idx] = it->hbuf;
+            eng->pr_hdr_len[idx] = it->hdr_len;
+            eng->pr_remain[idx] = it->remain;
+            eng->pr_role[idx] = it->role;
+            eng->pr_phase[idx] = it->phase;
+            eng->pr_out_len[idx] = it->out_len;
+            eng->pr_out_off[idx] = it->out_off;
+            if (eng->pr_outbuf[idx]) { free(eng->pr_outbuf[idx]); eng->pr_outbuf[idx] = NULL; }
+            eng->pr_outbuf[idx] = it->outbuf;
+            eng->pr_body_src[idx] = it->body_src;
+            eng->pr_body_remain[idx] = it->body_remain;
+            eng->pr_body_kind[idx] = it->body_kind;
+            eng->pr_body_offset[idx] = it->body_offset;
+            eng->pr_use_chunked[idx] = it->use_chunked;
+            eng->pr_req_drain[idx] = it->req_drain;
+            eng->pr_last_active_ms[idx] = it->last_active_ms;
+            eng->pr_up[idx] = it->up;
+            if (eng->pr_up_key) { free(eng->pr_up_key[idx]); eng->pr_up_key[idx] = it->up_key; }
+            eng->pr_hbuf_out[idx] = it->hbuf_out;
+            eng->pr_up_buf[idx] = it->up_buf;
+            eng->pr_route_idx[idx] = it->route_idx;
+            if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = it->route_ptr;
+            if (eng->pr_acc) { free(eng->pr_acc[idx]); eng->pr_acc[idx] = it->acc; }
+            if (eng->pr_acc_st) eng->pr_acc_st[idx] = it->acc_st;
+            if (eng->pr_tls_done) eng->pr_tls_done[idx] = 0;
+            if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = it->tls_owner;
+
+            int completed = 0;
+            if (it->tls_owner) {
+                pthread_mutex_lock(&it->tls_owner->lock);
+                it->tls_owner->eng = eng;
+                it->tls_owner->idx = idx;
+                completed = it->tls_owner->completed;
+                pthread_mutex_unlock(&it->tls_owner->lock);
+            }
+            if (completed) {
+                /* 隧道线程已结束：fd 已关闭，直接回收槽位（不挂 epoll） */
+                __atomic_store_n(&eng->pr_tls_done[idx], 1, __ATOMIC_RELEASE);
+                eng->pr_state[idx] &= (uint8_t)~PR_ST_ACTIVE;
+                eng->pr_fd_client[idx] = -1;
+                eng->pr_fd_upstream[idx] = 0;
+                pr_free_slot(eng, idx);
+            }
+            free(it);
+            moved++;
             it = nx;
             continue;
         }
@@ -5015,6 +5268,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_use_chunked = (uint8_t*)calloc((size_t)cap, 1);
     // P7: 空闲超时（slowloris 防护）
     eng->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    // TLS/H2 隧道所有权句柄数组（迁移时随槽位转移）
+    eng->pr_tls_hdl = (pr_tls_owner_t**)calloc((size_t)cap, sizeof(pr_tls_owner_t*));
     for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
     eng->free_top = cap - 1;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
@@ -5025,7 +5280,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         !eng->pr_out_len || !eng->pr_out_off || !eng->pr_body_src ||
         !eng->pr_body_remain || !eng->pr_body_kind || !eng->pr_body_offset || !eng->pr_req_drain ||
         !eng->pr_use_chunked ||
-        !eng->pr_last_active_ms) {
+        !eng->pr_last_active_ms || !eng->pr_tls_hdl) {
         close(eng->epfd); eng->epfd = -1;
         return;
     }
@@ -5535,16 +5790,44 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         eng->mig_head = mi ? mi->next : NULL;
         __sync_lock_release(&eng->mig_lock);
         if (!mi) break;
-        if (mi->cfd >= 0) close(mi->cfd);
-        free(mi->hbuf);
+        if (mi->is_tls) {
+            if (mi->cfd >= 0) close(mi->cfd);
+            if (mi->ufd > 0) close(mi->ufd);
+            free(mi->hbuf); free(mi->hbuf_out); free(mi->up_buf);
+            free(mi->up_key); free(mi->outbuf); free(mi->acc);
+            if (pr_tls_owner_orphan(mi->tls_owner))
+                pr_tls_owner_free(mi->tls_owner);
+        } else {
+            if (mi->cfd >= 0) close(mi->cfd);
+            free(mi->hbuf);
+        }
         free(mi);
+    }
+
+    /* TLS/H2 隧道：先 shutdown 双方 fd 并等线程结束，再回收槽位；
+     * 必须在“清理所有活动连接”之前执行（否则 state 已清零，找不到 TLS 槽）。 */
+    if (__atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0) {
+        for (int i = 0; i < eng->cap; i++) {
+            if (!(eng->pr_state[i] & PR_ST_TLS)) continue;
+            if (eng->pr_fd_client[i] >= 0) shutdown(eng->pr_fd_client[i], SHUT_RDWR);
+            if (eng->pr_fd_upstream[i] > 0) shutdown(eng->pr_fd_upstream[i], SHUT_RDWR);
+        }
+        for (int w = 0; w < 1000 &&
+             __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0; w++)
+            usleep(10000);
     }
 
     // 清理所有活动连接
     for (int i = 0; i < eng->cap; i++) {
         if (eng->pr_state[i] & PR_ST_ACTIVE) {
-            if (eng->pr_fd_client[i] > 0) close(eng->pr_fd_client[i]);
-            if (eng->pr_fd_upstream[i] > 0) close(eng->pr_fd_upstream[i]);
+            if (eng->pr_state[i] & PR_ST_TLS) {
+                /* fd 由隧道线程关闭，这里只清槽位，避免 close 已关闭/复用的 fd */
+                eng->pr_fd_client[i] = -1;
+                eng->pr_fd_upstream[i] = 0;
+            } else {
+                if (eng->pr_fd_client[i] > 0) close(eng->pr_fd_client[i]);
+                if (eng->pr_fd_upstream[i] > 0) close(eng->pr_fd_upstream[i]);
+            }
             eng->pr_state[i] = 0;
         }
         if (eng->pr_hbuf[i])     free(eng->pr_hbuf[i]);
@@ -5557,17 +5840,6 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             if (eng->pr_body_kind[i] == PR_BODY_FILE)
                 fclose((FILE*)eng->pr_body_src[i]);
         }
-    }
-    // 先唤醒并等待 TLS 隧道线程退出，之后才能释放 ring 数组
-    if (__atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0) {
-        for (int i = 0; i < eng->cap; i++) {
-            if (!(eng->pr_state[i] & PR_ST_ACTIVE) || !(eng->pr_state[i] & PR_ST_TLS)) continue;
-            if (eng->pr_fd_client[i] >= 0) shutdown(eng->pr_fd_client[i], SHUT_RDWR);
-            if (eng->pr_fd_upstream[i] > 0) shutdown(eng->pr_fd_upstream[i], SHUT_RDWR);
-        }
-        for (int w = 0; w < 1000 &&
-             __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0; w++)
-            usleep(10000);
     }
     if (eng->wake_pipe[0] >= 0) close(eng->wake_pipe[0]);
     if (eng->wake_pipe[1] >= 0) close(eng->wake_pipe[1]);
@@ -5602,6 +5874,20 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     free(eng->pr_req_drain);
     free(eng->pr_last_active_ms);
     free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
+    if (eng->pr_tls_hdl) {
+        int threads_left = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < eng->cap; i++) {
+            pr_tls_owner_t* o = eng->pr_tls_hdl[i];
+            if (!o) continue;
+            if (threads_left <= 0) {
+                pr_tls_owner_free(o);
+            } else if (pr_tls_owner_orphan(o)) {
+                pr_tls_owner_free(o);
+            }
+        }
+        free(eng->pr_tls_hdl);
+        eng->pr_tls_hdl = NULL;
+    }
     eng->pr_fd_client = NULL;
     eng->pr_fd_upstream = NULL;
     eng->pr_route_idx = NULL;

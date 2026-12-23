@@ -2,6 +2,15 @@
 
 ## v3.1.1-12/21-1b（2026-12-21）
 
+### 线程模式迁移支持 TLS/H2 隧道连接
+
+- **TLS 迁移句柄**：Web 引擎 `nl_web_engine_t`/`nl_web_macos_engine_t` 新增 `pr_tls_hdl`（TLS/H2 隧道所有权句柄数组）与 `pr_tls_owner_t`。隧道线程结束经 `pr_tls_thread_finish()` 把完成标记与唤醒投递到“当前所属引擎槽位”，而非写死源引擎；使 TLS/H2 隧道槽可以在引擎线程间迁移而不中断会话。
+- **迁移导出/导入**：`pr_mig_item_t` 增加 `is_tls/ufd/tls_owner` 及相关缓冲所有权字段；源引擎迁移安全点对 `PR_ST_TLS` 槽调用 `pr_mig_export_tls()`，在锁内把句柄 `(eng, idx)` 交给目标并把 `pr_tls_threads` 计数从源转移到目标；目标 `pr_mig_dst_drain()` 为 TLS 项接管槽位状态/缓冲/句柄，不挂 epoll/kqueue，若隧道线程已完成则直接回收。
+- **候选与批量**：迁移候选扫描纳入 `PR_ST_TLS` 槽（需有 `pr_tls_hdl`）；批量上限加入目标空闲槽位，降低导入失败概率。
+- **引擎退出**：TLS 隧道先 shutdown 双方 fd 并等待线程结束，再回收槽位与 `pr_tls_hdl`；待导入队列中的 TLS 项正确关闭双 fd、释放扩展缓冲并安全处理句柄，避免 UAF 与 fd 复用误关。
+- **平台范围**：Linux 与 macOS 同步实现；Windows IOCP 引擎仍无线程间迁移（既有边界）。
+- **验证**：Linux glibc 与 musl 构建通过，`ctest` **16/16** 通过；macOS 本机无工具链，按代码与 API 对照检查未做实机编译。
+
 ### 资源占用优化三平台同步
 
 - **macOS**：`nl_server` 监听口与 `nl_client` 默认收发缓冲同步由 256KB 降至 64KB（`NL_DEFAULT_SOCK_BUF` 可覆盖）；新增 `nl_thread_create()` 以 512KB 栈创建监听/worker/引擎/TLS 隧道/文件服务/router 线程（`NL_THREAD_STACK_BYTES` 可覆盖，失败回退默认栈）；Web 引擎每连接 8KB 请求缓冲改为首次 kevent 读事件收到数据时分配，迁移导出尚未收数据的空闲连接时补分配空缓冲。
