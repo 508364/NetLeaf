@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -65,7 +66,7 @@ static void echo_handler(const nl_http_request_t* req, nl_http_response_t* resp,
 }
 
 /* 连接并发送原始字节，读取直到收到至少 need 字节或超时。 */
-static int raw_connect(int* out_fd) {
+static int raw_connect_port(int port, int* out_fd) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct timeval tv;
@@ -75,7 +76,7 @@ static int raw_connect(int* out_fd) {
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
-    a.sin_port = htons(18997);
+    a.sin_port = htons(port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
         close(fd);
@@ -83,6 +84,10 @@ static int raw_connect(int* out_fd) {
     }
     *out_fd = fd;
     return 0;
+}
+
+static int raw_connect(int* out_fd) {
+    return raw_connect_port(18997, out_fd);
 }
 
 static int raw_read_until(int fd, char* buf, size_t cap, size_t* out_len,
@@ -260,6 +265,76 @@ int main(void) {
 
     nlh_server_stop(s);
     nlh_server_destroy(s);
+
+    /* f. h2c（明文 HTTP/2）事件驱动路径端到端 */
+    {
+        int h2port = 18998;
+        nl_http_server_t* hs = nlh_server_create(h2port);
+        nlh_server_enable_http2(hs, 1);
+        nlh_server_set_handler(hs, echo_handler, NULL);
+        expect("h2c 事件服务创建", hs != NULL);
+        expect("h2c 事件服务启动", hs != NULL && nlh_server_start(hs) == 0);
+        int fd = -1;
+        expect("h2c 连接建立", raw_connect_port(h2port, &fd) == 0);
+        if (fd >= 0) {
+            uint8_t req[128];
+            size_t n = 0;
+            const char preface[24] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            memcpy(req, preface, 24);
+            n = 24;
+            /* 空 SETTINGS 帧（客户端必须发） */
+            req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            req[n++] = NL_H2_FRAME_SETTINGS; req[n++] = 0;
+            req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 0;
+            /* HEADERS stream 1：END_HEADERS|END_STREAM，:method GET :path / */
+            req[n++] = 0; req[n++] = 0; req[n++] = 2;
+            req[n++] = NL_H2_FRAME_HEADERS; req[n++] = 0x05;
+            req[n++] = 0; req[n++] = 0; req[n++] = 0; req[n++] = 1;
+            req[n++] = 0x82; req[n++] = 0x84;
+            expect("h2c 请求发送", raw_write_all(fd, (char*)req, n) == 0);
+
+            uint8_t out[4096];
+            size_t out_len = 0;
+            int parsed_data = 0;
+            while (out_len < sizeof(out)) {
+                ssize_t r = recv(fd, out + out_len, sizeof(out) - out_len, 0);
+                if (r <= 0) break;
+                out_len += (size_t)r;
+                size_t off = 0;
+                parsed_data = 0;
+                while (off + 9 <= out_len) {
+                    size_t flen = ((size_t)out[off] << 16) |
+                                  ((size_t)out[off + 1] << 8) | out[off + 2];
+                    if (off + 9 + flen > out_len) break;
+                    if (out[off + 3] == NL_H2_FRAME_DATA && flen > 0)
+                        parsed_data = 1;
+                    off += 9 + flen;
+                }
+                if (parsed_data) break;
+            }
+            expect("h2c 收到 DATA 帧", parsed_data);
+            int got_settings = 0, got_headers = 0, got_ok = 0;
+            for (size_t off = 0; off + 9 <= out_len; ) {
+                size_t flen = ((size_t)out[off] << 16) |
+                              ((size_t)out[off + 1] << 8) | out[off + 2];
+                if (off + 9 + flen > out_len) break;
+                uint8_t type = out[off + 3];
+                if (type == NL_H2_FRAME_SETTINGS) got_settings = 1;
+                if (type == NL_H2_FRAME_HEADERS) got_headers = 1;
+                if (type == NL_H2_FRAME_DATA && flen >= 2 &&
+                    memcmp(out + off + 9, "ok", 2) == 0) got_ok = 1;
+                off += 9 + flen;
+            }
+            expect("h2c 服务端 SETTINGS 已发送", got_settings);
+            expect("h2c 响应 HEADERS 已发送", got_headers);
+            expect("h2c 响应 DATA 含 body=ok", got_ok);
+            close(fd);
+        }
+        if (hs) {
+            nlh_server_stop(hs);
+            nlh_server_destroy(hs);
+        }
+    }
 
     printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
            g_pass == g_total ? "汇总: PASS" : "汇总: FAIL",

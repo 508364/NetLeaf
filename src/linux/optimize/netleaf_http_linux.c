@@ -241,7 +241,9 @@ typedef struct nl_http_server_ev nl_http_server_ev_t;
 typedef struct http_ev_conn {
     struct nl_http_server_ev* ev;
     int fd;
+    int is_h2;
     nl_http_h1_conn_t* h1;
+    nl_http_h2_conn_t* h2;
     struct http_ev_conn* next;
 } http_ev_conn_t;
 
@@ -259,9 +261,35 @@ static void ev_conn_close(nl_http_server_ev_t* ev, http_ev_conn_t* c) {
         while (*pp && *pp != c) pp = &(*pp)->next;
         if (*pp) *pp = c->next;
     }
-    nl_http_h1_conn_free(c->h1);
+    if (c->h1) nl_http_h1_conn_free(c->h1);
+    if (c->h2) nl_http_h2_conn_free(c->h2);
     if (c->fd >= 0) close(c->fd);
     free(c);
+}
+
+static int ev_conn_feed(http_ev_conn_t* c, const char* data, size_t len) {
+    return c->is_h2 ? nl_http_h2_conn_feed(c->h2, data, len)
+                    : nl_http_h1_conn_feed(c->h1, data, len);
+}
+
+static const char* ev_conn_output(http_ev_conn_t* c, size_t* len) {
+    return c->is_h2 ? nl_http_h2_conn_output(c->h2, len)
+                    : nl_http_h1_conn_output(c->h1, len);
+}
+
+static void ev_conn_consume(http_ev_conn_t* c, size_t n) {
+    if (c->is_h2) nl_http_h2_conn_consume(c->h2, n);
+    else nl_http_h1_conn_consume(c->h1, n);
+}
+
+static int ev_conn_pending(http_ev_conn_t* c) {
+    return c->is_h2 ? nl_http_h2_conn_pending_output(c->h2)
+                    : nl_http_h1_conn_pending_output(c->h1);
+}
+
+static int ev_conn_should_close(http_ev_conn_t* c) {
+    return c->is_h2 ? nl_http_h2_conn_should_close(c->h2)
+                    : nl_http_h1_conn_should_close(c->h1);
 }
 
 static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
@@ -275,7 +303,7 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
         for (;;) {
             ssize_t n = read((int)fd, buf, sizeof(buf));
             if (n > 0) {
-                int frc = nl_http_h1_conn_feed(c->h1, buf, (size_t)n);
+                int frc = ev_conn_feed(c, buf, (size_t)n);
                 if (frc < 0) { ev_conn_close(ev, c); return; }
                 if (frc == 1) break;   /* 等输出写完再关，停止继续读 */
             } else if (n == 0) {
@@ -291,14 +319,14 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
     }
 
     if ((events & NL_REACTOR_WRITE) ||
-        nl_http_h1_conn_pending_output(c->h1)) {
+        ev_conn_pending(c)) {
         for (;;) {
             size_t len = 0;
-            const char* p = nl_http_h1_conn_output(c->h1, &len);
+            const char* p = ev_conn_output(c, &len);
             if (!p || len == 0) break;
             ssize_t w = send((int)fd, p, len, MSG_NOSIGNAL);
             if (w > 0) {
-                nl_http_h1_conn_consume(c->h1, (size_t)w);
+                ev_conn_consume(c, (size_t)w);
                 continue;
             }
             if (w < 0 && errno == EINTR) continue;
@@ -308,8 +336,8 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
         }
     }
 
-    int pending = nl_http_h1_conn_pending_output(c->h1);
-    int closing = nl_http_h1_conn_should_close(c->h1) || peer_eof;
+    int pending = ev_conn_pending(c);
+    int closing = ev_conn_should_close(c) || peer_eof;
     if (closing && !pending) { ev_conn_close(ev, c); return; }
 
     uint32_t mask;
@@ -341,25 +369,36 @@ static void ev_accept_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
             int nd = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
+        int is_h2 = server->enable_http2;
         nl_http_h1_conn_t* h1 = NULL;
-        if (nl_http_h1_conn_init(&h1, server->handler, server->user_data,
-                                 server->ws_on_message, server->ws_on_close,
-                                 server->ws_user_data) != 0) {
+        nl_http_h2_conn_t* h2 = NULL;
+        int init_rc = is_h2
+            ? nl_http_h2_conn_init(&h2, server->handler, server->user_data,
+                                   server->ws_on_message, server->ws_on_close,
+                                   server->ws_user_data)
+            : nl_http_h1_conn_init(&h1, server->handler, server->user_data,
+                                   server->ws_on_message, server->ws_on_close,
+                                   server->ws_user_data);
+        if (init_rc != 0) {
             close(cfd);
             continue;
         }
         http_ev_conn_t* c = (http_ev_conn_t*)calloc(1, sizeof(*c));
         if (!c) {
-            nl_http_h1_conn_free(h1);
+            if (h1) nl_http_h1_conn_free(h1);
+            if (h2) nl_http_h2_conn_free(h2);
             close(cfd);
             continue;
         }
         c->ev = ev;
         c->fd = cfd;
+        c->is_h2 = is_h2;
         c->h1 = h1;
+        c->h2 = h2;
         if (nl_reactor_add(ev->r, (nl_reactor_fd_t)cfd, NL_REACTOR_READ,
                            ev_conn_io_cb, c) != NL_REACTOR_OK) {
-            nl_http_h1_conn_free(h1);
+            if (h1) nl_http_h1_conn_free(h1);
+            if (h2) nl_http_h2_conn_free(h2);
             close(cfd);
             free(c);
             continue;
@@ -426,7 +465,7 @@ void nl_http_server_destroy(nl_http_server_t* server) {
 
 int nl_http_server_start(nl_http_server_t* server) {
     if (!server || server->running) return -1;
-    if (!server->enable_http2 && !server->tls_ops && server->fd >= 0) {
+    if (!server->tls_ops && server->fd >= 0) {
         nl_http_server_ev_t* ev =
             (nl_http_server_ev_t*)calloc(1, sizeof(*ev));
         if (!ev) return -1;

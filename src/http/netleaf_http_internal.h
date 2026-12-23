@@ -354,6 +354,30 @@ NL_HTTP_INT_API int nl_http_h1_conn_is_ws(const nl_http_h1_conn_t* c);
 /* WS 会话句柄（已升级时非 NULL，供推送用） */
 NL_HTTP_INT_API void* nl_http_h1_conn_ws_handle(const nl_http_h1_conn_t* c);
 
+/* ============================================================
+ * 增量 H2 连接状态机（事件驱动传输用）
+ *
+ * 阻塞版 nl_http_run_h2_session 在 recv 上等数据、在 write_h2_frame 上
+ * 写完整帧。事件驱动版本用同一套 h2_process_frame / h2_connection_init
+ * 协议逻辑，但输出写入输出缓冲、输入来自 feed；只由调用方喂已收到的
+ * 字节。H2 WebSocket（RFC 8441）经同一 nl_ws_session 增量拆帧。
+ * ============================================================ */
+typedef struct nl_http_h2_conn nl_http_h2_conn_t;
+
+#define NL_HTTP_H2_OUT_LIMIT (16u * 1024u * 1024u)
+
+NL_HTTP_INT_API int nl_http_h2_conn_init(nl_http_h2_conn_t** out,
+                                         nl_http_handler handler, void* user_data,
+                                         nl_http_ws_on_message_fn ws_on_message,
+                                         nl_http_ws_on_close_fn ws_on_close,
+                                         void* ws_user_data);
+NL_HTTP_INT_API void nl_http_h2_conn_free(nl_http_h2_conn_t* c);
+NL_HTTP_INT_API int nl_http_h2_conn_feed(nl_http_h2_conn_t* c, const char* data, size_t len);
+NL_HTTP_INT_API const char* nl_http_h2_conn_output(const nl_http_h2_conn_t* c, size_t* len);
+NL_HTTP_INT_API void nl_http_h2_conn_consume(nl_http_h2_conn_t* c, size_t n);
+NL_HTTP_INT_API int nl_http_h2_conn_pending_output(const nl_http_h2_conn_t* c);
+NL_HTTP_INT_API int nl_http_h2_conn_should_close(const nl_http_h2_conn_t* c);
+
 /* 平台无关连接会话（core HTTP 与 https TLS 适配共用同一份协议状态机）。 */
 NL_HTTP_INT_API int nl_http_run_h1_session(nl_http_stream_t* st,
                                            nl_http_handler handler, void* user_data,

@@ -3076,3 +3076,203 @@ int nl_http_h1_conn_is_ws(const nl_http_h1_conn_t* c) {
 void* nl_http_h1_conn_ws_handle(const nl_http_h1_conn_t* c) {
     return c ? (void*)c->ws : NULL;
 }
+
+/* ============================================================
+ * 增量 H2 连接状态机（事件驱动传输使用）
+ *
+ * 阻塞版 nl_http_run_h2_session 在 recv 上等数据、在 write_h2_frame 上
+ * 写完整帧。本状态机复用同一套 h2_connection_init / h2_process_frame，
+ * 把协议输出写入输出缓冲、协议输入由调用方 feed；H2 WebSocket 经同一
+ * nl_ws_session 增量拆帧，逐流发送队列仍由 h2_ws_flush_stream 驱动。
+ * ============================================================ */
+
+struct nl_http_h2_conn {
+    struct nl_http2_connection conn;
+    struct nl_http_io io;
+    nl_http_handler handler;
+    void* user_data;
+
+    uint8_t* in;
+    size_t in_len;
+    size_t in_cap;
+    int preface_done;
+
+    char* out;
+    size_t out_len;
+    size_t out_off;
+    size_t out_cap;
+
+    int close_req;
+};
+
+static int h2c_out_reserve(nl_http_h2_conn_t* c, size_t add) {
+    size_t pend = c->out_len - c->out_off;
+    if (add > NL_HTTP_H2_OUT_LIMIT || pend > NL_HTTP_H2_OUT_LIMIT - add)
+        return -1;
+    if (c->out_off > 0 && c->out_len + add > c->out_cap) {
+        memmove(c->out, c->out + c->out_off, pend);
+        c->out_len = pend;
+        c->out_off = 0;
+    }
+    if (c->out_len + add > c->out_cap) {
+        size_t ncap = c->out_cap ? c->out_cap : 4096;
+        while (ncap < c->out_len + add) {
+            if (ncap >= NL_HTTP_H2_OUT_LIMIT / 2) {
+                ncap = NL_HTTP_H2_OUT_LIMIT;
+                break;
+            }
+            ncap *= 2;
+        }
+        if (ncap < c->out_len + add) return -1;
+        char* nb = (char*)realloc(c->out, ncap);
+        if (!nb) return -1;
+        c->out = nb;
+        c->out_cap = ncap;
+    }
+    return 0;
+}
+
+static int h2c_out_append(nl_http_h2_conn_t* c, const void* data, size_t len) {
+    if (len == 0) return 0;
+    if (h2c_out_reserve(c, len) != 0) return -1;
+    memcpy(c->out + c->out_len, data, len);
+    c->out_len += len;
+    return 0;
+}
+
+static int h2c_io_write(struct nl_http_io* io, nl_http_handle_t handle,
+                        const uint8_t* data, size_t len) {
+    (void)handle;
+    nl_http_h2_conn_t* c = (nl_http_h2_conn_t*)io->user;
+    if (!c || c->close_req) return -1;
+    if (h2c_out_append(c, data, len) != 0) {
+        c->close_req = 1;
+        return -1;
+    }
+    return (int)len;
+}
+
+int nl_http_h2_conn_init(nl_http_h2_conn_t** out,
+                         nl_http_handler handler, void* user_data,
+                         nl_http_ws_on_message_fn ws_on_message,
+                         nl_http_ws_on_close_fn ws_on_close,
+                         void* ws_user_data) {
+    if (!out) return -1;
+    *out = NULL;
+    nl_http_h2_conn_t* c = (nl_http_h2_conn_t*)calloc(1, sizeof(*c));
+    if (!c) return -1;
+    h2_connection_init(&c->conn, (nl_http_handle_t)0);
+    NL_HTTP_MUTEX_INIT(&c->conn.mutex);
+    c->conn.ws_on_message = ws_on_message;
+    c->conn.ws_on_close = ws_on_close;
+    c->conn.ws_user_data = ws_user_data;
+    c->conn.local_settings.enable_connect_protocol = ws_on_message ? 1 : 0;
+    c->io.write_h2_frame = h2c_io_write;
+    c->io.user = c;
+    c->handler = handler;
+    c->user_data = user_data;
+    *out = c;
+    return 0;
+}
+
+void nl_http_h2_conn_free(nl_http_h2_conn_t* c) {
+    if (!c) return;
+    NL_HTTP_MUTEX_DESTROY(&c->conn.mutex);
+    h2_connection_cleanup(&c->conn);
+    free(c->in);
+    free(c->out);
+    free(c);
+}
+
+static int h2c_in_append(nl_http_h2_conn_t* c, const char* data, size_t len) {
+    if (len == 0) return 0;
+    if (c->in_len + len > 64u * 1024u) {
+        /* 合法 H2 帧最大 16384+9 字节；长期收不齐一个帧按协议违规关闭。 */
+        c->close_req = 1;
+        return -1;
+    }
+    size_t need = c->in_len + len;
+    if (need > c->in_cap) {
+        size_t ncap = c->in_cap ? c->in_cap : 4096;
+        while (ncap < need) ncap *= 2;
+        uint8_t* nb = (uint8_t*)realloc(c->in, ncap);
+        if (!nb) { c->close_req = 1; return -1; }
+        c->in = nb;
+        c->in_cap = ncap;
+    }
+    memcpy(c->in + c->in_len, data, len);
+    c->in_len += len;
+    return 0;
+}
+
+int nl_http_h2_conn_feed(nl_http_h2_conn_t* c, const char* data, size_t len) {
+    if (!c) return -1;
+    if (c->close_req) return 1;
+    if (len && h2c_in_append(c, data, len) != 0) return -1;
+
+    size_t off = 0;
+    if (!c->preface_done) {
+        if (c->in_len < H2_PREFACE_LEN) return 0;
+        if (memcmp(c->in, h2_preface, H2_PREFACE_LEN) != 0) {
+            c->close_req = 1;
+            return 1;
+        }
+        c->preface_done = 1;
+        c->conn.preface_sent = 1;
+        (void)h2_send_settings(&c->io, (nl_http_handle_t)0, &c->conn);
+        off = H2_PREFACE_LEN;
+    }
+
+    while (off + 9 <= c->in_len) {
+        struct nl_h2_frame_header header;
+        h2_frame_header_read(c->in + off, &header);
+        if (header.length > H2_MAX_FRAME_SIZE) {
+            c->close_req = 1;
+            break;
+        }
+        if (off + 9 + header.length > c->in_len) break;
+        int rc = h2_process_frame(&c->io, (nl_http_handle_t)0, &c->conn,
+                                  c->in + off, 9 + header.length,
+                                  c->handler, c->user_data);
+        if (rc != 0) {
+            c->close_req = 1;
+            break;
+        }
+        off += 9 + header.length;
+    }
+    if (off > 0) {
+        if (off >= c->in_len) {
+            c->in_len = 0;
+        } else {
+            memmove(c->in, c->in + off, c->in_len - off);
+            c->in_len -= off;
+        }
+    }
+    return c->close_req ? 1 : 0;
+}
+
+const char* nl_http_h2_conn_output(const nl_http_h2_conn_t* c, size_t* len) {
+    if (!c) { if (len) *len = 0; return NULL; }
+    size_t pend = c->out_len - c->out_off;
+    if (len) *len = pend;
+    return pend > 0 ? c->out + c->out_off : NULL;
+}
+
+void nl_http_h2_conn_consume(nl_http_h2_conn_t* c, size_t n) {
+    if (!c) return;
+    size_t pend = c->out_len - c->out_off;
+    if (n > pend) n = pend;
+    c->out_off += n;
+    if (c->out_off == c->out_len) {
+        c->out_off = 0;
+        c->out_len = 0;
+    }
+}
+
+int nl_http_h2_conn_pending_output(const nl_http_h2_conn_t* c) {
+    return c && c->out_len > c->out_off;
+}
+
+int nl_http_h2_conn_should_close(const nl_http_h2_conn_t* c) {
+    return !c || c->close_req;
+}

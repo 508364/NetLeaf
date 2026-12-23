@@ -1210,6 +1210,119 @@ static void test_h2_ws_runner(void) {
     expect("服务端回推 DATA 内含 TEXT 帧", has_ok, 1);
 }
 
+/* 增量 H2 连接状态机（事件驱动传输）：同一份输入按 5 字节切分喂入，
+ * 模拟 TCP 拆包；验证 SETTINGS 广告、Extended CONNECT、WS 回调与输出帧。 */
+static void test_h2_incremental_conn(void) {
+    printf("\n[用例] 增量 H2 连接状态机（分片 feed）\n");
+    static uint8_t inbuf[2048];
+    size_t in_len = 0;
+    const char* preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    memcpy(inbuf + in_len, preface, 24);
+    in_len += 24;
+    {
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 6;
+        h.type = NL_H2_FRAME_SETTINGS;
+        h.stream_id = 0;
+        h2_frame_header_write(inbuf + in_len, &h);
+        in_len += 9;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x01;
+    }
+    {
+        int n = build_h2_connect_headers("CONNECT", "websocket", "/ws", 1,
+                                         inbuf + in_len,
+                                         sizeof(inbuf) - in_len);
+        expect("构造增量 H2 Extended CONNECT 输入", n > 0 ? 1 : 0, 1);
+        if (n > 0) in_len += (size_t)n;
+    }
+    {
+        unsigned char mask[4] = {5, 6, 7, 8};
+        uint8_t* p = inbuf + in_len;
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 2 + 4 + 2;
+        h.type = NL_H2_FRAME_DATA;
+        h.stream_id = 1;
+        h2_frame_header_write(p, &h);
+        in_len += 9;
+        inbuf[in_len++] = 0x81;
+        inbuf[in_len++] = (uint8_t)(0x80 | 2);
+        memcpy(inbuf + in_len, mask, 4);
+        in_len += 4;
+        inbuf[in_len++] = (uint8_t)('h' ^ mask[0]);
+        inbuf[in_len++] = (uint8_t)('i' ^ mask[1]);
+    }
+
+    nl_http_h2_conn_t* c = NULL;
+    expect("增量 H2 init",
+           nl_http_h2_conn_init(&c, NULL, NULL, h2_ws_echo_msg,
+                                h2_ws_on_close, NULL), 0);
+    if (!c) return;
+    g_h2_ws_msgs = 0;
+    g_h2_ws_closes = 0;
+    int fatal = 0;
+    for (size_t off = 0; off < in_len; ) {
+        size_t step = 5;
+        if (step > in_len - off) step = in_len - off;
+        int frc = nl_http_h2_conn_feed(c, (const char*)inbuf + off, step);
+        if (frc < 0) { fatal = 1; break; }
+        if (frc == 1) break;
+        off += step;
+    }
+    expect("增量 H2 分片 feed 无错误", fatal, 0);
+    expect("增量 H2 WS 回调触发", g_h2_ws_msgs, 1);
+
+    static uint8_t outbuf[32768];
+    size_t out_len = 0;
+    for (;;) {
+        size_t l = 0;
+        const char* p = nl_http_h2_conn_output(c, &l);
+        if (!p || l == 0) break;
+        if (out_len + l > sizeof(outbuf)) break;
+        memcpy(outbuf + out_len, p, l);
+        out_len += l;
+        nl_http_h2_conn_consume(c, l);
+    }
+    expect("增量 H2 有协议输出", out_len > 0 ? 1 : 0, 1);
+    expect("增量 H2 消费后无待发", nl_http_h2_conn_pending_output(c), 0);
+
+    int has_cp = 0, has_ok = 0, has_headers = 0;
+    for (size_t off = 0; off + 9 <= out_len; ) {
+        size_t flen = ((size_t)outbuf[off] << 16) |
+                      ((size_t)outbuf[off + 1] << 8) | outbuf[off + 2];
+        if (off + 9 + flen > out_len) break;
+        uint8_t type = outbuf[off + 3];
+        if (type == NL_H2_FRAME_SETTINGS) {
+            for (size_t i = off + 9; i + 6 <= off + 9 + flen; i += 6) {
+                uint16_t id = ((uint16_t)outbuf[i] << 8) | outbuf[i + 1];
+                if (id == NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL) has_cp = 1;
+            }
+        } else if (type == NL_H2_FRAME_HEADERS) {
+            uint32_t sid = ((uint32_t)(outbuf[off + 5] & 0x7F) << 24) |
+                           ((uint32_t)outbuf[off + 6] << 16) |
+                           ((uint32_t)outbuf[off + 7] << 8) | outbuf[off + 8];
+            if (sid == 1 && (outbuf[off + 4] & 0x04)) has_headers = 1;
+        } else if (type == NL_H2_FRAME_DATA && flen == 4 &&
+                   memcmp(outbuf + off + 9, "\x81\x02ok", 4) == 0) {
+            has_ok = 1;
+        }
+        off += 9 + flen;
+    }
+    expect("增量 H2 SETTINGS 宣告 Extended CONNECT", has_cp, 1);
+    expect("增量 H2 响应 HEADERS 已发送", has_headers, 1);
+    expect("增量 H2 回推 DATA 内含 TEXT 帧", has_ok, 1);
+    expect("增量 H2 尚未要求关闭", nl_http_h2_conn_should_close(c), 0);
+
+    nl_http_h2_conn_free(c);
+    expect("增量 H2 释放触发 on_close", g_h2_ws_closes, 1);
+}
+
 int main(void) {
     printf("=== HTTP/2 帧回环回归测试 ===\n");
 
@@ -1226,6 +1339,7 @@ int main(void) {
     test_h2_websocket();
     test_h2_ws_flow_control();
     test_h2_ws_runner();
+    test_h2_incremental_conn();
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
            g_total - g_fail, g_total, g_fail);

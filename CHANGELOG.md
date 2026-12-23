@@ -2,6 +2,12 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### Linux 明文 h2c 与增量 HTTP/2 连接状态机事件驱动
+
+- **增量 H2 连接状态机**（`src/http/netleaf_http_common.c`，接口见 `netleaf_http_internal.h`）：新增 `nl_http_h2_conn_*`，把阻塞版 `nl_http_run_h2_session` 的「recv 等数据 + write_h2_frame 同步写完整帧」改为「调用方 feed 已收字节 + 从输出缓冲取走待发帧」。协议仍复用 `h2_connection_init` / `h2_process_frame` / `h2_connection_cleanup`，支持 preface 检测与初始 SETTINGS 发送、帧头/载荷拆包累积（帧上限 16384+9，跨多次 feed 的残帧保留）、RFC 8441 Extended CONNECT 与 H2 WebSocket 增量 `nl_ws_session_feed`，逐流发送队列与窗口流控沿用原有实现；输出队列上限 16MB 作背压保护。
+- **Linux h2c 接入事件路径**（`src/linux/optimize/netleaf_http_linux.c`）：明文 `nl_http_server` 启用 `enable_http2` 时也走 reactor 事件驱动（此前仅 H1），accept 后按监听配置初始化 H1 或 H2 增量状态机，读/写/关闭语义与 H1 事件路径一致；TLS（`netleaf_https` 经 `tls_ops`）仍走每连接线程。
+- **回归测试**：`HttpFramesTest` 新增增量 H2 状态机用例（客户端输入按 5 字节分片喂入：preface + SETTINGS + Extended CONNECT + 掩码 WS DATA），断言 SETTINGS 广告、响应 HEADERS、回推 DATA 内含 TEXT 帧、输出消费后无待发、释放时 on_close 恰好一次，断言 159→**170** 项；`HttpEventTest` 新增 h2c 端到端用例（preface + 空 SETTINGS + GET / HEADERS，解析服务端 SETTINGS/响应 HEADERS/DATA "ok"），断言 29→**37** 项。Linux glibc 与 musl `ctest` **19/19** 通过。
+
 ### Linux 明文 HTTP/1.1 服务端改为事件驱动（reactor + 增量连接状态机）
 
 - **增量 H1 连接状态机**（`src/http/netleaf_http_common.c`，接口见 `netleaf_http_internal.h`）：把原先阻塞在 `recv` 上的 `nl_http_run_h1_session` 拆成可喂入的 `nl_http_h1_conn_*`：调用方收字节后 `feed`，再从输出缓冲取走待发字节写回 socket，解析、keep-alive、400/413/431/414、`Expect: 100-continue`、WS 升级与文件响应均与阻塞版同一套扫描/生成逻辑。文件响应只在待发水位低于 64KB 时续读一块，不把整个文件读入内存；输出队列上限 16MB 作背压保护。升级为 WebSocket 后输入交给 core WS 会话增量拆帧，回调内推送进入同一输出队列。
