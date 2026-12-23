@@ -6,7 +6,7 @@
  * 完全一致、无告警，为推荐用法。本文件随核心库 netleaf_core 编译导出，
  * 仅在内部转发到原长名实现，不改变 ABI。
  *
- * TLS-gated 短名（nlh_server_enable_tls / nlh_client_*）仅在
+ * TLS-gated 短名（nlh_client_*）仅在
  * NL_HTTPS_ENABLE 构建（netleaf_https 目标）中实现：原长名声明同样
  * 在该门控下可用，故此处转发不会因符号缺失而链接失败。
  *
@@ -39,6 +39,17 @@ void nlh_server_set_handler(nl_http_server_t* server, nl_http_handler handler, v
 void nlh_server_enable_http2(nl_http_server_t* server, int enable) {
     nl_http_server_enable_http2(server, enable);
 }
+void nlh_server_set_ws_handler(nl_http_server_t* server,
+                               nlh_ws_on_message on_message,
+                               nlh_ws_on_close on_close,
+                               void* user_data) {
+    nl_http_server_set_ws_handler(server, on_message, on_close, user_data);
+}
+
+int nlh_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    return nl_http_ws_send(conn, data, len, opcode);
+}
+
 
 nl_http2_server_t* nlh_h2_create(int port) {
     return nl_http2_server_create(port);
@@ -94,9 +105,6 @@ void nlh_resp_file(nl_http_response_t* resp, const char* path, size_t size) {
  * ------------------------------------------------------------ */
 #ifdef NL_HTTPS_ENABLE
 
-int nlh_server_enable_tls(nl_http_server_t* server, const nl_http_tls_server_cfg_t* cfg) {
-    return nl_http_server_enable_tls(server, cfg);
-}
 nl_http_client_t* nlh_client_connect(const char* host, int port, const nl_http_tls_client_cfg_t* cfg) {
     return nl_http_client_connect(host, port, cfg);
 }

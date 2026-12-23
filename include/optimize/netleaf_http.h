@@ -47,8 +47,8 @@
 // HTTPS 编译门控：仅在启用 NL_HTTPS_ENABLE 时暴露 TLS 相关 API。
 // 编译时由 BUILD_TLS / BUILD_TLS3 CMake 选项驱动（见 src/tls/CMakeLists.txt、
 // src/tls3/CMakeLists.txt 链接逻辑）。
-// 未定义该宏时，nl_http_server_enable_tls / nl_http_client_connect 的
-// HTTPS 路径退化为桩函数，返回 NL_HTTP_TLS_UNAVAILABLE(-100)。
+// 未定义该宏时，nl_https_server_* / nl_http_client_connect 等 HTTPS/TLS
+// 接口不可用（符号缺失或退化为不可用），HTTPS 服务端请链接 netleaf_https。
 // 底层 TLS 后端由 NL_HTTPS_USE_TLS3 切换：
 //   - 未定义：tls2（mbedTLS 2.28.x，TLS 1.0-1.3）
 //   - 定义：  tls3（mbedTLS 3.x，TLS 1.2/1.3）
@@ -100,42 +100,60 @@ typedef struct nl_http_tls_client_cfg {
     int         verify;     /**< 1 = 校验服务端证书；0 = 跳过 */
 } nl_http_tls_client_cfg_t;
 
-/**
- * 给核心库 HTTP 服务端附加 TLS 层（在已有 nl_http_server_t 上启用 HTTPS）。
- *
- * 职责边界：HTTP/1.1 / HTTP/2 协议会话由 netleaf_core 承担；netleaf_https
- * 扩展只作为 tls2/tls3 的适配层，把 TLS 传输挂到该服务端上。调用后服务端
- * accept 的连接自动完成服务端 TLS 握手并复用 core 的 HTTP 会话循环。
- * 须在 nl_http_server_start() 之前调用；开启 HTTP/2 时按 ALPN 协商结果
- * 自动选择 HTTP/2 或 HTTP/1.1。
- * @return 0 = 成功；NL_HTTP_TLS_UNAVAILABLE = TLS 后端不可用；其他负数 = 参数/内存错误。
- */
-NL_API int nl_http_server_enable_tls(nl_http_server_t* server,
-                                     const nl_http_tls_server_cfg_t* cfg);
+typedef void (*nl_http_handler)(const nl_http_request_t* req, nl_http_response_t* resp, void* user_data);
+typedef int  (*nlh_ws_send_fn)(void* conn, const void* data, size_t len, int opcode);
+typedef void (*nlh_ws_on_message)(void* conn, const void* data, size_t len, int opcode, void* user_data);
+typedef void (*nlh_ws_on_close)(void* conn, void* user_data);
 
 /* ============================================================
- * TLS 服务端（HTTPS / HTTPS-2，由 netleaf_https 扩展导出）
+ * HTTPS 服务端（由 netleaf_https 扩展导出）
  *
- * 核心库 HTTP 服务端 + TLS 传输适配的便捷封装（netleaf_https 仅做
- * tls2/tls3 适配，HTTP/1.1、HTTP/2 与 WS 协议逻辑都在 netleaf_core）：
- *  - 底层即 nl_http_server_create + nl_http_server_enable_tls；
- *  - 通过 ALPN 协商协议：开启 HTTP/2（默认）时提供 "h2" 与 "http/1.1"，
- *    协商为 h2 走 core HTTP/2 会话，否则走 core HTTP/1.1 会话；
- *  - 可注册同端口 WS 回调（set_ws_handler），WSS 帧会话复用 core WS；
- *  - 需链接 netleaf_https（NL_HTTPS_ENABLE 构建），否则符号缺失。
+ * 接口职责：nl_http_server 只启动明文 HTTP（HTTP/1.1 或 h2c）；启动 HTTPS
+ * 请使用 nl_https_server。netleaf_https 只做 tls2/tls3 传输适配，HTTP/1.1、
+ * HTTP/2 与 WS 协议状态机全部由 netleaf_core 承担。
+ *
+ * 端口/协议共存规则（重要）：
+ *   - h1 的 HTTP 与 h1 的 WS（HTTP Upgrade / 101）可以同端口；
+ *   - h2 与 h2 的 WS（RFC 8441 Extended CONNECT）可以同端口；
+ *   - h1 不能使用 h2 的 WS（Extended CONNECT），h2 也不能使用 h1 的 WS
+ *     Upgrade（RFC 9113 禁止 h2 的 Upgrade 机制），反之亦然；
+ *     同一明文 nl_http_server 的 enable_http2 为监听级开关，h1 与 h2 互斥。
+ *
+ * TLS 下按 ALPN 协商选择版本（默认启用 HTTP/2，可用 enable_http2(0) 关闭）：
+ * 协商为 h2 的连接使用 core HTTP/2 会话（WS 走 Extended CONNECT），否则
+ * 使用 core HTTP/1.1 会话（WS 走 Upgrade）；两者共用同一 TLS 监听端口。
+ * 需链接 netleaf_https（NL_HTTPS_ENABLE 构建），否则符号缺失。
  * ============================================================ */
-typedef struct nlh_tls_server nlh_tls_server_t;
+typedef struct nl_https_server nl_https_server_t;
+typedef nl_https_server_t nlh_tls_server_t;   /* 旧名兼容别名 */
 
-/** 创建 TLS 服务端（内部复制 cert/key 等路径字符串，调用后 cfg 可失效）。 */
-NL_API nlh_tls_server_t* nlh_tls_server_create(int port, const nl_http_tls_server_cfg_t* cfg);
+/** 创建 HTTPS 服务端（内部复制 cert/key 等路径字符串，调用后 cfg 可失效）。 */
+NL_API nl_https_server_t* nl_https_server_create(int port, const nl_http_tls_server_cfg_t* cfg);
 /** enable=1（默认）时 ALPN 提供 "h2"，协商为 h2 的连接走 HTTP/2 over TLS；0 = 仅 HTTP/1.1。 */
-NL_API void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable);
-/** 启动 accept 线程。 @return 0 = 成功；负数 = 错误 */
-NL_API int  nlh_tls_server_start(nlh_tls_server_t* srv);
+NL_API void nl_https_server_enable_http2(nl_https_server_t* srv, int enable);
+/** 启动服务端；@return 0 = 成功，负返回 = 错误。 */
+NL_API int  nl_https_server_start(nl_https_server_t* srv);
 /** 停止服务端（关闭监听句柄并回收 accept 线程）。 */
-NL_API void nlh_tls_server_stop(nlh_tls_server_t* srv);
+NL_API void nl_https_server_stop(nl_https_server_t* srv);
 /** 销毁服务端（须先 stop）；srv 为 NULL 时安全返回。 */
-NL_API void nlh_tls_server_destroy(nlh_tls_server_t* srv);
+NL_API void nl_https_server_destroy(nl_https_server_t* srv);
+/** 设置 HTTPS 请求处理器（须在 start 前调用）。 */
+NL_API void nl_https_server_set_handler(nl_https_server_t* srv,
+                                        nl_http_handler handler, void* user_data);
+/** 注册同端口 WSS 回调（h2 走 Extended CONNECT，h1 走 Upgrade；on_message 为 NULL 则不启用）。 */
+NL_API void nl_https_server_set_ws_handler(nl_https_server_t* srv,
+                                           nlh_ws_on_message on_message,
+                                           nlh_ws_on_close on_close,
+                                           void* user_data);
+/** WSS 回调内推送一帧（conn 为 nlh_ws_on_message 收到的会话句柄，HTTPS 下 TLS 由 https 库适配）。 */
+NL_API int nl_https_server_ws_send(void* conn, const void* data, size_t len, int opcode);
+
+/* 旧 TLS 服务端 API（兼容保留，等价于 nl_https_server_*） */
+NL_API NL_HTTP_DEPRECATED nlh_tls_server_t* nlh_tls_server_create(int port, const nl_http_tls_server_cfg_t* cfg);
+NL_API NL_HTTP_DEPRECATED void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable);
+NL_API NL_HTTP_DEPRECATED int  nlh_tls_server_start(nlh_tls_server_t* srv);
+NL_API NL_HTTP_DEPRECATED void nlh_tls_server_stop(nlh_tls_server_t* srv);
+NL_API NL_HTTP_DEPRECATED void nlh_tls_server_destroy(nlh_tls_server_t* srv);
 
 /**
  * 创建 HTTPS 客户端连接并完成 TLS 握手。
@@ -208,7 +226,8 @@ typedef enum {
     NL_H2_SETTINGS_MAX_CONCURRENT_STREAMS = 0x3,
     NL_H2_SETTINGS_INITIAL_WINDOW_SIZE = 0x4,
     NL_H2_SETTINGS_MAX_FRAME_SIZE = 0x5,
-    NL_H2_SETTINGS_MAX_HEADER_LIST_SIZE = 0x6
+    NL_H2_SETTINGS_MAX_HEADER_LIST_SIZE = 0x6,
+    NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x8   /* RFC 8441 Extended CONNECT */
 } nl_h2_settings_id_t;
 
 typedef enum {
@@ -228,39 +247,16 @@ typedef enum {
     NL_H2_HTTP_1_1_REQUIRED = 0xd
 } nl_h2_error_code_t;
 
-typedef void (*nl_http_handler)(const nl_http_request_t* req, nl_http_response_t* resp, void* user_data);
-
-/** 设置 TLS 服务端请求处理器（语义同 nl_http_handler；须在 nlh_tls_server_start 前调用）。 */
-NL_API void nlh_tls_server_set_handler(nlh_tls_server_t* srv, nl_http_handler handler, void* user_data);
-
 /* ------------------------------------------------------------------
- * 第206轮：WSS 进 nlh_tls_server（HTTPS 与 WSS 同端口，方案②A）
- *
- * 注册后，同一 TLS 监听端口上：
- *   - 普通 HTTPS 请求 → 原 handler 照常处理；
- *   - GET 且带合法 WS 升级头（Upgrade: websocket + Connection: upgrade +
- *     Sec-WebSocket-Key）→ 回 101 并切入帧阶段，后续帧经回调派发，
- *     该连接不再走 HTTP keep-alive。
- *
- * 回调签名与 netleaf.h 的 nl_web_ws_on_message/on_close 完全一致（可互换
- * 函数指针），但 conn 形态不同：本场景 conn 为 TLS 会话句柄，
- * 回调内推送必须用 nlh_tls_ws_send（引擎的 nl_web_ws_send 不认它）。
- * opcode：TEXT=1 / BINARY=2 / CLOSE=8 / PING=9 / PONG=10。
- * 须在 nlh_tls_server_start 前调用；on_message 为 NULL 则不注册 WS。
+ * 旧 TLS 服务端/WSS 接口（兼容保留；新代码请用 nl_https_server_*）
  * ------------------------------------------------------------------ */
-typedef int  (*nlh_ws_send_fn)(void* conn, const void* data, size_t len, int opcode);
-typedef void (*nlh_ws_on_message)(void* conn, const void* data, size_t len, int opcode, void* user_data);
-typedef void (*nlh_ws_on_close)(void* conn, void* user_data);
-
-/** 注册 TLS 服务端 WS 端点回调（同一端口 HTTPS+WSS）。 */
-NL_API void nlh_tls_server_set_ws_handler(nlh_tls_server_t* srv,
+NL_API NL_HTTP_DEPRECATED void nlh_tls_server_set_handler(nlh_tls_server_t* srv,
+                                          nl_http_handler handler, void* user_data);
+NL_API NL_HTTP_DEPRECATED void nlh_tls_server_set_ws_handler(nlh_tls_server_t* srv,
                                           nlh_ws_on_message on_message,
                                           nlh_ws_on_close on_close,
                                           void* user_data);
-
-/** WSS 回调内推送一帧（conn 为 nlh_ws_on_message 收到的 TLS 会话句柄）。
- * @return 0=已发出，-1=失败（非 WS 阶段 / 超 64KB / 参数非法） */
-NL_API int nlh_tls_ws_send(void* conn, const void* data, size_t len, int opcode);
+NL_API NL_HTTP_DEPRECATED int nlh_tls_ws_send(void* conn, const void* data, size_t len, int opcode);
 
 /* 以下原长名接口均标记 NL_HTTP_DEPRECATED：调用仍可用但产生告警，
  * 推荐使用下方一一对应的 nlh_* 短名（签名一致、无告警）。 */
@@ -270,6 +266,17 @@ NL_API NL_HTTP_DEPRECATED int nl_http_server_start(nl_http_server_t* server);
 NL_API NL_HTTP_DEPRECATED void nl_http_server_stop(nl_http_server_t* server);
 NL_API NL_HTTP_DEPRECATED void nl_http_server_set_handler(nl_http_server_t* server, nl_http_handler handler, void* user_data);
 NL_API NL_HTTP_DEPRECATED void nl_http_server_enable_http2(nl_http_server_t* server, int enable);
+/** 为明文 HTTP 服务端注册同端口 WebSocket 回调：
+ *  - enable_http2=0（HTTP/1.1）：WS 走 Upgrade/101；
+ *  - enable_http2=1（h2c）：WS 走 RFC 8441 Extended CONNECT。
+ *  两者不能在同一明文监听上混用（h1 不可用 Extended CONNECT，h2 不可用
+ *  Upgrade）；须在 start 前调用，on_message 为 NULL 则不启用。 */
+NL_API void nl_http_server_set_ws_handler(nl_http_server_t* server,
+                                          nlh_ws_on_message on_message,
+                                          nlh_ws_on_close on_close,
+                                          void* user_data);
+/** 明文 HTTP 服务端 WS 回调内推送一帧（conn 为回调收到的会话句柄）。 */
+NL_API int nl_http_ws_send(void* conn, const void* data, size_t len, int opcode);
 
 NL_API NL_HTTP_DEPRECATED nl_http2_server_t* nl_http2_server_create(int port);
 NL_API NL_HTTP_DEPRECATED void nl_http2_server_destroy(nl_http2_server_t* server);
@@ -301,6 +308,11 @@ NL_API int nlh_server_start(nl_http_server_t* server);
 NL_API void nlh_server_stop(nl_http_server_t* server);
 NL_API void nlh_server_set_handler(nl_http_server_t* server, nl_http_handler handler, void* user_data);
 NL_API void nlh_server_enable_http2(nl_http_server_t* server, int enable);
+NL_API void nlh_server_set_ws_handler(nl_http_server_t* server,
+                                      nlh_ws_on_message on_message,
+                                      nlh_ws_on_close on_close,
+                                      void* user_data);
+NL_API int  nlh_ws_send(void* conn, const void* data, size_t len, int opcode);
 
 NL_API nl_http2_server_t* nlh_h2_create(int port);
 NL_API void nlh_h2_destroy(nl_http2_server_t* server);
@@ -324,9 +336,6 @@ NL_API void nlh_resp_body(nl_http_response_t* resp, const char* body, size_t len
 NL_API void nlh_resp_file(nl_http_response_t* resp, const char* path, size_t size);
 
 #ifdef NL_HTTPS_ENABLE
-/** 短名同 nl_http_server_enable_tls：给 core HTTP 服务端附加 TLS（HTTPS）。 */
-NL_API int nlh_server_enable_tls(nl_http_server_t* server,
-                                 const nl_http_tls_server_cfg_t* cfg);
 /**
  * 创建 HTTP/1.1 客户端连接。
  * - cfg != NULL：执行 TLS 握手（HTTPS）；TLS 后端不可用时返回 NULL。

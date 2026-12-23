@@ -66,8 +66,9 @@ typedef struct {
     int client_fd;
     nl_http_handler handler;
     void* user_data;
-    nl_http_ws_takeover_fn ws_takeover;
-    void* ws_ud;
+    nl_http_ws_on_message_fn ws_on_message;
+    nl_http_ws_on_close_fn ws_on_close;
+    void* ws_user_data;
     int offer_h2;
     const nl_http_tls_ops_t* tls_ops;
     void* tls_ctx;
@@ -121,10 +122,13 @@ static void* http_conn_thread(void* arg) {
     }
 
     if (use_h2)
-        (void)nl_http_run_h2_session(&st, a->handler, a->user_data);
+        (void)nl_http_run_h2_session(&st, a->handler, a->user_data,
+                                     a->ws_on_message, a->ws_on_close,
+                                     a->ws_user_data);
     else
         (void)nl_http_run_h1_session(&st, a->handler, a->user_data,
-                                     a->ws_takeover, a->ws_ud);
+                                     a->ws_on_message, a->ws_on_close,
+                                     a->ws_user_data);
 
     if (a->tls_conn && a->tls_ops) a->tls_ops->close(a->tls_conn);
     close(a->client_fd);
@@ -133,7 +137,8 @@ static void* http_conn_thread(void* arg) {
 }
 
 static int http_spawn(nl_http_handler handler, void* user_data,
-                      nl_http_ws_takeover_fn ws_takeover, void* ws_ud,
+                      nl_http_ws_on_message_fn ws_on_message,
+                      nl_http_ws_on_close_fn ws_on_close, void* ws_user_data,
                       int offer_h2, const nl_http_tls_ops_t* tls_ops,
                       void* tls_ctx, int client_fd) {
     http_conn_args_t* a = (http_conn_args_t*)calloc(1, sizeof(*a));
@@ -141,8 +146,9 @@ static int http_spawn(nl_http_handler handler, void* user_data,
     a->client_fd = client_fd;
     a->handler = handler;
     a->user_data = user_data;
-    a->ws_takeover = ws_takeover;
-    a->ws_ud = ws_ud;
+    a->ws_on_message = ws_on_message;
+    a->ws_on_close = ws_on_close;
+    a->ws_user_data = ws_user_data;
     a->offer_h2 = offer_h2;
     a->tls_ops = tls_ops;
     a->tls_ctx = tls_ctx;
@@ -172,7 +178,8 @@ static void* server_thread(void* arg) {
                 setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &_nd, sizeof(_nd));
             }
             if (http_spawn(server->handler, server->user_data,
-                           server->ws_takeover, server->ws_takeover_ud,
+                           server->ws_on_message, server->ws_on_close,
+                           server->ws_user_data,
                            server->enable_http2, server->tls_ops,
                            server->tls_ctx, client_fd) != 0) {
                 usleep(10000);
@@ -201,8 +208,8 @@ static void* http2_server_thread(void* arg) {
             /* H2 需要：禁用 Nagle，避免帧/响应头被 TCP 缓冲拖慢 */
             int _nd = 1;
             setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &_nd, sizeof(_nd));
-            (void)http_spawn(server->handler, server->user_data, NULL, NULL,
-                             1, NULL, NULL, client_fd);
+            (void)http_spawn(server->handler, server->user_data,
+                             NULL, NULL, NULL, 1, NULL, NULL, client_fd);
         } else {
             // accept 失败（fd 耗尽 EMFILE/ENFILE、被信号打断）时短暂退避，
             // 避免 tight loop 空转导致 CPU 100%
@@ -305,11 +312,14 @@ void nl_http_server_detach_tls(nl_http_server_t* server) {
     server->tls_ctx = NULL;
 }
 
-void nl_http_server_set_ws_takeover(nl_http_server_t* server,
-                                    nl_http_ws_takeover_fn fn, void* ud) {
+void nl_http_server_set_ws_handler(nl_http_server_t* server,
+                                     nl_http_ws_on_message_fn on_message,
+                                     nl_http_ws_on_close_fn on_close,
+                                     void* user_data) {
     if (!server) return;
-    server->ws_takeover = fn;
-    server->ws_takeover_ud = ud;
+    server->ws_on_message = on_message;
+    server->ws_on_close = on_close;
+    server->ws_user_data = user_data;
 }
 
 void nl_http_server_enable_http2(nl_http_server_t* server, int enable) {

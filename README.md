@@ -410,6 +410,8 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2-12/23-1c（2026-12-23）
 
+- **H2 WebSocket 与同端口 WS**：新增 RFC 8441 Extended CONNECT（`SETTINGS ENABLE_CONNECT_PROTOCOL`、`:protocol=websocket`、200 HEADERS 后 DATA 隧道），`nl_http_server`（h2c / h1）与 `nl_https_server`（ALPN h2 / h1）均可通过 `set_ws_handler` 提供同端口 WS。端口共存规则：h1 HTTP+WS（Upgrade/101）可同端口；h2+h2 WS（Extended CONNECT）可同端口；h1 连接不能使用 h2 WS，h2 连接也不能使用 h1 WS Upgrade，反之亦然（明文监听由 `enable_http2` 选择 h1/h2，TLS 由 ALPN 每连接选择）。
+- **HTTP/HTTPS 服务端接口分工**：`nl_http_server_*` 只启动明文 HTTP（不再公开 `nl_http_server_enable_tls` / `nlh_server_enable_tls`）；HTTPS 服务端统一使用 `nl_https_server_*`（旧 `nlh_tls_server_*` 为兼容别名）。明文 HTTP WS 公共接口为 `nl_http_server_set_ws_handler` / `nl_http_ws_send`。
 - **HTTPS/WSS 职责修正**：`netleaf_https` 回归 tls2/3 与 core HTTP/WS 之间的 TLS 传输适配层——core 持有 HTTP/1.1、HTTP/2、WS 协议状态机与 HTTP/WS 服务端，`netleaf_tls2/tls3` 提供 TLS 原语，https 库只负责把 core HTTP/WS 包装成 HTTPS/WSS（`nl_http_server_enable_tls` 恢复可用、`nlh_tls_server_*` 改为 core 服务端薄封装、core WS 的 WSS 经 https 扩展契约桥接）。移除 https 目标重复的 H1/H2 会话与 WS 帧实现；`test_https_ws` 扩展至 34 项断言覆盖 core HTTPS/WSS/明文路径，ctest 17/17。
 
 ### v3.1.0-RC1（2026-12-01）

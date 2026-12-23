@@ -1,12 +1,12 @@
 /*
  * TLS/HTTPS 平台无关实现（文本 include，非独立编译单元）。
  *
- * 职责修正后的分层：
+ * 职责分层：
  *   - netleaf_core：HTTP/1.1、HTTP/2、WS 协议状态机与 HTTP 服务端生命周期；
  *   - tls2/tls3：TLS 上下文、握手与加解密原语；
  *   - netleaf_https（本文件）：只做 TLS 传输适配——用 tls2/3 把 core 的
- *     HTTP/WS 服务端包装成 HTTPS/WSS（nl_http_server_enable_tls 挂载传输、
- *     nlh_tls_server_* 薄封装、TLS 客户端会话辅助）。
+ *     HTTP/WS 服务端包装成 HTTPS/WSS（内部挂载 TLS 传输、nl_https_server_*
+ *     对外提供 HTTPS 服务端，旧 nlh_tls_server_* 为兼容别名）。
  *
  * 纳入契约（平台文件 include 本文件前必须满足）：
  *   1. 已 include "nl_http_tls_backend.h"（NL_HTTPS_TLS_* 后端别名）；
@@ -245,17 +245,18 @@ int nl_http_client_request(nl_http_client_t* client,
 }
 
 /* ============================================================
- * TLS 传输适配：把 core HTTP 服务端变成 HTTPS
+ * TLS 传输适配：把 core HTTP 服务端变成 HTTPS（nl_https_server）
  *
- * 职责边界（修正后）：
- *   - core（netleaf_http_common + 平台 HTTP 服务端）：HTTP/1.1、HTTP/2 协议
- *     状态机与 WS 帧会话（nl_http_run_*_session / nl_ws_session_run）；
+ * 接口分工：
+ *   - nl_http_server_*：只启动明文 HTTP（HTTP/1.1 或 h2c），不负责 TLS；
+ *   - nl_https_server_*：启动 HTTPS 服务端（core HTTP 服务端 + 本文件的
+ *     tls2/3 传输适配）；同端口 WSS 由 core 处理（h1 Upgrade / h2 RFC 8441）。
+ * 职责边界：
+ *   - core（netleaf_http_common + 平台 HTTP 服务端）：HTTP/1.1、HTTP/2、
+ *     WS 协议状态机与连接会话（nl_http_run_*_session / nl_ws_session_*）；
  *   - tls2/tls3：TLS 上下文、握手与加解密原语；
  *   - 本扩展（https 库）：只做 TLS 传输适配——提供 accept/recv/send/close
  *     回调挂到 core 服务端，使 core HTTP 变成 HTTPS、core WS 变成 WSS。
- *
- * nlh_tls_server_* 也退化为 core nl_http_server_t 的薄封装：HTTPS 与 WSS
- * 同端口 = core HTTP 服务端 + TLS 传输 + core WS 升级接管。
  * ============================================================ */
 
 /* TLS 服务端配置副本（attach 到 core 服务端的 ctx，随服务端销毁释放） */
@@ -347,8 +348,8 @@ static const nl_http_tls_ops_t g_nlh_tls_ops = {
 
 /* 给 core HTTP 服务端挂上 TLS 传输：之后该服务端 accept 的连接自动走 TLS，
  * 复用 core 同一套 HTTP/1.1、HTTP/2 与 WS 会话循环（成为 HTTPS/WSS）。 */
-int nl_http_server_enable_tls(nl_http_server_t* server,
-                              const nl_http_tls_server_cfg_t* cfg) {
+static int nl_https_server_attach_tls(nl_http_server_t* server,
+                                      const nl_http_tls_server_cfg_t* cfg) {
     if (!server || !cfg || !cfg->cert_file || !cfg->key_file) return -1;
     if (!NL_HTTPS_TLS_is_available()) return NL_HTTP_TLS_UNAVAILABLE;
 
@@ -370,37 +371,13 @@ int nl_http_server_enable_tls(nl_http_server_t* server,
 }
 
 /* ------------------------------------------------------------------
- * nlh_tls_server_*：core HTTP 服务端 + TLS 传输的薄封装
+ * nl_https_server_*：core HTTP 服务端 + TLS 传输（对外 HTTPS 服务端接口）
  * ------------------------------------------------------------------ */
-struct nlh_tls_server {
+struct nl_https_server {
     nl_http_server_t* core;
-    nlh_ws_on_message on_message;
-    nlh_ws_on_close   on_close;
-    void*             ws_user_data;
 };
 
-/* 同端口 WS 升级接管：101 由 core 构造，帧会话由 core nl_ws_session_run 运行 */
-static int nlh_tls_ws_takeover(void* ud, nl_http_request_t* req,
-                               const char* raw, size_t raw_len,
-                               nl_http_stream_t* st) {
-    (void)raw_len;
-    nlh_tls_server_t* srv = (nlh_tls_server_t*)ud;
-    if (!srv || !srv->on_message || !nl_http_is_ws_upgrade(req)) return 0;
-    char resp101[NL_WS_101_RESP_MAX];
-    size_t r101 = 0;
-    if (nl_ws_build_101_response(raw, resp101, sizeof(resp101), &r101) != 0)
-        return 0;   /* 构造失败：回落普通 HTTP handler */
-    if (st->send(st->ctx, resp101, r101) != 0) return 1;
-    nl_ws_stream_t ws;
-    ws.ctx = st->ctx;
-    ws.recv = st->recv;
-    ws.send = st->send;
-    (void)nl_ws_session_run(&ws, srv->on_message, srv->on_close,
-                            srv->ws_user_data);
-    return 1;
-}
-
-nlh_tls_server_t* nlh_tls_server_create(int port,
+nlh_tls_server_t* nl_https_server_create(int port,
                                         const nl_http_tls_server_cfg_t* cfg) {
     if (!NL_HTTPS_TLS_is_available()) return NULL;
     if (!cfg || !cfg->cert_file || !cfg->key_file) return NULL;
@@ -411,9 +388,7 @@ nlh_tls_server_t* nlh_tls_server_create(int port,
     if (!core) { free(srv); return NULL; }
 
     nl_http_server_enable_http2(core, 1);   /* 原 TLS 服务端默认开启 HTTP/2 */
-    nl_http_server_set_ws_takeover(core, nlh_tls_ws_takeover, srv);
-    if (nl_http_server_enable_tls(core, cfg) != 0) {
-        nl_http_server_set_ws_takeover(core, NULL, NULL);
+    if (nl_https_server_attach_tls(core, cfg) != 0) {
         nl_http_server_destroy(core);
         free(srv);
         return NULL;
@@ -422,58 +397,52 @@ nlh_tls_server_t* nlh_tls_server_create(int port,
     return srv;
 }
 
-void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable) {
+void nl_https_server_enable_http2(nlh_tls_server_t* srv, int enable) {
     if (srv && srv->core) nl_http_server_enable_http2(srv->core, enable);
 }
 
-int nlh_tls_server_start(nlh_tls_server_t* srv) {
+int nl_https_server_start(nlh_tls_server_t* srv) {
     if (!srv || !srv->core) return -1;
     return nl_http_server_start(srv->core);
 }
 
-void nlh_tls_server_stop(nlh_tls_server_t* srv) {
+void nl_https_server_stop(nlh_tls_server_t* srv) {
     if (!srv || !srv->core) return;
     nl_http_server_stop(srv->core);
 }
 
-void nlh_tls_server_destroy(nlh_tls_server_t* srv) {
+void nl_https_server_destroy(nlh_tls_server_t* srv) {
     if (!srv) return;
     if (srv->core) {
         nl_http_server_stop(srv->core);
-        nl_http_server_set_ws_takeover(srv->core, NULL, NULL);
+        nl_http_server_set_ws_handler(srv->core, NULL, NULL, NULL);
         nl_http_server_destroy(srv->core);
         srv->core = NULL;
     }
     free(srv);
 }
 
-void nlh_tls_server_set_handler(nlh_tls_server_t* srv,
+void nl_https_server_set_handler(nlh_tls_server_t* srv,
                                 nl_http_handler handler, void* user_data) {
     if (srv && srv->core) nl_http_server_set_handler(srv->core, handler, user_data);
 }
 
-void nlh_tls_server_set_ws_handler(nlh_tls_server_t* srv,
+void nl_https_server_set_ws_handler(nlh_tls_server_t* srv,
                                    nlh_ws_on_message on_message,
                                    nlh_ws_on_close on_close,
                                    void* user_data) {
     if (!srv) return;
-    srv->on_message = on_message;
-    srv->on_close = on_close;
-    srv->ws_user_data = user_data;
+    if (srv->core)
+        nl_http_server_set_ws_handler(srv->core, on_message, on_close, user_data);
 }
 
-int nlh_tls_ws_send(void* conn, const void* data, size_t len, int opcode) {
-    return nl_ws_session_send(conn, data, len, opcode);
+int nl_https_server_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    return nl_http_ws_send(conn, data, len, opcode);
 }
 
 /* ============================================================
  * TLS 短名（nlh_*，随 netleaf_https 导出）：与公共头声明一一对应。
  * ============================================================ */
-int nlh_server_enable_tls(nl_http_server_t* server,
-                          const nl_http_tls_server_cfg_t* cfg) {
-    return nl_http_server_enable_tls(server, cfg);
-}
-
 nl_http_client_t* nlh_client_connect(const char* host, int port,
                                       const nl_http_tls_client_cfg_t* cfg) {
     return nl_http_client_connect(host, port, cfg);
@@ -490,4 +459,37 @@ int nlh_client_request(nl_http_client_t* client,
                        size_t* out_body_len) {
     return nl_http_client_request(client, method, path, body, body_len,
                                   out_buf, out_buf_size, out_body_len);
+}
+
+/* ============================================================
+ * 旧 TLS 服务端/WSS 符号兼容别名（等价于 nl_https_server_*）
+ * ============================================================ */
+nlh_tls_server_t* nlh_tls_server_create(int port,
+                                        const nl_http_tls_server_cfg_t* cfg) {
+    return nl_https_server_create(port, cfg);
+}
+void nlh_tls_server_enable_http2(nlh_tls_server_t* srv, int enable) {
+    nl_https_server_enable_http2(srv, enable);
+}
+int nlh_tls_server_start(nlh_tls_server_t* srv) {
+    return nl_https_server_start(srv);
+}
+void nlh_tls_server_stop(nlh_tls_server_t* srv) {
+    nl_https_server_stop(srv);
+}
+void nlh_tls_server_destroy(nlh_tls_server_t* srv) {
+    nl_https_server_destroy(srv);
+}
+void nlh_tls_server_set_handler(nlh_tls_server_t* srv,
+                                nl_http_handler handler, void* user_data) {
+    nl_https_server_set_handler(srv, handler, user_data);
+}
+void nlh_tls_server_set_ws_handler(nlh_tls_server_t* srv,
+                                   nlh_ws_on_message on_message,
+                                   nlh_ws_on_close on_close,
+                                   void* user_data) {
+    nl_https_server_set_ws_handler(srv, on_message, on_close, user_data);
+}
+int nlh_tls_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    return nl_https_server_ws_send(conn, data, len, opcode);
 }

@@ -73,10 +73,12 @@ NL_WS_API void nl_ws_build_frame(const char* data, size_t len,
                                  char* out_frame, size_t* out_len);
 
 /* ------------------------------------------------------------------
- * 传输无关的 WS 服务端帧会话（core WS 协议层，HTTPS/WSS 共用）
+ * 传输无关的 WS 服务端帧会话（core WS 协议层，HTTP/1.1 WS、HTTPS/WSS、
+ * HTTP/2 WebSocket（RFC 8441 Extended CONNECT）共用）
  *
  * netleaf_https 只提供 TLS 传输回调（recv/send，经 tls2/3 实现），帧缓冲、
  * 掩码/长度解析、PING/PONG/CLOSE 处理与 TEXT/BINARY 派发全部在 core 完成。
+ * H2 场景由 h2 DATA 帧载荷驱动 nl_ws_session_feed()，发送经 DATA 帧回调。
  * ------------------------------------------------------------------ */
 typedef struct nl_ws_stream {
     void* ctx;
@@ -90,6 +92,37 @@ typedef void (*nl_ws_session_on_close)(void* conn, void* user_data);
 
 /* 单帧入站上限（与引擎 WS 一致） */
 #define NL_WS_SESSION_MAX_FRAME (1024 * 1024)
+
+/* 已建立的 WS 会话（push 模型：H2 DATA 帧或 H1 socket 读入后喂给 feed） */
+typedef struct nl_ws_session nl_ws_session_t;
+struct nl_ws_session {
+    /* 发送一帧（已含 RFC6455 帧头的完整字节）：0 成功，<0 失败。
+     * H1 为 stream.send；H2 WS 为写入对应流的 DATA 帧。 */
+    int (*send_frame)(void* ctx, const void* frame, size_t len);
+    void* send_ctx;
+    nl_ws_session_on_message on_message;
+    nl_ws_session_on_close   on_close;
+    void* user_data;
+    char* acc;          /* 拆帧累积缓冲 */
+    size_t acc_len;
+    size_t acc_cap;
+    int closed;         /* finish 已调用（on_close 幂等） */
+};
+
+/* 初始化会话（acc 由 feed 按需增长，finish 释放）。返回 0 成功。 */
+NL_WS_API int nl_ws_session_init(nl_ws_session_t* s,
+                                 int (*send_frame)(void* ctx, const void* frame, size_t len),
+                                 void* send_ctx,
+                                 nl_ws_session_on_message on_message,
+                                 nl_ws_session_on_close on_close, void* user_data);
+
+/* 喂入新收到的字节（可能含半帧/多帧），派发完整帧。
+ * 返回 0=会话继续；1=会话结束（收到 CLOSE 或协议违规）；<0=参数/内存错误。
+ * 回调中的 conn 即 s；回调内推送用 nl_ws_session_send(s, ...)。 */
+NL_WS_API int nl_ws_session_feed(nl_ws_session_t* s, const char* data, size_t len);
+
+/* 结束会话：未结束过则回调 on_close 恰好一次，释放累积缓冲。 */
+NL_WS_API void nl_ws_session_finish(nl_ws_session_t* s);
 
 /* 在传输流上运行 WS 服务端帧会话（101 之后）：累积拼帧、掩码校验、
  * PING 自动 PONG 后照常派发、CLOSE 回帧后结束；连接结束回调恰好一次。

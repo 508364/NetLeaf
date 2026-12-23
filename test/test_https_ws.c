@@ -1,7 +1,7 @@
 /*
  * test_https_ws.c - WSS 同端口集成测试（第206轮，方案②A）
  *
- * 覆盖点（HTTPS 与 WSS 共用一个 nlh_tls_server 监听端口）：
+ * 覆盖点（HTTPS 与 WSS 共用一个 nl_https_server 监听端口）：
  *   a. TLS 服务端起服（mbedtls server1 自签证书，NL_TEST_CERT_DIR 提供路径）
  *   b. conn1：TLS 客户端 WS 升级 → 101 + Sec-WebSocket-Accept 标准值
  *   c. conn2：同端口普通 HTTPS GET → 200（与 WSS 并存）
@@ -167,17 +167,17 @@ int main(void) {
     memset(&scfg, 0, sizeof(scfg));
     scfg.cert_file = cert;
     scfg.key_file = key;
-    nlh_tls_server_t* srv = NULL;
+    nl_https_server_t* srv = NULL;
     for (int i = 0; i < 5 && !srv; i++) {
         port = base_port + i;
-        srv = nlh_tls_server_create(port, &scfg);
+        srv = nl_https_server_create(port, &scfg);
     }
     expect("TLS 服务端创建", srv != NULL);
     if (!srv) return 1;
     printf("=== WSS 同端口测试（HTTPS + WSS = %d）===\n", port);
-    nlh_tls_server_set_handler(srv, tls_http_handler, NULL);
-    nlh_tls_server_set_ws_handler(srv, ws_on_msg, ws_on_close, NULL);
-    expect("TLS 服务端启动", nlh_tls_server_start(srv) == 0);
+    nl_https_server_set_handler(srv, tls_http_handler, NULL);
+    nl_https_server_set_ws_handler(srv, ws_on_msg, ws_on_close, NULL);
+    expect("TLS 服务端启动", nl_https_server_start(srv) == 0);
     msleep(100);
 
     /* b. conn1：WS 升级 */
@@ -245,38 +245,35 @@ int main(void) {
         nlh_client_close(c2);
     }
 
-    nlh_tls_server_stop(srv);
-    nlh_tls_server_destroy(srv);
+    nl_https_server_stop(srv);
+    nl_https_server_destroy(srv);
 
-    /* f. core HTTP 服务端直接启用 TLS（https 库仅作为 tls2/3 适配层）：
-     *    nl_http_server + nl_http_server_enable_tls 即得 HTTPS 服务端，
-     *    HTTP 会话循环仍是 core 的同一份实现。 */
+    /* f. nl_https_server = core HTTP 服务端 + tls2/3 传输适配（https 库），
+     *    接口上 nl_http_server 只管明文 HTTP，HTTPS 由 nl_https_server 启动。 */
     {
         int core_port = 18994;
-        nl_http_server_t* hs = nl_http_server_create(core_port);
-        expect("core HTTP 服务端创建", hs != NULL);
-    if (hs) {
-            nl_http_server_enable_http2(hs, 0);
-            nl_http_server_set_handler(hs, tls_http_handler, NULL);
-            expect("core HTTP 服务端启用 TLS",
-                   nl_http_server_enable_tls(hs, &scfg) == 0);
-            expect("core HTTP 服务端启动", nl_http_server_start(hs) == 0);
+        nl_https_server_t* hs = nl_https_server_create(core_port, &scfg);
+        expect("nl_https_server 创建", hs != NULL);
+        if (hs) {
+            nl_https_server_enable_http2(hs, 0);
+            nl_https_server_set_handler(hs, tls_http_handler, NULL);
+            expect("nl_https_server 启动", nl_https_server_start(hs) == 0);
             msleep(100);
             nl_http_client_t* c3 = nlh_client_connect("127.0.0.1", core_port, &ccfg);
-            expect("core HTTPS 客户端连接", c3 != NULL);
+            expect("nl_https_server 客户端连接", c3 != NULL);
             if (c3) {
                 char resp[2048];
                 size_t blen = 0;
                 int rc = nlh_client_request(c3, "GET", "/", NULL, 0,
                                             resp, sizeof(resp), &blen);
-                expect("core HTTPS 请求成功", rc == 200);
+                expect("nl_https_server 请求成功", rc == 200);
                 const char* body = resp + nlh_resp_body_offset(resp, strlen(resp));
-                expect("core HTTPS body 正确",
+                expect("nl_https_server body 正确",
                        rc == 200 && blen > 0 && memcmp(body, "tls-hello", 9) == 0);
                 nlh_client_close(c3);
             }
-            nl_http_server_stop(hs);
-            nl_http_server_destroy(hs);
+            nl_https_server_stop(hs);
+            nl_https_server_destroy(hs);
         }
     }
 

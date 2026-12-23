@@ -12,6 +12,7 @@
 #define NL_HTTP_INTERNAL_BUILD
 
 #include "netleaf_http_internal.h"
+#include "../common/nl_ws_frame.h"   /* WS 帧/会话：H1 Upgrade 与 H2 Extended CONNECT 共用 */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -632,6 +633,11 @@ int nl_http_stream_file_chunks(const char* path, size_t max_size,
     return rc;
 }
 
+/* 公共 WS 帧发送入口：明文 HTTP/HTTPS 的 WS 回调统一使用（conn 为 core WS 会话句柄） */
+int nl_http_ws_send(void* conn, const void* data, size_t len, int opcode) {
+    return nl_ws_session_send(conn, data, len, opcode);
+}
+
 /* ============================================================
  * 平台无关连接会话（core HTTP 协议状态机单一实现）
  *
@@ -669,8 +675,10 @@ int nl_http_is_ws_upgrade(const nl_http_request_t* req) {
 }
 
 int nl_http_run_h1_session(nl_http_stream_t* st, nl_http_handler handler,
-                           void* user_data, nl_http_ws_takeover_fn ws_takeover,
-                           void* ws_ud) {
+                           void* user_data,
+                           nl_http_ws_on_message_fn ws_on_message,
+                           nl_http_ws_on_close_fn ws_on_close,
+                           void* ws_user_data) {
     if (!st || !st->recv || !st->send) return -1;
 
     int keep_alive = 1;
@@ -716,16 +724,32 @@ int nl_http_run_h1_session(nl_http_stream_t* st, nl_http_handler handler,
                 const char* ka = nl_http_request_get_header(req, "Keep-Alive");
                 if (!ka) keep_alive = 0;
             }
-            /* 同端口 WS 升级：由接管钩子负责 101 + 帧会话（core WS 层） */
-            if (ws_takeover &&
-                ws_takeover(ws_ud, req, buffer, total, st)) {
-                if (req->body) free(req->body);
-                nl_http_headers_free(req->headers, req->header_count);
-                nl_http_headers_free(resp->headers, resp->header_count);
-                free(req);
-                free(resp);
-                free(buffer);
-                break;
+            /* 同端口 WS 升级（HTTP/1.1 Upgrade）：core 自己构造 101 并运行
+             * core WS 会话（h1 的 HTTP 与 WS 同端口） */
+            if (ws_on_message && nl_http_is_ws_upgrade(req)) {
+                char resp101[NL_WS_101_RESP_MAX];
+                size_t r101 = 0;
+                if (nl_ws_build_101_response(buffer, resp101,
+                                             sizeof(resp101), &r101) == 0) {
+                    int ok = (r101 > 0 &&
+                              st->send(st->ctx, resp101, r101) == 0);
+                    if (req->body) free(req->body);
+                    nl_http_headers_free(req->headers, req->header_count);
+                    nl_http_headers_free(resp->headers, resp->header_count);
+                    free(req);
+                    free(resp);
+                    free(buffer);
+                    if (ok) {
+                        nl_ws_stream_t ws;
+                        ws.ctx = st->ctx;
+                        ws.recv = st->recv;
+                        ws.send = st->send;
+                        (void)nl_ws_session_run(
+                            &ws, (nl_ws_session_on_message)ws_on_message,
+                            (nl_ws_session_on_close)ws_on_close, ws_user_data);
+                    }
+                    break;
+                }
             }
             if (handler) {
                 handler(req, resp, user_data);
@@ -786,12 +810,19 @@ static int nl_http_stream_h2_write(struct nl_http_io* io, nl_http_handle_t handl
 }
 
 int nl_http_run_h2_session(nl_http_stream_t* st, nl_http_handler handler,
-                           void* user_data) {
+                           void* user_data,
+                           nl_http_ws_on_message_fn ws_on_message,
+                           nl_http_ws_on_close_fn ws_on_close,
+                           void* ws_user_data) {
     if (!st || !st->recv || !st->send) return -1;
 
     struct nl_http2_connection conn;
     h2_connection_init(&conn, (nl_http_handle_t)0);
     NL_HTTP_MUTEX_INIT(&conn.mutex);
+    conn.ws_on_message = ws_on_message;
+    conn.ws_on_close = ws_on_close;
+    conn.ws_user_data = ws_user_data;
+    conn.local_settings.enable_connect_protocol = ws_on_message ? 1 : 0;
 
     struct nl_http_io io;
     memset(&io, 0, sizeof(io));
@@ -1457,7 +1488,7 @@ int h2_send_settings_ack(struct nl_http_io* io, nl_http_handle_t fd, struct nl_h
 }
 
 int h2_send_settings(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_connection* conn) {
-    uint8_t payload[6 * 6];
+    uint8_t payload[7 * 6];
     size_t offset = 0;
 
     payload[offset++] = 0x00;
@@ -1502,16 +1533,26 @@ int h2_send_settings(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
     payload[offset++] = (conn->local_settings.max_header_list_size >> 8) & 0xFF;
     payload[offset++] = conn->local_settings.max_header_list_size & 0xFF;
 
+    /* RFC 8441：仅本端启用 H2 WebSocket 时宣告 ENABLE_CONNECT_PROTOCOL=1 */
+    if (conn->local_settings.enable_connect_protocol) {
+        payload[offset++] = 0x00;
+        payload[offset++] = NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
+        payload[offset++] = 0x00;
+        payload[offset++] = 0x00;
+        payload[offset++] = 0x00;
+        payload[offset++] = 0x01;
+    }
+
     uint8_t frame[9 + sizeof(payload)];
     struct nl_h2_frame_header header = {0};
-    header.length = sizeof(payload);
+    header.length = (uint32_t)offset;
     header.type = NL_H2_FRAME_SETTINGS;
     header.flags = 0;
     header.stream_id = 0;
     h2_frame_header_write(frame, &header);
-    memcpy(frame + 9, payload, sizeof(payload));
+    memcpy(frame + 9, payload, offset);
 
-    return io->write_h2_frame(io, fd, frame, 9 + sizeof(payload));
+    return io->write_h2_frame(io, fd, frame, 9 + offset);
 }
 
 int h2_send_window_update(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_connection* conn, uint32_t stream_id, uint32_t increment) {
@@ -1566,6 +1607,20 @@ int h2_send_goaway(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_c
     return io->write_h2_frame(io, fd, frame, 17);
 }
 
+/* H2 WebSocket 会话清理：结束 WS 会话（on_close 幂等回调）并释放上下文 */
+static void h2_ws_stream_cleanup(struct nl_http2_stream* stream) {
+    if (!stream) return;
+    if (stream->ws) {
+        nl_ws_session_finish((nl_ws_session_t*)stream->ws);
+        free(stream->ws);
+        stream->ws = NULL;
+    }
+    if (stream->ws_ctx) {
+        free(stream->ws_ctx);
+        stream->ws_ctx = NULL;
+    }
+}
+
 /* 摘链并释放流：END_STREAM 双向完成或收到 RST 后立即调用，防止
  * 长连接累计请求把流结构（含内嵌请求头数组 ≈9KB）堆到 OOM。
  * 迟到帧防护：DATA/WINDOW_UPDATE/RST 改为"只查不建"，已释放流的
@@ -1575,6 +1630,7 @@ static void h2_release_stream(struct nl_http2_connection* conn, struct nl_http2_
     struct nl_http2_stream** pp = &conn->streams;
     while (*pp && *pp != stream) pp = &(*pp)->next;
     if (*pp == stream) *pp = stream->next;
+    h2_ws_stream_cleanup(stream);
     if (stream->request.body) free(stream->request.body);
     if (stream->response.body) free(stream->response.body);
     nl_http_headers_free(stream->request.headers, stream->request.header_count);
@@ -1804,6 +1860,8 @@ int h2_apply_header_block(struct nl_http2_connection* conn, struct nl_http2_stre
                 stream->request.method = nl_http_parse_method(value);
             } else if (strcmp(name, ":path") == 0) {
                 snprintf(stream->request.path, NL_HTTP_MAX_PATH, "%s", value);
+            } else if (strcmp(name, ":protocol") == 0) {
+                snprintf(stream->protocol, sizeof(stream->protocol), "%s", value);
             } else if (name[0] != '\0' && name[0] != ':') {
                 if (stream->request.header_count < MAX_HEADERS) {
                     snprintf(stream->request.headers[stream->request.header_count].name, MAX_HEADER_NAME, "%s", name);
@@ -1883,6 +1941,118 @@ static void h2_dispatch_request(struct nl_http_io* io, nl_http_handle_t fd,
     free(resp);
 }
 
+/* ============================================================
+ * H2 WebSocket（RFC 8441 Extended CONNECT）
+ *
+ * 服务端在 SETTINGS 宣告 ENABLE_CONNECT_PROTOCOL=1；客户端发
+ * HEADERS：:method=CONNECT、:protocol=websocket、:path、:scheme、:authority。
+ * 服务端回 HEADERS :status=200（不置 END_STREAM），该流随后成为双向
+ * DATA 隧道：DATA 载荷内是 RFC 6455 帧（客户端→服务端仍须掩码），
+ * WS 会话状态由 core nl_ws_session_* 维护，发送包装成该流 DATA 帧。
+ * ============================================================ */
+typedef struct h2_ws_ctx {
+    struct nl_http2_connection* conn;
+    struct nl_http_io* io;
+    nl_http_handle_t fd;
+    uint32_t stream_id;
+} h2_ws_ctx_t;
+
+/* WS 帧发送回调：把完整 RFC6455 帧按 remote max_frame_size 切成 DATA 帧 */
+static int h2_ws_send_frame(void* ctx, const void* frame, size_t len) {
+    h2_ws_ctx_t* c = (h2_ws_ctx_t*)ctx;
+    if (!c || !c->io || !c->io->write_h2_frame) return -1;
+    size_t max_chunk = H2_MAX_FRAME_SIZE;
+    if (c->conn && c->conn->remote_settings.max_frame_size > 0 &&
+        c->conn->remote_settings.max_frame_size < max_chunk)
+        max_chunk = c->conn->remote_settings.max_frame_size;
+    const char* p = (const char*)frame;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > max_chunk) chunk = max_chunk;
+        uint8_t* buf = (uint8_t*)malloc(9 + chunk);
+        if (!buf) return -1;
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = (uint32_t)chunk;
+        h.type = NL_H2_FRAME_DATA;
+        h.flags = 0;                 /* 隧道保持打开，不置 END_STREAM */
+        h.stream_id = c->stream_id;
+        h2_frame_header_write(buf, &h);
+        memcpy(buf + 9, p + off, chunk);
+        int w = c->io->write_h2_frame(c->io, c->fd, buf, 9 + chunk);
+        free(buf);
+        if (w < 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+/* 发 200 HEADERS 接受 Extended CONNECT（无 END_STREAM，流保持双向） */
+static int h2_ws_send_accept(struct nl_http2_connection* conn,
+                             struct nl_http_io* io, nl_http_handle_t fd,
+                             struct nl_http2_stream* stream) {
+    uint8_t* hblk = (uint8_t*)malloc(128);
+    size_t hcap = 128, hlen = 0;
+    if (!hblk) return -1;
+    if (h2_enc_append(&conn->hpack_enc, &hblk, &hcap, &hlen,
+                      ":status", "200") != 0) {
+        free(hblk);
+        return -1;
+    }
+    uint8_t* frame = (uint8_t*)malloc(9 + hlen);
+    if (!frame) { free(hblk); return -1; }
+    struct nl_h2_frame_header h;
+    memset(&h, 0, sizeof(h));
+    h.length = (uint32_t)hlen;
+    h.type = NL_H2_FRAME_HEADERS;
+    h.flags = 0x04;   /* END_HEADERS；不置 END_STREAM */
+    h.stream_id = stream->id;
+    h2_frame_header_write(frame, &h);
+    memcpy(frame + 9, hblk, hlen);
+    int w = io->write_h2_frame(io, fd, frame, 9 + hlen);
+    free(frame);
+    free(hblk);
+    return w < 0 ? -1 : 0;
+}
+
+/* 若当前 HEADERS 是合法 Extended CONNECT(websocket) 则建立 WS 隧道并返回 1 */
+static int h2_ws_try_extended_connect(struct nl_http_io* io, nl_http_handle_t fd,
+                                      struct nl_http2_connection* conn,
+                                      struct nl_http2_stream* stream) {
+    if (!conn || !stream) return 0;
+    if (!conn->ws_on_message || !conn->local_settings.enable_connect_protocol)
+        return 0;
+    if (stream->request.method != NL_HTTP_CONNECT) return 0;
+    if (strcmp(stream->protocol, "websocket") != 0) return 0;
+    if (stream->state == NL_H2_ST_HALF_CLOSED_REMOTE) return 0; /* 无 DATA 可用 */
+
+    h2_ws_ctx_t* wc = (h2_ws_ctx_t*)calloc(1, sizeof(*wc));
+    nl_ws_session_t* ws = (nl_ws_session_t*)calloc(1, sizeof(*ws));
+    if (!wc || !ws) { free(wc); free(ws); return 0; }
+    wc->conn = conn;
+    wc->io = io;
+    wc->fd = fd;
+    wc->stream_id = stream->id;
+    if (nl_ws_session_init(ws, h2_ws_send_frame, wc,
+                           (nl_ws_session_on_message)conn->ws_on_message,
+                           (nl_ws_session_on_close)conn->ws_on_close,
+                           conn->ws_user_data) != 0) {
+        free(wc); free(ws); return 0;
+    }
+    if (h2_ws_send_accept(conn, io, fd, stream) != 0) {
+        nl_ws_session_finish(ws);
+        free(ws); free(wc);
+        return 0;
+    }
+    stream->ws = ws;
+    stream->ws_ctx = wc;
+    stream->handler_pending = 0;
+    if (stream->state == NL_H2_ST_IDLE)
+        stream->state = NL_H2_ST_OPEN;
+    return 1;
+}
+
 int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2_connection* conn, const uint8_t* data, size_t len, nl_http_handler handler, void* user_data) {
     if (len < 9) return -1;
 
@@ -1921,6 +2091,9 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
                             break;
                         case NL_H2_SETTINGS_MAX_HEADER_LIST_SIZE:
                             conn->remote_settings.max_header_list_size = value;
+                            break;
+                        case NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL:
+                            conn->remote_settings.enable_connect_protocol = value;
                             break;
                     }
                 }
@@ -1970,6 +2143,10 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
             if (h2_apply_header_block(conn, stream, payload, header.length) < 0) {
                 return -1;
             }
+
+            /* RFC 8441 Extended CONNECT（:method=CONNECT + :protocol=websocket）：
+             * 回 200 HEADERS 并保持流双向，之后由 DATA 帧承载 WS 帧 */
+            if (h2_ws_try_extended_connect(io, fd, conn, stream)) break;
 
             /* 派发时机：END_STREAM 已到 → 立即派发；否则只有"确有正文"才挂起。
              * 第4b轮原实现只看 END_STREAM 标志，无正文的 GET 也被挂起，响应
@@ -2025,6 +2202,8 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
             conn->pending_headers_len = 0;
             conn->pending_headers_stream = 0;
 
+            if (h2_ws_try_extended_connect(io, fd, conn, stream)) break;
+
             /* END_STREAM 标志在原 HEADERS 帧上（已写入流状态），CONTINUATION
              * 本身不带该标志：状态为 HALF_CLOSED_REMOTE 即已收完对端。
              * 与 HEADERS 路径同一判据——无正文预期就立即派发，不看标志。 */
@@ -2070,6 +2249,21 @@ int h2_process_frame(struct nl_http_io* io, nl_http_handle_t fd, struct nl_http2
             struct nl_http2_stream* stream = conn->streams;
             while (stream && stream->id != header.stream_id) stream = stream->next;
             if (!stream) break;
+
+            if (stream->ws) {
+                /* H2 WebSocket 隧道：DATA 载荷是 RFC6455 帧（可跨 DATA/多帧） */
+                int ended = 0;
+                if (header.length > 0) {
+                    int frc = nl_ws_session_feed((nl_ws_session_t*)stream->ws,
+                                                 (const char*)payload, header.length);
+                    if (frc != 0) ended = 1;
+                    h2_send_window_update(io, fd, conn, header.stream_id, header.length);
+                    h2_send_window_update(io, fd, conn, 0, header.length);
+                }
+                if (header.flags & 0x01) ended = 1;   /* END_STREAM：客户端结束发送 */
+                if (ended) h2_release_stream(conn, stream);
+                break;
+            }
 
             if (header.length > 0) {
                 /* 请求体总上限与 H1 一致（64MiB）：超限停止累积，避免恶意对端
@@ -2237,6 +2431,7 @@ void h2_connection_cleanup(struct nl_http2_connection* conn) {
     struct nl_http2_stream* stream = conn->streams;
     while (stream) {
         struct nl_http2_stream* next = stream->next;
+        h2_ws_stream_cleanup(stream);
         if (stream->request.body) free(stream->request.body);
         if (stream->response.body) free(stream->response.body);
         nl_http_headers_free(stream->request.headers, stream->request.header_count);

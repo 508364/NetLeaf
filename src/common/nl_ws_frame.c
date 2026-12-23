@@ -183,22 +183,128 @@ void nl_ws_build_frame(const char* data, size_t len,
 
 /* ============================================================
  * 传输无关的 WS 服务端帧会话（core 协议实现）
+ *
+ * 拆分为 push 模型：feed 喂入字节（H1 socket 读入 / H2 DATA 载荷），
+ * send_send 经会话发送回调发出完整帧（H1 stream / H2 DATA 帧）。
  * ============================================================ */
 
-typedef struct nl_ws_session_conn {
-    nl_ws_stream_t st;
-} nl_ws_session_conn_t;
+int nl_ws_session_init(nl_ws_session_t* s,
+                       int (*send_frame)(void* ctx, const void* frame, size_t len),
+                       void* send_ctx,
+                       nl_ws_session_on_message on_message,
+                       nl_ws_session_on_close on_close, void* user_data) {
+    if (!s || !send_frame) return -1;
+    memset(s, 0, sizeof(*s));
+    s->send_frame = send_frame;
+    s->send_ctx = send_ctx;
+    s->on_message = on_message;
+    s->on_close = on_close;
+    s->user_data = user_data;
+    return 0;
+}
 
 int nl_ws_session_send(void* conn, const void* data, size_t len, int opcode) {
-    nl_ws_session_conn_t* c = (nl_ws_session_conn_t*)conn;
-    if (!c || !c->st.send || (!data && len > 0) || len > 65536) return -1;
+    nl_ws_session_t* s = (nl_ws_session_t*)conn;
+    if (!s || !s->send_frame || (!data && len > 0) || len > 65536) return -1;
     char* frame = (char*)malloc(len + 16);
     if (!frame) return -1;
     size_t flen = 0;
     nl_ws_build_frame((const char*)data, len, (nl_ws_opcode_t)opcode, frame, &flen);
-    int rc = c->st.send(c->st.ctx, frame, flen) == 0 ? 0 : -1;
+    int rc = s->send_frame(s->send_ctx, frame, flen) == 0 ? 0 : -1;
     free(frame);
     return rc;
+}
+
+int nl_ws_session_feed(nl_ws_session_t* s, const char* data, size_t len) {
+    if (!s || !s->send_frame) return -1;
+    if (s->closed) return 1;
+    if (len == 0) return 0;
+
+    if (s->acc_len + len > s->acc_cap) {
+        size_t ncap = s->acc_cap ? s->acc_cap : 8192;
+        while (ncap < s->acc_len + len) {
+            if (ncap > NL_WS_SESSION_MAX_FRAME + 65536) return 1;
+            ncap *= 2;
+        }
+        char* na = (char*)realloc(s->acc, ncap);
+        if (!na) return -1;
+        s->acc = na;
+        s->acc_cap = ncap;
+    }
+    memcpy(s->acc + s->acc_len, data, len);
+    s->acc_len += len;
+
+    for (;;) {
+        if (s->acc_len < 2) break;
+        /* 客户端帧必须带掩码（RFC 6455 §5.1）：第 1 字节已确定，不续发即断 */
+        if (!(s->acc[1] & 0x80)) return 1;
+        size_t plen = (size_t)(unsigned char)s->acc[1] & 0x7F;
+        size_t hdr = 2;
+        if (plen == 126) {
+            if (s->acc_len < 4) break;
+            plen = ((size_t)(unsigned char)s->acc[2] << 8) |
+                   (unsigned char)s->acc[3];
+            hdr = 4;
+        } else if (plen == 127) {
+            if (s->acc_len < 10) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++)
+                plen = (plen << 8) | (unsigned char)s->acc[2 + i];
+            hdr = 10;
+        }
+        if (plen > NL_WS_SESSION_MAX_FRAME) return 1;
+        /* 32 位 size_t 上 hdr+4+plen 可回绕，先按 plen 判界 */
+        if (plen > NL_WS_SESSION_MAX_FRAME - hdr - 4) return 1;
+        size_t total = hdr + 4 + plen;
+        if (s->acc_len < total) break;
+
+        char* pay = (char*)malloc(plen + 1);
+        if (!pay) return -1;
+        size_t got = 0;
+        nl_ws_opcode_t op = 0;
+        if (nl_ws_parse_frame(s->acc, total, pay, plen + 1, &got, &op) != 0) {
+            free(pay);
+            return 1;
+        }
+        memmove(s->acc, s->acc + total, s->acc_len - total);
+        s->acc_len -= total;
+
+        if (op == 8 /* CLOSE */) {
+            (void)nl_ws_session_send(s, pay, got >= 2 ? 2 : 0, 8);
+            free(pay);
+            return 1;
+        } else if (op == 9 /* PING */) {
+            (void)nl_ws_session_send(s, pay, got, 10);
+            if (s->on_message) s->on_message(s, pay, got, (int)op, s->user_data);
+            free(pay);
+        } else if (op == 10 /* PONG */) {
+            free(pay);
+        } else {
+            if (s->on_message) s->on_message(s, pay, got, (int)op, s->user_data);
+            free(pay);
+        }
+        if (s->closed) break;
+    }
+    return 0;
+}
+
+void nl_ws_session_finish(nl_ws_session_t* s) {
+    if (!s) return;
+    if (!s->closed) {
+        s->closed = 1;
+        if (s->on_close) s->on_close(s, s->user_data);
+    }
+    free(s->acc);
+    s->acc = NULL;
+    s->acc_len = 0;
+    s->acc_cap = 0;
+}
+
+/* H1 流式会话的发送适配：把完整帧经 stream.send 发出 */
+static int nl_ws_stream_send_frame(void* ctx, const void* frame, size_t len) {
+    nl_ws_stream_t* st = (nl_ws_stream_t*)ctx;
+    if (!st || !st->send) return -1;
+    return st->send(st->ctx, (const char*)frame, len) == 0 ? 0 : -1;
 }
 
 int nl_ws_session_run(nl_ws_stream_t* st,
@@ -206,85 +312,18 @@ int nl_ws_session_run(nl_ws_stream_t* st,
                       nl_ws_session_on_close on_close, void* user_data) {
     if (!st || !st->recv || !st->send) return -1;
 
-    nl_ws_session_conn_t conn;
-    conn.st = *st;
+    nl_ws_session_t s;
+    if (nl_ws_session_init(&s, nl_ws_stream_send_frame, st,
+                           on_message, on_close, user_data) != 0)
+        return -1;
 
-    size_t cap = 8192, alen = 0;
-    char* acc = (char*)malloc(cap);
     char chunk[4096];
-    int done = 0;
-
-    while (acc && !done) {
+    for (;;) {
         long n = st->recv(st->ctx, chunk, sizeof(chunk));
         if (n <= 0) break;                       /* EOF / 传输错误 */
-
-        if (alen + (size_t)n > cap) {            /* 按需扩容，超限视为违规 */
-            size_t ncap = cap * 2;
-            while (ncap < alen + (size_t)n) ncap *= 2;
-            if (ncap > NL_WS_SESSION_MAX_FRAME + 65536) break;
-            char* nacc = (char*)realloc(acc, ncap);
-            if (!nacc) break;
-            acc = nacc;
-            cap = ncap;
-        }
-        memcpy(acc + alen, chunk, (size_t)n);
-        alen += (size_t)n;
-
-        for (;;) {
-            if (alen < 2) break;
-            /* 客户端帧必须带掩码（RFC 6455 §5.1）：第 1 字节已确定，不续发即断 */
-            if (!(acc[1] & 0x80)) { done = 1; break; }
-            size_t plen = (size_t)(unsigned char)acc[1] & 0x7F;
-            size_t hdr = 2;
-            if (plen == 126) {
-                if (alen < 4) break;
-                plen = ((size_t)(unsigned char)acc[2] << 8) |
-                       (unsigned char)acc[3];
-                hdr = 4;
-            } else if (plen == 127) {
-                if (alen < 10) break;
-                plen = 0;
-                for (int i = 0; i < 8; i++)
-                    plen = (plen << 8) | (unsigned char)acc[2 + i];
-                hdr = 10;
-            }
-            if (plen > NL_WS_SESSION_MAX_FRAME) { done = 1; break; }
-            /* 32 位 size_t 上 hdr+4+plen 可回绕，先按 plen 判界 */
-            if (plen > NL_WS_SESSION_MAX_FRAME - hdr - 4) { done = 1; break; }
-            size_t total = hdr + 4 + plen;
-            if (alen < total) break;
-
-            char* pay = (char*)malloc(plen + 1);
-            if (!pay) { done = 1; break; }
-            size_t got = 0;
-            nl_ws_opcode_t op = 0;
-            if (nl_ws_parse_frame(acc, total, pay, plen + 1, &got, &op) != 0) {
-                free(pay);
-                done = 1;
-                break;
-            }
-            memmove(acc, acc + total, alen - total);
-            alen -= total;
-
-            if (op == 8 /* CLOSE */) {
-                (void)nl_ws_session_send(&conn, pay, got >= 2 ? 2 : 0, 8);
-                free(pay);
-                done = 1;
-                break;
-            } else if (op == 9 /* PING */) {
-                (void)nl_ws_session_send(&conn, pay, got, 10);
-                if (on_message) on_message(&conn, pay, got, (int)op, user_data);
-                free(pay);
-            } else if (op == 10 /* PONG */) {
-                free(pay);
-            } else {
-                if (on_message) on_message(&conn, pay, got, (int)op, user_data);
-                free(pay);
-            }
-            if (done) break;
-        }
+        int rc = nl_ws_session_feed(&s, chunk, (size_t)n);
+        if (rc != 0) break;                      /* CLOSE / 协议违规 / 内存失败 */
     }
-    free(acc);
-    if (on_close) on_close(&conn, user_data);
+    nl_ws_session_finish(&s);
     return 0;
 }

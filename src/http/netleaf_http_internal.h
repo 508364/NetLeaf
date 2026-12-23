@@ -112,6 +112,7 @@ struct nl_h2_settings {
     uint32_t initial_window_size;
     uint32_t max_frame_size;
     uint32_t max_header_list_size;
+    uint32_t enable_connect_protocol;   /* RFC 8441（SETTINGS 0x8） */
 };
 
 /* 流状态机（RFC 7540 §5.1，服务端视角精简：IDLE → OPEN → HALF_CLOSED_* → CLOSED）。
@@ -133,6 +134,10 @@ struct nl_http2_stream {
     int handler_pending;
     nl_http_request_t request;
     nl_http_response_t response;
+    /* RFC 8441 Extended CONNECT：:protocol 值（websocket）与 WS 会话状态 */
+    char protocol[32];
+    struct nl_ws_session* ws;   /* 非空=该流已升级为 H2 WebSocket 隧道 */
+    void* ws_ctx;               /* H2 WS 发送上下文（common.c 内部类型） */
     struct nl_http2_stream* next;
 };
 
@@ -220,6 +225,11 @@ struct nl_http2_connection {
     uint8_t* pending_headers_block;
     size_t pending_headers_len;
     uint32_t pending_headers_stream;
+    /* 可选 H2 WebSocket（RFC 8441）回调：非空时本端 SETTINGS 宣告
+     * ENABLE_CONNECT_PROTOCOL=1，并接受 :method=CONNECT + :protocol=websocket。 */
+    void (*ws_on_message)(void* conn, const void* data, size_t len, int opcode, void* user_data);
+    void (*ws_on_close)(void* conn, void* user_data);
+    void* ws_user_data;
 };
 
 /* H2 服务端：平台句柄 + 线程/处理器；connections 为 H2 连接链表。 */
@@ -251,12 +261,11 @@ typedef struct nl_http_stream {
     nl_http_write_fn send;  /* 0 成功；<0 失败 */
 } nl_http_stream_t;
 
-/* H1 会话内 WS 升级接管钩子：解析出请求后、handler 前调用。
- * 返回 1 = 已接管（例如 core WS 帧会话已跑完），H1 循环退出；
- * 返回 0 = 按普通 HTTP 请求交给 handler。 */
-typedef int (*nl_http_ws_takeover_fn)(void* ud, nl_http_request_t* req,
-                                      const char* raw, size_t raw_len,
-                                      nl_http_stream_t* st);
+/* WebSocket 回调（H1 Upgrade 与 H2 Extended CONNECT 共用同一组回调类型）。
+ * conn 为 core WS 会话句柄（回调内推送用 nl_ws_session_send）。 */
+typedef void (*nl_http_ws_on_message_fn)(void* conn, const void* data, size_t len,
+                                         int opcode, void* user_data);
+typedef void (*nl_http_ws_on_close_fn)(void* conn, void* user_data);
 
 /* TLS 传输适配表：netleaf_https 扩展实现（tls2/3）。core HTTP 服务端
  * 只通过该表把 accept 后的连接包成 TLS 会话并复用同一套会话循环。 */
@@ -281,26 +290,30 @@ struct nl_http_server {
     nl_http_handler handler;
     void* user_data;
     /* TLS 传输适配（NULL = 明文 HTTP）；由 https 扩展通过
-     * nl_http_server_enable_tls 挂载。 */
+     * nl_https_server_create/attach 挂载。 */
     const nl_http_tls_ops_t* tls_ops;
     void* tls_ctx;
-    /* 同端口 WS 升级接管钩子（仅 H1 会话） */
-    nl_http_ws_takeover_fn ws_takeover;
-    void* ws_takeover_ud;
+    /* 同端口 WS：H1 走 Upgrade（101）、H2 走 RFC 8441 Extended CONNECT */
+    nl_http_ws_on_message_fn ws_on_message;
+    nl_http_ws_on_close_fn ws_on_close;
+    void* ws_user_data;
 };
 
 NL_HTTP_INT_API int nl_http_server_attach_tls(nl_http_server_t* server,
                                               const nl_http_tls_ops_t* ops, void* ctx);
 NL_HTTP_INT_API void nl_http_server_detach_tls(nl_http_server_t* server);
-NL_HTTP_INT_API void nl_http_server_set_ws_takeover(nl_http_server_t* server,
-                                                    nl_http_ws_takeover_fn fn, void* ud);
 
 /* 平台无关连接会话（core HTTP 与 https TLS 适配共用同一份协议状态机）。 */
 NL_HTTP_INT_API int nl_http_run_h1_session(nl_http_stream_t* st,
                                            nl_http_handler handler, void* user_data,
-                                           nl_http_ws_takeover_fn ws_takeover, void* ws_ud);
+                                           nl_http_ws_on_message_fn ws_on_message,
+                                           nl_http_ws_on_close_fn ws_on_close,
+                                           void* ws_user_data);
 NL_HTTP_INT_API int nl_http_run_h2_session(nl_http_stream_t* st,
-                                           nl_http_handler handler, void* user_data);
+                                           nl_http_handler handler, void* user_data,
+                                           nl_http_ws_on_message_fn ws_on_message,
+                                           nl_http_ws_on_close_fn ws_on_close,
+                                           void* ws_user_data);
 NL_HTTP_INT_API int nl_http_is_ws_upgrade(const nl_http_request_t* req);
 
 /* ============================================================

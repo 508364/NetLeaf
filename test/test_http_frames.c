@@ -788,6 +788,346 @@ static void test_h2_send_headers_split(void) {
     h2_connection_cleanup(&conn);
 }
 
+/* ============================================================
+ * H2 WebSocket（RFC 8441 Extended CONNECT）用例
+ * ============================================================ */
+static uint8_t g_ws_cap[16384];
+static size_t  g_ws_cap_len;
+
+static int ws_mock_write(struct nl_http_io* io, nl_http_handle_t handle,
+                         const uint8_t* data, size_t len) {
+    (void)io; (void)handle;
+    if (len > sizeof(g_ws_cap) - g_ws_cap_len)
+        len = sizeof(g_ws_cap) - g_ws_cap_len;
+    memcpy(g_ws_cap + g_ws_cap_len, data, len);
+    g_ws_cap_len += len;
+    return (int)len;
+}
+static struct nl_http_io g_ws_io = { .write_h2_frame = ws_mock_write };
+
+static int   g_h2_ws_msgs;
+static char  g_h2_ws_msg[64];
+static int   g_h2_ws_op;
+static int   g_h2_ws_closes;
+static void* g_h2_ws_conn;
+
+static void h2_ws_on_msg(void* conn, const void* data, size_t len,
+                         int opcode, void* ud) {
+    (void)ud;
+    g_h2_ws_conn = conn;
+    g_h2_ws_msgs++;
+    g_h2_ws_op = opcode;
+    size_t n = len < sizeof(g_h2_ws_msg) - 1 ? len : sizeof(g_h2_ws_msg) - 1;
+    memcpy(g_h2_ws_msg, data, n);
+    g_h2_ws_msg[n] = '\0';
+}
+static void h2_ws_on_close(void* conn, void* ud) {
+    (void)conn; (void)ud;
+    g_h2_ws_closes++;
+}
+
+static int build_h2_connect_headers(const char* method, const char* protocol,
+                                    const char* path, uint8_t* frame, size_t cap) {
+    struct hpack_context enc;
+    hpack_init(&enc);
+    uint8_t blk[512];
+    size_t blen = 0;
+    int n;
+    n = hpack_encode_header(&enc, blk + blen, sizeof(blk) - blen, ":method", method);
+    if (n <= 0) { hpack_free(&enc); return -1; }
+    blen += (size_t)n;
+    if (protocol) {
+        n = hpack_encode_header(&enc, blk + blen, sizeof(blk) - blen, ":protocol", protocol);
+        if (n <= 0) { hpack_free(&enc); return -1; }
+        blen += (size_t)n;
+    }
+    n = hpack_encode_header(&enc, blk + blen, sizeof(blk) - blen, ":scheme", "https");
+    if (n <= 0) { hpack_free(&enc); return -1; }
+    blen += (size_t)n;
+    n = hpack_encode_header(&enc, blk + blen, sizeof(blk) - blen, ":path", path);
+    if (n <= 0) { hpack_free(&enc); return -1; }
+    blen += (size_t)n;
+    n = hpack_encode_header(&enc, blk + blen, sizeof(blk) - blen, ":authority", "localhost");
+    if (n <= 0) { hpack_free(&enc); return -1; }
+    blen += (size_t)n;
+    hpack_free(&enc);
+    if (cap < 9 + blen) return -1;
+
+    struct nl_h2_frame_header h;
+    memset(&h, 0, sizeof(h));
+    h.length = (uint32_t)blen;
+    h.type = NL_H2_FRAME_HEADERS;
+    h.flags = 0x04;   /* END_HEADERS；不置 END_STREAM（隧道需双向） */
+    h.stream_id = 1;
+    h2_frame_header_write(frame, &h);
+    memcpy(frame + 9, blk, blen);
+    return 9 + (int)blen;
+}
+
+static void test_h2_websocket(void) {
+    printf("\n[用例] H2 WebSocket（RFC 8441 Extended CONNECT）\n");
+    struct nl_http2_connection conn;
+    h2_connection_init(&conn, 0);
+
+    /* 1) 默认（无 WS 回调）SETTINGS 不含 ENABLE_CONNECT_PROTOCOL */
+    g_ws_cap_len = 0;
+    h2_send_settings(&g_ws_io, 0, &conn);
+    int has_cp = 0;
+    for (size_t i = 9; i + 6 <= g_ws_cap_len; i += 6) {
+        uint16_t id = ((uint16_t)g_ws_cap[i] << 8) | g_ws_cap[i + 1];
+        if (id == NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL) has_cp = 1;
+    }
+    expect("默认 SETTINGS 不含 Extended CONNECT", has_cp ? 0 : 1, 1);
+
+    /* 2) 注册 WS 回调后 SETTINGS 宣告 ENABLE_CONNECT_PROTOCOL=1 */
+    conn.ws_on_message = h2_ws_on_msg;
+    conn.ws_on_close = h2_ws_on_close;
+    conn.local_settings.enable_connect_protocol = 1;
+    g_ws_cap_len = 0;
+    h2_send_settings(&g_ws_io, 0, &conn);
+    int cp_val = -1;
+    for (size_t i = 9; i + 6 <= g_ws_cap_len; i += 6) {
+        uint16_t id = ((uint16_t)g_ws_cap[i] << 8) | g_ws_cap[i + 1];
+        uint32_t val = ((uint32_t)g_ws_cap[i + 2] << 24) |
+                       ((uint32_t)g_ws_cap[i + 3] << 16) |
+                       ((uint32_t)g_ws_cap[i + 4] << 8) |
+                       (uint32_t)g_ws_cap[i + 5];
+        if (id == NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL) cp_val = (int)val;
+    }
+    expect("SETTINGS 宣告 ENABLE_CONNECT_PROTOCOL=1", cp_val, 1);
+
+    /* 3) 客户端发 Extended CONNECT HEADERS */
+    uint8_t req[1024];
+    int reqlen = build_h2_connect_headers("CONNECT", "websocket", "/ws",
+                                          req, sizeof(req));
+    expect("构造 Extended CONNECT 头块", reqlen > 0 ? 1 : 0, 1);
+    g_ws_cap_len = 0;
+    expect("H2 处理 Extended CONNECT",
+           h2_process_frame(&g_ws_io, 0, &conn, req, (size_t)reqlen, NULL, NULL), 0);
+
+    /* 应发 HEADERS :status=200（END_HEADERS，不置 END_STREAM） */
+    expect("已发送响应头帧", g_ws_cap_len >= 9 ? 1 : 0, 1);
+    uint32_t sid = (g_ws_cap_len >= 9)
+        ? (((uint32_t)(g_ws_cap[5] & 0x7F) << 24) | ((uint32_t)g_ws_cap[6] << 16) |
+           ((uint32_t)g_ws_cap[7] << 8) | (uint32_t)g_ws_cap[8]) : 0;
+    int is_hdr = (g_ws_cap_len >= 9 && g_ws_cap[3] == NL_H2_FRAME_HEADERS);
+    int eh = (g_ws_cap_len >= 9 && (g_ws_cap[4] & 0x04) != 0);
+    int no_es = (g_ws_cap_len >= 9 && (g_ws_cap[4] & 0x01) == 0);
+    expect("响应为 HEADERS 且流=1", (is_hdr && sid == 1) ? 1 : 0, 1);
+    expect("响应 END_HEADERS 且不结束流", (eh && no_es) ? 1 : 0, 1);
+    {
+        struct hpack_context dec;
+        hpack_init(&dec);
+        size_t off = 9;
+        int status_ok = 0;
+        char nm[128], val[4096];
+        while (off < g_ws_cap_len) {
+            size_t used = 0;
+            if (hpack_decode_header(&dec, g_ws_cap + off, g_ws_cap_len - off,
+                                    nm, val, &used) != 0 || used == 0) break;
+            if (strcmp(nm, ":status") == 0 && strcmp(val, "200") == 0) status_ok = 1;
+            off += used;
+        }
+        hpack_free(&dec);
+        expect("响应 :status 200", status_ok, 1);
+    }
+    struct nl_http2_stream* st = conn.streams;
+    expect("流已进入 WS 隧道", (st && st->ws != NULL) ? 1 : 0, 1);
+
+    /* 4) 客户端 DATA 帧携带掩码 TEXT "hello" */
+    uint8_t df[9 + 11];
+    memset(df, 0, sizeof(df));
+    {
+        unsigned char mask[4] = {0x11, 0x22, 0x33, 0x44};
+        const char* msg = "hello";
+        df[9] = 0x81;
+        df[10] = (uint8_t)(0x80 | 5);
+        memcpy(df + 11, mask, 4);
+        for (int i = 0; i < 5; i++)
+            df[15 + i] = (uint8_t)(msg[i] ^ mask[i % 4]);
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 11;   /* ws 2B 头 + 4B 掩码 + 5B 载荷 */
+        h.type = NL_H2_FRAME_DATA;
+        h.flags = 0;
+        h.stream_id = 1;
+        h2_frame_header_write(df, &h);
+        expect("处理 WS DATA",
+               h2_process_frame(&g_ws_io, 0, &conn, df, sizeof(df), NULL, NULL), 0);
+    }
+    expect("WS 回调收到 TEXT",
+           (g_h2_ws_msgs == 1 && g_h2_ws_op == 1 &&
+            strcmp(g_h2_ws_msg, "hello") == 0) ? 1 : 0, 1);
+
+    /* 5) 服务端会话推送 TEXT "pong" → 该流 DATA 帧（未掩码 WS 帧） */
+    g_ws_cap_len = 0;
+    expect("服务端 WS 发送",
+           nl_ws_session_send(g_h2_ws_conn, "pong", 4, 1), 0);
+    expect("发送产生 DATA 帧", g_ws_cap_len >= 15 ? 1 : 0, 1);
+    if (g_ws_cap_len >= 15) {
+        int ok = (g_ws_cap[3] == NL_H2_FRAME_DATA && g_ws_cap[4] == 0 &&
+                  g_ws_cap[9] == 0x81 && g_ws_cap[10] == 0x04 &&
+                  memcmp(g_ws_cap + 11, "pong", 4) == 0);
+        expect("DATA 帧内含服务端 TEXT 帧", ok ? 1 : 0, 1);
+    }
+
+    /* 6) 客户端 CLOSE（掩码）→ 回 CLOSE、结束流、on_close 恰好一次 */
+    uint8_t cf[9 + 8];
+    memset(cf, 0, sizeof(cf));
+    {
+        unsigned char cm[4] = {1, 2, 3, 4};
+        cf[9] = 0x88;
+        cf[10] = (uint8_t)(0x80 | 2);
+        memcpy(cf + 11, cm, 4);
+        cf[15] = (unsigned char)(0x03 ^ cm[0]);
+        cf[16] = (unsigned char)(0xe8 ^ cm[1]);
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 8;   /* 2B 头 + 4B 掩码 + 2B close code */
+        h.type = NL_H2_FRAME_DATA;
+        h.flags = 0;
+        h.stream_id = 1;
+        h2_frame_header_write(cf, &h);
+        h2_process_frame(&g_ws_io, 0, &conn, cf, sizeof(cf), NULL, NULL);
+    }
+    expect("CLOSE 后 on_close=1", g_h2_ws_closes, 1);
+    expect("CLOSE 后流释放", conn.streams == NULL ? 1 : 0, 1);
+    h2_connection_cleanup(&conn);
+}
+
+/* 端到端（内存流）验证 nl_http_run_h2_session：SETTINGS 广告、Extended
+ * CONNECT 建隧道、DATA 驱动 WS 回调、回调内推送回写 DATA 帧。 */
+typedef struct mock_h2_stream_ctx {
+    const uint8_t* in;
+    size_t in_len, in_off;
+    uint8_t out[16384];
+    size_t out_len;
+} mock_h2_stream_ctx_t;
+
+static long mock_h2_recv(void* ctx, char* buf, size_t len) {
+    mock_h2_stream_ctx_t* c = (mock_h2_stream_ctx_t*)ctx;
+    if (c->in_off >= c->in_len) return 0;
+    size_t n = c->in_len - c->in_off;
+    if (n > len) n = len;
+    memcpy(buf, c->in + c->in_off, n);
+    c->in_off += n;
+    return (long)n;
+}
+static int mock_h2_send(void* ctx, const char* data, size_t len) {
+    mock_h2_stream_ctx_t* c = (mock_h2_stream_ctx_t*)ctx;
+    if (len > sizeof(c->out) - c->out_len)
+        len = sizeof(c->out) - c->out_len;
+    memcpy(c->out + c->out_len, data, len);
+    c->out_len += len;
+    return 0;
+}
+
+static void h2_ws_echo_msg(void* conn, const void* data, size_t len,
+                           int opcode, void* ud) {
+    (void)data; (void)len; (void)opcode; (void)ud;
+    g_h2_ws_msgs++;
+    (void)nl_ws_session_send(conn, "ok", 2, 1);
+}
+
+static void test_h2_ws_runner(void) {
+    printf("\n[用例] nl_http_run_h2_session + H2 WebSocket\n");
+    static uint8_t inbuf[1024];
+    size_t in_len = 0;
+    const char* preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    memcpy(inbuf + in_len, preface, 24);
+    in_len += 24;
+
+    /* 客户端 SETTINGS：ENABLE_CONNECT_PROTOCOL=1 */
+    {
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 6;
+        h.type = NL_H2_FRAME_SETTINGS;
+        h.flags = 0;
+        h.stream_id = 0;
+        h2_frame_header_write(inbuf + in_len, &h);
+        in_len += 9;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x00;
+        inbuf[in_len++] = 0x01;
+    }
+    /* 客户端 Extended CONNECT HEADERS */
+    {
+        int n = build_h2_connect_headers("CONNECT", "websocket", "/ws",
+                                         inbuf + in_len,
+                                         sizeof(inbuf) - in_len);
+        if (n > 0) in_len += (size_t)n;
+        expect("构造 Extended CONNECT 输入", n > 0 ? 1 : 0, 1);
+    }
+    /* 客户端 DATA：掩码 TEXT "hi" */
+    {
+        unsigned char mask[4] = {5, 6, 7, 8};
+        uint8_t* p = inbuf + in_len;
+        struct nl_h2_frame_header h;
+        memset(&h, 0, sizeof(h));
+        h.length = 2 + 4 + 2;
+        h.type = NL_H2_FRAME_DATA;
+        h.flags = 0;
+        h.stream_id = 1;
+        h2_frame_header_write(p, &h);
+        in_len += 9;
+        inbuf[in_len++] = 0x81;
+        inbuf[in_len++] = (uint8_t)(0x80 | 2);
+        memcpy(inbuf + in_len, mask, 4);
+        in_len += 4;
+        inbuf[in_len++] = (uint8_t)('h' ^ mask[0]);
+        inbuf[in_len++] = (uint8_t)('i' ^ mask[1]);
+    }
+
+    mock_h2_stream_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.in = inbuf;
+    ctx.in_len = in_len;
+    nl_http_stream_t st;
+    st.ctx = &ctx;
+    st.recv = mock_h2_recv;
+    st.send = mock_h2_send;
+    g_h2_ws_msgs = 0;
+    g_h2_ws_closes = 0;
+
+    expect("运行 H2 会话",
+           nl_http_run_h2_session(&st, NULL, NULL, h2_ws_echo_msg,
+                                  h2_ws_on_close, NULL), 0);
+    expect("H2 WS 回调触发", g_h2_ws_msgs, 1);
+    expect("连接结束 on_close=1", g_h2_ws_closes, 1);
+
+    /* 校验服务端 SETTINGS 含 ENABLE_CONNECT_PROTOCOL=1（首帧，stream 0） */
+    int has_cp = 0;
+    if (ctx.out_len >= 9 && ctx.out[3] == NL_H2_FRAME_SETTINGS) {
+        size_t flen = ((size_t)ctx.out[0] << 16) | ((size_t)ctx.out[1] << 8) | ctx.out[2];
+        for (size_t i = 9; i + 6 <= 9 + flen; i += 6) {
+            uint16_t id = ((uint16_t)ctx.out[i] << 8) | ctx.out[i + 1];
+            uint32_t val = ((uint32_t)ctx.out[i + 2] << 24) |
+                           ((uint32_t)ctx.out[i + 3] << 16) |
+                           ((uint32_t)ctx.out[i + 4] << 8) |
+                           (uint32_t)ctx.out[i + 5];
+            if (id == NL_H2_SETTINGS_ENABLE_CONNECT_PROTOCOL && val == 1) has_cp = 1;
+        }
+    }
+    expect("服务端 SETTINGS 宣告 Extended CONNECT", has_cp, 1);
+
+    /* 输出中应含服务端回推的 DATA 帧：载荷=未掩码 TEXT "ok"（0x81 0x02 'o' 'k'） */
+    int has_ok = 0;
+    for (size_t off = 0; off + 9 <= ctx.out_len; ) {
+        size_t flen = ((size_t)ctx.out[off] << 16) |
+                      ((size_t)ctx.out[off + 1] << 8) | ctx.out[off + 2];
+        if (off + 9 + flen > ctx.out_len) break;
+        if (ctx.out[off + 3] == NL_H2_FRAME_DATA && flen == 4 &&
+            memcmp(ctx.out + off + 9, "\x81\x02ok", 4) == 0)
+            has_ok = 1;
+        off += 9 + flen;
+    }
+    expect("服务端回推 DATA 内含 TEXT 帧", has_ok, 1);
+}
+
 int main(void) {
     printf("=== HTTP/2 帧回环回归测试 ===\n");
 
@@ -801,6 +1141,8 @@ int main(void) {
     test_http1_boundaries();
     test_dechunk_safety();
     test_h2_send_headers_split();
+    test_h2_websocket();
+    test_h2_ws_runner();
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
            g_total - g_fail, g_total, g_fail);

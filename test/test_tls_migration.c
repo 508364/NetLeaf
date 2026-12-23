@@ -184,15 +184,15 @@ int main(void) {
     memset(&scfg, 0, sizeof(scfg));
     scfg.cert_file = cert;
     scfg.key_file = key;
-    nlh_tls_server_t* srv = NULL;
+    nl_https_server_t* srv = NULL;
     for (int i = 0; i < 5 && !srv; i++) {
         up_port = 18940 + i;
-        srv = nlh_tls_server_create(up_port, &scfg);
+        srv = nl_https_server_create(up_port, &scfg);
     }
     expect("TLS 上游服务端创建", srv != NULL);
     if (!srv) return 1;
-    nlh_tls_server_set_handler(srv, slow_handler, NULL);
-    expect("TLS 上游服务端启动", nlh_tls_server_start(srv) == 0);
+    nl_https_server_set_handler(srv, slow_handler, NULL);
+    expect("TLS 上游服务端启动", nl_https_server_start(srv) == 0);
 
     /* b. NetLeaf Web 引擎 auto 模式 + HTTPS 反代路由 */
     nl_web_server_t* s = NULL;
@@ -213,8 +213,8 @@ int main(void) {
     }
     expect("Web 引擎(auto)启动", s != NULL);
     if (!s) {
-        nlh_tls_server_stop(srv);
-        nlh_tls_server_destroy(srv);
+        nl_https_server_stop(srv);
+        nl_https_server_destroy(srv);
         return 1;
     }
     nl_log_set_callback(log_cb, NULL);
@@ -267,8 +267,8 @@ int main(void) {
     nl_log_set_callback(NULL, NULL);
     nl_web_stop(s);
     nl_web_destroy(s);
-    nlh_tls_server_stop(srv);
-    nlh_tls_server_destroy(srv);
+    nl_https_server_stop(srv);
+    nl_https_server_destroy(srv);
 
     if (g_pass != g_total) {
         printf("---- captured logs ----\n%s---- end logs ----\n", g_logs);

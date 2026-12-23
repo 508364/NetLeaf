@@ -2,6 +2,13 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### H2 WebSocket（RFC 8441 Extended CONNECT）与 HTTP/HTTPS 服务端接口澄清
+
+- **H2 WebSocket（RFC 8441）**：core HTTP/2 层新增加 SETTINGS `ENABLE_CONNECT_PROTOCOL`(0x8) 广告与 `:protocol` 伪头解析；收到 `:method=CONNECT` + `:protocol=websocket` 的扩展 CONNECT 时回 `:status=200` HEADERS（不置 END_STREAM）并保持流双向，DATA 帧载荷承载 RFC 6455 帧（客户端→服务端仍强制掩码）。WS 会话重构为 push 模型（`nl_ws_session_init/feed/finish/send`），H1 Upgrade 与 H2 DATA 帧共用同一份 core 帧解析/派发/控制帧逻辑；H2 WS 流释放、RST_STREAM 与连接清理均触发 on_close 恰好一次。`nl_http_server` 与 `nl_https_server` 均可通过 `set_ws_handler` 获得同端口 WS：h1 模式走 Upgrade/101，h2/h2c 模式走 Extended CONNECT。
+- **接口澄清**：`nl_http_server_*` 只启动明文 HTTP（HTTP/1.1 或 h2c），不再公开 `nl_http_server_enable_tls` / `nlh_server_enable_tls`；HTTPS 服务端统一由 **`nl_https_server_*`** 启动（`nl_https_server_create/enable_http2/start/stop/destroy/set_handler/set_ws_handler/ws_send`）。旧 `nlh_tls_server_*` / `nlh_tls_ws_send` 保留为 deprecated 兼容别名（转发到 `nl_https_server_*`）。明文 HTTP 服务端新增公共 `nl_http_server_set_ws_handler` / `nl_http_ws_send`（短名 `nlh_server_set_ws_handler` / `nlh_ws_send`）。
+- **同端口规则（文档同步）**：h1 的 HTTP 与 h1 WS（Upgrade/101）可同端口；h2 与 h2 WS（RFC 8441 Extended CONNECT）可同端口；h1 连接不能使用 h2 WS（Extended CONNECT），h2 连接也不能使用 h1 WS Upgrade（RFC 9113 禁止 Upgrade），反之亦然。明文 `nl_http_server` 的 `enable_http2` 是监听级开关（h1/h2 互斥）；TLS `nl_https_server` 按 ALPN 每连接选择 h2（Extended CONNECT）或 h1（Upgrade）。
+- **回归测试**：`HttpFramesTest` 新增 H2 WebSocket 协议用例（SETTINGS 广告、Extended CONNECT 200、掩码 TEXT 入站、DATA 封装 TEXT 出站、CLOSE 释放、内存流端到端 `nl_http_run_h2_session`），共 144 项断言；`HttpsWsTest` 改用 `nl_https_server_*` 并保留 core HTTPS/WSS/明文路径用例；Linux glibc 与 musl `ctest` **17/17** 通过。
+
 ### HTTPS/WSS 职责修正：https 库回归 tls2/3 与 core HTTP/WS 之间的传输适配层
 
 - **职责边界修正**：core（`netleaf_http_common.c` + 平台 HTTP/WS 实现）只持有 HTTP/1.1、HTTP/2、WS 协议状态机与服务端生命周期；`netleaf_tls2`/`netleaf_tls3` 只提供 TLS 上下文与握手/加解密原语；`netleaf_https` 只做 TLS 传输适配，把 core HTTP 变成 HTTPS、把 core WS 变成 WSS，不再内含独立的 HTTP/WS 服务端协议实现。

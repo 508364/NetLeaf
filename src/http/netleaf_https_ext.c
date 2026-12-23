@@ -11,9 +11,9 @@
  *   - 可选的 nl_get_extension_info() 通用入口（见 CMake 自动发现逻辑）。
  *
  * 加载后，宿主可通过 nl_extension_register 将本扩展登记到注册表；
- * 扩展内部的 4 个 HTTPS API（nl_http_server_enable_tls /
- * nl_http_client_connect / nl_http_client_close / nl_http_client_request）
- * 由 netleaf_http_tls_<plat>.c 提供，与本文件同属一个 DLL。
+ * HTTPS 服务端 nl_https_server_* 与客户端 API（nl_http_client_connect /
+ * nl_http_client_close / nl_http_client_request）以及 TLS 会话辅助由
+ * netleaf_http_tls_<plat>.c / netleaf_https_session.c 提供，与本文件同属一个 DLL。
  *
  * 设计原则：HTTP→TLS 的"中间层扩展"——纯 HTTP API 已由核心库
  * （netleaf_core）承载，本扩展只负责 TLS 握手 + 加密通道的接入。
