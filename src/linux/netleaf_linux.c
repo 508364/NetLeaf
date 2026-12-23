@@ -3646,6 +3646,10 @@ static void pr_mig_dst_drain(nl_web_engine_t* eng) {
                 if (it->up_key) free(it->up_key);
                 if (it->outbuf) free(it->outbuf);
                 if (it->acc) free(it->acc);
+                /* 关闭双方 fd 后，隧道线程会自行退出；这里同步接管计数与句柄，
+                 * 避免 owner 泄漏（已完成则立即释放，未完成则交还其生命周期）。 */
+                if (pr_tls_owner_orphan(it->tls_owner))
+                    pr_tls_owner_free(it->tls_owner);
             } else {
                 close(it->cfd);
                 free(it->hbuf);
