@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/25-1e（2026-12-25）
+
+### Linux 数据驱动引擎上游连接非阻塞化
+
+- **非阻塞建连**（`src/linux/netleaf_linux.c`）：引擎事件循环内的阻塞 `connect`（`nl_proxy_connect_upstream` / `nl_px_connect_timeout`，最长 5 秒且期间整个引擎停摆）改为 `socket(O_NONBLOCK)` 发起连接。立即连上或连接池命中保持原同步后续；返回 `EINPROGRESS` 时槽位进入 `PROXY_CONNECTING` / `CONNECT_CONNECTING` 阶段，客户端 fd 暂停读（只留 `EPOLLRDHUP`，后续请求字节留在内核缓冲），上游 fd 注册 `EPOLLOUT`。
+- **完成与失败处理**：上游可写事件到达后以 `getsockopt(SO_ERROR)` 判定结果，成功恢复客户端读并继续原后续（构造上游请求与首包 body、首包发送、HTTPS 契约检查与 TLS 隧道移交、CONNECT 回 200 与头后残留转发）；上游 fd 已注册时后续改挂 `EPOLLIN`，HTTPS 移交隧道线程前先摘除引擎 epoll 注册。失败回 502 并回收两端。CONNECTING 阶段事件在通用 HUP/ERR 分支之前处理，避免上游连接失败被静默断开吞掉。
+- **连接超时**：每秒空闲扫描对 CONNECTING 槽位按 `pr_last_active_ms` 判定 5 秒超时，回 502 并回收槽位（超时精度受 1 秒扫描周期约束）。
+- **不变项**：连接池复用快路径、legacy worker 线程路径（`nl_proxy_connect_upstream`）、H2 桥接线程内 `pr_local_connect_linux`、macOS/Windows 引擎路径不变；`getaddrinfo` 仍在引擎线程同步执行（列入遗留）。
+- **回归测试**：`WebEngineTest` 新增 Linux 用例（以占满 accept 队列的本地监听制造挂起上游，验证挂起期间同引擎本地请求仍在 1.5s 内成功、约 5–6s 超时回 502、上游拒绝连接快速回 502），断言 131→**138**；现有反代、目录转发、WS 代理、CONNECT 用例均走异步建连路径通过；Linux glibc 与 musl `ctest` **19/19** 通过。
+- **版本号**：`3.1.2-12/25-1e`。
+
 ## v3.1.2-12/25-1d（2026-12-25）
 
 ### 通用日志文件 sink 写入去锁（O_APPEND 直写 + 轮转串行）

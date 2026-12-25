@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/25-1e（2026-12-25）
+
+- **Linux 引擎上游非阻塞建连**：事件循环内阻塞 `connect` 改为 `O_NONBLOCK` 发起，`EINPROGRESS` 时槽位进入 CONNECTING 阶段（客户端暂停读、上游注册 `EPOLLOUT`），可写事件以 `SO_ERROR` 判定后继续原代理 / HTTPS 隧道 / CONNECT 流程或回 502；5 秒建连超时由空闲扫描兜底。`WebEngineTest` 新增挂起上游不阻塞引擎、超时与拒绝连接 502 用例，断言 138 项，ctest 19/19。
+
 ### v3.1.2-12/25-1d（2026-12-25）
 
 - **通用日志文件 sink 无锁化**：文件 sink 由 stdio `FILE*` 改为追加模式裸 fd，写出路径不取锁（`g_inflight` 原子公告、`g_fd` 复核、直接 `write`），轮转与开关文件持锁串行并等待在途写者退出；逐行落盘、轮转链、callback 与级别语义不变，ctest 19/19。
@@ -466,6 +470,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/25-1e | 2026-12-25 | Linux 引擎上游连接非阻塞化：`O_NONBLOCK` 发起 connect、CONNECTING 阶段挂 EPOLLOUT 并以 SO_ERROR 收口，覆盖反代 / HTTPS 隧道 / CONNECT；5s 建连超时与拒绝连接回 502；`WebEngineTest` 138 项断言 |
 | 3.1.2-12/25-1d | 2026-12-25 | 通用日志文件 sink 改为 O_APPEND 裸 fd 无锁直写、轮转持锁串行且轮转窗口不丢行；访问日志异步通道改为 `nl_mpmc_ring` 无锁双环（槽池一次性分配、入队零锁零 malloc） |
 | 3.1.2-12/23-1c | 2026-12-23 | HTTPS/WSS 职责修正：https 库只做 tls2/3 与 core HTTP/WS 的传输适配；core HTTP 服务端恢复 `nl_http_server_enable_tls`、`nlh_tls_server_*` 变薄封装、core WS 的 WSS 经 https 契约桥接；移除 https 重复协议会话与 WS 帧实现；`test_https_ws` 34 项断言 |
 | 3.1.0 | 2026-11-22 | `nlh_*` HTTP 协议修复（100-continue、431 头超限、413 总上限、头扫描漏末行）；`nlh_resp_file` 缺文件回 404；明文 HTTP 客户端（`cfg=NULL`）与 `nlh_resp_body_offset` 响应切割；`nlh_server_enable_tls` deprecated 防误用 |

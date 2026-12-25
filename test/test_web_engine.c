@@ -56,6 +56,8 @@
     #include <unistd.h>
     #include <signal.h>
     #include <strings.h>
+    #include <fcntl.h>
+    #include <time.h>
     #include <pthread.h>   /* WS 反代用例的上游线程 */
     #include <sys/stat.h>  /* 第203轮：mkdir 建目录端点测试目录 */
     static void nl_sleep_ms(unsigned int ms) { usleep(ms * 1000u); }
@@ -1394,6 +1396,147 @@ static void case_connect(void) {
 #endif
 }
 
+#if defined(__linux__)
+/* r. 上游非阻塞建连（第132轮）：占满 listen backlog 让上游 connect 挂起
+ *    （SYN 被丢弃），验证：挂起期间引擎仍快速服务本地路由；5s 建连超时回 502；
+ *    上游拒绝连接时快速回 502（走 EPOLLOUT + SO_ERROR 失败分支）。 */
+static double nb_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void case_upstream_connect_nonblocking(void) {
+    printf("\n[用例] r. 上游非阻塞建连（不阻塞引擎 + 超时/拒绝 502）\n");
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    expect("创建挂起上游监听", ls >= 0);
+    if (ls < 0) return;
+    int yes = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in la;
+    memset(&la, 0, sizeof(la));
+    la.sin_family = AF_INET;
+    la.sin_port = 0;
+    la.sin_addr.s_addr = htonl(0x7F000001);
+    if (bind(ls, (struct sockaddr*)&la, sizeof(la)) != 0 || listen(ls, 1) != 0) {
+        nl_sock_close(ls);
+        expect("挂起上游监听就绪", 0);
+        return;
+    }
+    socklen_t llen = sizeof(la);
+    getsockname(ls, (struct sockaddr*)&la, &llen);
+    int stall_up_port = (int)ntohs(la.sin_port);
+
+    /* 占满 accept 队列：后续 SYN 被内核丢弃，新 connect 保持 EINPROGRESS */
+    int fill[8];
+    int nfill = 0;
+    for (int i = 0; i < 8; i++) {
+        int f = socket(AF_INET, SOCK_STREAM, 0);
+        if (f < 0) break;
+        int fl = fcntl(f, F_GETFL, 0);
+        if (fl >= 0) fcntl(f, F_SETFL, fl | O_NONBLOCK);
+        (void)connect(f, (struct sockaddr*)&la, sizeof(la));
+        fill[nfill++] = f;
+        nl_sleep_ms(20);
+    }
+
+    /* 一个关闭后的本地端口：连接会被拒绝 */
+    int refuse_port = 0;
+    int dead_ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (dead_ls >= 0) {
+        struct sockaddr_in da;
+        memset(&da, 0, sizeof(da));
+        da.sin_family = AF_INET;
+        da.sin_port = 0;
+        da.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(dead_ls, (struct sockaddr*)&da, sizeof(da)) == 0) {
+            socklen_t dl = sizeof(da);
+            getsockname(dead_ls, (struct sockaddr*)&da, &dl);
+            refuse_port = (int)ntohs(da.sin_port);
+        }
+        nl_sock_close(dead_ls);
+    }
+
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) {
+        expect("start nonblock proxy server", 0);
+        for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+        nl_sock_close(ls);
+        return;
+    }
+    nl_web_add_route(s, "/c", "fast-ok", "text/plain");
+    char target[64];
+    snprintf(target, sizeof(target), "http://127.0.0.1:%d", stall_up_port);
+    nl_web_add_proxy(s, "/stall", target);
+    if (refuse_port > 0) {
+        char rtarget[64];
+        snprintf(rtarget, sizeof(rtarget), "http://127.0.0.1:%d", refuse_port);
+        nl_web_add_proxy(s, "/refuse", rtarget);
+    }
+    nl_sleep_ms(50);
+
+    /* 发起会挂起的反代请求（不等待响应） */
+    nl_sock_t st = socket(AF_INET, SOCK_STREAM, 0);
+    int st_ok = 0;
+    if (st != NL_SOCK_INVALID) {
+        struct sockaddr_in pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.sin_family = AF_INET;
+        pa.sin_port = htons((unsigned short)port);
+        pa.sin_addr.s_addr = htonl(0x7F000001);
+        if (connect(st, (struct sockaddr*)&pa, sizeof(pa)) == 0) {
+            const char* sreq = "GET /stall HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+            st_ok = nl_sock_send(st, sreq, (int)strlen(sreq), 0) > 0;
+        }
+    }
+    expect("发起挂起反代请求", st_ok);
+    nl_sleep_ms(200);   /* 让引擎进入 CONNECTING 阶段 */
+
+    /* 挂起期间同引擎本地请求应快速完成（阻塞版会卡在 connect 上） */
+    double t0 = nb_now_ms();
+    char buf[4096];
+    int n = http_exchange(port,
+        "GET /c HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    double elapsed = nb_now_ms() - t0;
+    expect("挂起期间本地请求成功", n > 0 && strstr(buf, "fast-ok") != NULL);
+    expect("本地请求未被上游建连阻塞 (<1.5s)", elapsed < 1500.0);
+
+    /* 挂起的连接应在 5s 建连超时后回 502 */
+    if (st != NL_SOCK_INVALID) {
+        struct timeval tv = {10, 0};
+        setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char sbuf[4096];
+        int sn = 0;
+        sbuf[0] = '\0';
+        while (sn < (int)sizeof(sbuf) - 1) {
+            int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
+            if (r <= 0) break;
+            sn += r;
+            sbuf[sn] = '\0';
+        }
+        expect("建连超时回 502", strstr(sbuf, "502 Bad Gateway") != NULL);
+        nl_sock_close(st);
+    }
+
+    /* 上游拒绝连接：快速 502 */
+    if (refuse_port > 0) {
+        t0 = nb_now_ms();
+        n = http_exchange(port,
+            "GET /refuse HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            buf, sizeof(buf));
+        elapsed = nb_now_ms() - t0;
+        expect("上游拒绝连接回 502", n > 0 && strstr(buf, "502 Bad Gateway") != NULL);
+        expect("拒绝连接快速返回 (<1.5s)", elapsed < 1500.0);
+    }
+
+    engine_stop(s);
+    for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+    nl_sock_close(ls);
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 第206轮 q. WS 同端口升级 —— 101 切帧、TEXT echo、HTTP/WS 并存、CLOSE */
 /* ------------------------------------------------------------------ */
@@ -1520,6 +1663,9 @@ int main(void) {
     case_trace();                /* 第205轮 TRACE 回显 */
     case_connect();              /* 第205轮 CONNECT 真隧道 + 目标白名单 */
     case_ws_upgrade();           /* 第206轮 WS 同端口升级（HTTP/WS 混合） */
+#if defined(__linux__)
+    case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
+#endif
 
     printf("\n==== 汇总: %d 项, 通过 %d, 失败 %d ====\n",
            g_total, g_total - g_fail, g_fail);
