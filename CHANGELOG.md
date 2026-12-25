@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/25-1d（2026-12-25）
+
+### 通用日志文件 sink 写入去锁（O_APPEND 直写 + 轮转串行）
+
+- **文件 sink 改为裸 fd 直写**（`src/common/nl_logsys.c`）：`FILE* g_file` 替换为以追加方式打开的 fd（POSIX `open(O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC)`，Windows `_open(_O_APPEND|_O_BINARY)`），写出改为 `write()`/`_write()` 单次系统调用。无用户态缓冲，保留逐行 `fflush` 原有的“崩溃不丢”语义；O_APPEND 下多线程并发追加由内核保证整行写入不交错。
+- **写出热路径不取锁**：写者只做一次 `g_inflight` 原子增/减与 `g_fd` 复核，`g_written` 原子累加；`g_lock` 仅用于轮转与开关文件。阈值判定在轮转函数内复检，其它线程已完成轮转时不再重复滚动。
+- **轮转期间不丢行**：轮转者持 `g_lock` 把 `g_fd` 置 -1，等待 `g_inflight` 归零后关闭旧 fd，再执行改名链并打开新 fd；窗口内写者短暂让出重试直至新 fd 发布。新文件打开失败时后续写直接返回，与原 `g_file==NULL` 行为一致。
+- **语义保持**：`nl_log_set_file` 的路径、阈值、保留数、以已有文件大小为起点及返回码不变；改名链（Windows 先 remove 再 rename）不变；callback 独立于文件 sink、文件不输出 ANSI 颜色不变；访问日志异步通道与 stderr 路径不变。
+- **回归测试**：`LogSystemTest`、`LegacyAccessLogIsolationTest` 通过；Linux glibc 与 musl `ctest` **19/19** 通过；8 线程 × 3000 行直写压测 24000 行无缺失无交错，8 线程 × 3000 行（16KB、keep=2）并发轮转压测无死锁，当前文件大小与 `.1/.2` 轮转链符合预期；mingw 语法检查仅余两条与本次无关的既有告警。
+- **版本号**：`3.1.2-12/25-1d`。
+
 ## v3.1.2-12/23-1c（2026-12-23）
 
 ### 访问日志异步通道改为无锁双环（nl_mpmc_ring 复用）

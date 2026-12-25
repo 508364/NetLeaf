@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/25-1d（2026-12-25）
+
+- **通用日志文件 sink 无锁化**：文件 sink 由 stdio `FILE*` 改为追加模式裸 fd，写出路径不取锁（`g_inflight` 原子公告、`g_fd` 复核、直接 `write`），轮转与开关文件持锁串行并等待在途写者退出；逐行落盘、轮转链、callback 与级别语义不变，ctest 19/19。
+- **访问日志异步通道无锁双环**：`nl_log_acc` / `nl_log_acc_line` 经 `nl_mpmc_ring` 数据环与空闲槽环交给后台批量写出，槽池启动时一次性分配，入队不取锁、不 malloc；槽耗尽按原语义计数并在 drain 汇总报 ERROR。
+
 ### v3.1.2-12/23-1c（2026-12-23）
 
 - **H2 WebSocket 与同端口 WS**：新增 RFC 8441 Extended CONNECT（`SETTINGS ENABLE_CONNECT_PROTOCOL`、`:protocol=websocket`、200 HEADERS 后 DATA 隧道），`nl_http_server`（h2c / h1）与 `nl_https_server`（ALPN h2 / h1）均可通过 `set_ws_handler` 提供同端口 WS。端口共存规则：h1 HTTP+WS（Upgrade/101）可同端口；h2+h2 WS（Extended CONNECT）可同端口；h1 连接不能使用 h2 WS，h2 连接也不能使用 h1 WS Upgrade，反之亦然（明文监听由 `enable_http2` 选择 h1/h2，TLS 由 ALPN 每连接选择）。
@@ -461,6 +466,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/25-1d | 2026-12-25 | 通用日志文件 sink 改为 O_APPEND 裸 fd 无锁直写、轮转持锁串行且轮转窗口不丢行；访问日志异步通道改为 `nl_mpmc_ring` 无锁双环（槽池一次性分配、入队零锁零 malloc） |
 | 3.1.2-12/23-1c | 2026-12-23 | HTTPS/WSS 职责修正：https 库只做 tls2/3 与 core HTTP/WS 的传输适配；core HTTP 服务端恢复 `nl_http_server_enable_tls`、`nlh_tls_server_*` 变薄封装、core WS 的 WSS 经 https 契约桥接；移除 https 重复协议会话与 WS 帧实现；`test_https_ws` 34 项断言 |
 | 3.1.0 | 2026-11-22 | `nlh_*` HTTP 协议修复（100-continue、431 头超限、413 总上限、头扫描漏末行）；`nlh_resp_file` 缺文件回 404；明文 HTTP 客户端（`cfg=NULL`）与 `nlh_resp_body_offset` 响应切割；`nlh_server_enable_tls` deprecated 防误用 |
 | 3.0.1 | 2026-11-08 | LinkAgg 反向数据池（宿主主动拉取、超时重试、健康标记）；TLS2/TLS3 非阻塞异步模式；三平台共享核心 netleaf_linkagg_core.c；Windows 命名管道字节模式；修复 TLS 握手 INVALID_STATE；HTTP/2/HTTPS 大响应截断与流泄漏 OOM 修复、安卓后端独立化（2026-11-13）；跨协议反代 5 项缺陷修复、HPACK 容量更新解码、Linux/macOS worker 池改为 `nl_server_start_workers()` 显式启用（2026-11-15）；统一日志系统（毫秒时间戳/线程ID/颜色/文件轮转）、QUIC/H3 停止支持（2026-11-21） |

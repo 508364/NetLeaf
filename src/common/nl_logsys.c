@@ -42,14 +42,19 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
 
 #if defined(_WIN32)
     /* netleaf.h 已先包含 winsock2.h，此处补 windows.h 是安全顺序 */
     #include <windows.h>
+    #include <io.h>
+    #include <sys/stat.h>
 #else
     #include <pthread.h>
     #include <sys/time.h>
     #include <unistd.h>
+    #include <sched.h>
     #if defined(__APPLE__)
         #include <pthread.h>
     #else
@@ -65,14 +70,21 @@ static nl_log_callback g_callback = NULL;
 static void* g_callback_ud = NULL;
 static int g_debug_mode = 0;
 
-/* 文件 sink 状态 */
-static FILE*  g_file = NULL;
+/* 文件 sink 状态（第131轮：裸 fd 直写，写出路径不取锁）
+ *   g_fd       当前日志文件描述符，-1 表示未开启/已关闭/轮转中（原子读写）
+ *   g_inflight 已宣布进入当前 fd 写出段的写者数（原子），轮转/关闭旧 fd 前等它归零
+ *   g_rotating 轮转或开关文件进行中（原子）；写者见 g_fd<0 且此标志置位时短暂重试
+ *   g_written  当前文件已写字节数（含换行，原子累加）
+ *   g_max_bytes 轮转阈值（原子读写，热路径无锁读取） */
+static int    g_fd = -1;
+static int    g_inflight = 0;
+static int    g_rotating = 0;
 static char   g_path[512];
 static size_t g_max_bytes = 0;   /* 0 = 不轮转 */
 static int    g_keep = 0;        /* 保留的历史文件个数 path.1 .. path.N */
 static size_t g_written = 0;     /* 当前文件已写字节数（含换行） */
 
-/* 文件 sink 互斥锁（写入 + 轮转必须串行） */
+/* 文件 sink 互斥锁（第131轮起仅保护轮转与开关文件等冷路径，写出热路径不取锁） */
 #if defined(_WIN32)
 static INIT_ONCE      g_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_lock;
@@ -193,9 +205,8 @@ static const char* nl__level_name(nl_log_level_t level) {
     return names[level];
 }
 
-/* 文件 sink 单行落盘（持 g_lock；逐行 fflush 保持"崩溃不丢"既有语义）。
- * nl__emit 与访问日志后台线程共用（第108轮抽出，逻辑不变）。 */
-static void nl__write_file_line(const char* line, size_t n);
+/* 文件 sink 落盘（无锁热路径，第131轮）。nl__emit 与访问日志后台线程共用。 */
+static void nl__file_sink_write(const char* b, size_t n);
 
 /* ============================================================
  * ANSI 颜色（仅 stderr，第194轮）
@@ -239,11 +250,69 @@ static int nl__color_enabled(void) {
 }
 
 /* ============================================================
- * 文件轮转
+ * 文件轮转 / 文件 sink 开关（第131轮：冷路径，持 g_lock）
  * ============================================================ */
+static void nl__yield_now(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+/* 整块写出（0 成功 / -1 失败）。write 无用户态缓冲，保持原逐行 fflush 的
+ * "崩溃不丢"语义；O_APPEND 下每次 write 在文件末尾原子追加。 */
+static int nl__fd_write(int fd, const char* b, size_t n) {
+    while (n > 0) {
+#if defined(_WIN32)
+        unsigned chunk = n > 0x40000000u ? 0x40000000u : (unsigned)n;
+        int r = _write(fd, b, chunk);
+        if (r <= 0) return -1;
+#else
+        ssize_t r = write(fd, b, n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+#endif
+        b += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static void nl__fd_close(int fd) {
+#if defined(_WIN32)
+    _close(fd);
+#else
+    close(fd);
+#endif
+}
+
+/* 以追加方式打开 g_path（调用方持 g_lock）。失败返回 -1。 */
+static int nl__open_log_fd(void) {
+#if defined(_WIN32)
+    return _open(g_path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY,
+                 _S_IREAD | _S_IWRITE);
+#else
+    return open(g_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+#endif
+}
+
+/* 当前文件字节数（追加模式以已有大小为轮转起点，避免首轮轮转判断失真）。 */
+static size_t nl__fd_size(int fd) {
+#if defined(_WIN32)
+    long pos = _lseek(fd, 0, SEEK_END);
+#else
+    off_t pos = lseek(fd, 0, SEEK_END);
+#endif
+    return pos > 0 ? (size_t)pos : 0;
+}
+
 /* 轮转链：path -> path.1 -> path.2 ... -> path.keep（最旧被删除）。
- * 调用前提：g_file 已关闭、g_lock 已持有。 */
-static void nl__rotate(void) {
+ * 调用前提：旧 fd 已关闭、g_lock 已持有、无在途写者（g_inflight==0）。 */
+static void nl__rotate_files(void) {
     char src[576], dst[576];
 
     if (g_keep <= 0) {
@@ -264,47 +333,73 @@ static void nl__rotate(void) {
         remove(dst);
         rename(g_path, dst);
     }
+}
 
-    g_file = fopen(g_path, "ab");
-    g_written = 0;
+/* 摘除当前 fd（调用方持 g_lock）：置 g_rotating、g_fd=-1，阻止新写者进入，
+ * 等待已在途的写者写完退出后关闭旧 fd。调用方随后用 nl__publish_fd_locked
+ * 发布新 fd（或 -1）并清除 g_rotating。 */
+static void nl__detach_fd_locked(void) {
+    __atomic_store_n(&g_rotating, 1, __ATOMIC_SEQ_CST);
+    int old = __atomic_exchange_n(&g_fd, -1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_inflight, __ATOMIC_SEQ_CST) != 0)
+        nl__yield_now();
+    if (old >= 0) nl__fd_close(old);
+    __atomic_store_n(&g_written, 0, __ATOMIC_RELAXED);
+}
+
+/* 发布新 fd（调用方持 g_lock；fd 可为 -1 表示不再写）。 */
+static void nl__publish_fd_locked(int fd, size_t written) {
+    __atomic_store_n(&g_written, written, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fd, fd, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rotating, 0, __ATOMIC_RELEASE);
+}
+
+/* 阈值触发的轮转（写者已退出 inflight 段后调用）：在 g_lock 内复检，
+ * 其它线程可能已完成轮转，此时不再重复轮转，写者重试写到当前文件。 */
+static void nl__rotate_now(int expected_fd, size_t n) {
+    nl__lock();
+    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) == expected_fd) {
+        size_t cur = __atomic_load_n(&g_written, __ATOMIC_RELAXED);
+        size_t maxb = __atomic_load_n(&g_max_bytes, __ATOMIC_RELAXED);
+        if (maxb > 0 && cur > 0 && cur + n > maxb) {
+            nl__detach_fd_locked();
+            nl__rotate_files();
+            int nfd = nl__open_log_fd();
+            /* 打开失败时 fd=-1：后续写者直接返回（与原 g_file==NULL 语义一致） */
+            nl__publish_fd_locked(nfd, 0);
+        }
+    }
+    nl__unlock();
 }
 
 /* 打开文件 sink。path==NULL 关闭。返回 NL_OK / NL_ERROR / NL_EINVAL。
  * max_bytes==0 表示不轮转；keep 为保留的历史文件数（<0 视为 0）。 */
 NL_API int nl_log_set_file(const char* path, size_t max_bytes, int keep) {
     nl__lock();
-    if (g_file) {
-        fclose(g_file);
-        g_file = NULL;
-    }
+    nl__detach_fd_locked();
     if (!path || !path[0]) {
         g_path[0] = '\0';
-        g_max_bytes = 0;
+        __atomic_store_n(&g_max_bytes, 0, __ATOMIC_RELAXED);
         g_keep = 0;
-        g_written = 0;
+        nl__publish_fd_locked(-1, 0);
         nl__unlock();
         return NL_OK;
     }
 
     snprintf(g_path, sizeof(g_path), "%s", path);
-    g_max_bytes = max_bytes;
+    __atomic_store_n(&g_max_bytes, max_bytes, __ATOMIC_RELAXED);
     g_keep = keep < 0 ? 0 : keep;
 
-    g_file = fopen(g_path, "ab");
-    if (!g_file) {
+    int fd = nl__open_log_fd();
+    if (fd < 0) {
         g_path[0] = '\0';
-        g_max_bytes = 0;
+        __atomic_store_n(&g_max_bytes, 0, __ATOMIC_RELAXED);
         g_keep = 0;
+        nl__publish_fd_locked(-1, 0);
         nl__unlock();
         return NL_ERROR;
     }
-    /* 追加模式：以已有大小为起点，避免首轮轮转判断失真 */
-    if (fseek(g_file, 0, SEEK_END) == 0) {
-        long pos = ftell(g_file);
-        g_written = pos > 0 ? (size_t)pos : 0;
-    } else {
-        g_written = 0;
-    }
+    nl__publish_fd_locked(fd, nl__fd_size(fd));
     nl__unlock();
     return NL_OK;
 }
@@ -439,13 +534,13 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
     }
 
     /* 文件 sink 独立于 callback：只要开着就落盘（永不着色） */
-    if (g_file) {
+    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0) {
         char line[2300];
         int n = nl__format_line(line, sizeof(line), level, msg, 0);
         if (n < 0) return;
         if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
         line[n++] = '\n';
-        nl__write_file_line(line, (size_t)n);
+        nl__file_sink_write(line, (size_t)n);
     }
 }
 
@@ -526,50 +621,51 @@ static long long nl__acc_now_ms(void) {
 #endif
 }
 
-/* 单行落盘（持 g_lock：写入 + 轮转串行；逐行 fflush 保持既有语义）。
- * nl__emit 与访问日志后台线程共用同一 sink 语义。 */
-static void nl__write_file_line(const char* line, size_t n) {
-    nl__lock();
-    if (g_file) {
-        if (g_max_bytes > 0 &&
-            g_written > 0 &&
-            g_written + n > g_max_bytes) {
-            fclose(g_file);
-            g_file = NULL;
-            nl__rotate();
-        }
-        if (g_file) {
-            if (fwrite(line, 1, n, g_file) == n) {
-                g_written += n;
+/* 文件 sink 落盘（第131轮：写出热路径不取锁）。
+ * 写者公告 inflight → 复核 fd 未被换走 → write() → 退出公告；g_written 原子累加。
+ * 达到阈值时先退出 inflight 段，再经 nl__rotate_now 持锁串行轮转，随后重试写新文件。
+ * 轮转窗口（g_fd==-1 且 g_rotating）短暂让出重试，不丢行；sink 关闭则直接返回。
+ * nl__emit（单行）与访问日志后台线程（批量）共用同一 sink 语义。 */
+static void nl__file_sink_write(const char* b, size_t n) {
+    if (n == 0) return;
+    for (;;) {
+        int fd = __atomic_load_n(&g_fd, __ATOMIC_ACQUIRE);
+        if (fd < 0) {
+            if (__atomic_load_n(&g_rotating, __ATOMIC_ACQUIRE)) {
+                nl__yield_now();
+                continue;
             }
-            fflush(g_file);   /* 日志量小，逐条刷盘保证崩溃不丢（原语义保留） */
+            return;   /* sink 未开启或已关闭 */
         }
+        __atomic_add_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) != fd) {
+            /* 取号期间旧 fd 已被轮转摘走：退出重试 */
+            __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        size_t cur = __atomic_load_n(&g_written, __ATOMIC_RELAXED);
+        size_t maxb = __atomic_load_n(&g_max_bytes, __ATOMIC_RELAXED);
+        if (maxb > 0 && cur > 0 && cur + n > maxb) {
+            __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+            nl__rotate_now(fd, n);
+            continue;
+        }
+        if (nl__fd_write(fd, b, n) == 0)
+            __atomic_add_fetch(&g_written, n, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+        return;
     }
-    nl__unlock();
 }
 
-/* 批量落盘（第109轮）：一整批一次 stderr write + 一次文件 fwrite/fflush ——
+/* 批量落盘（第109轮）：一整批一次 stderr write + 一次文件写出 ——
  * 原逐行写在 250k 行/s 下是 500k+ write/s 的后台空转（报告 16.8MB/s 刷盘
  * 全部按行 syscall）。文件轮转按批检查（粒度 ≤16KB，g_max_bytes 为 MB 级
- * 可接受）。与 nl__write_file_line 同一 sink 语义，仅合并系统调用。 */
+ * 可接受）。与单行路径同一 sink 语义，仅合并系统调用。 */
 static void nl__acc_write_batch(const char* b, size_t n) {
     if (n == 0) return;
     if (!g_callback) fwrite(b, 1, n, stderr);
-    if (g_file) {
-        nl__lock();
-        if (g_file) {
-            if (g_max_bytes > 0 && g_written > 0 && g_written + n > g_max_bytes) {
-                fclose(g_file);
-                g_file = NULL;
-                nl__rotate();
-            }
-            if (g_file) {
-                if (fwrite(b, 1, n, g_file) == n) g_written += n;
-                fflush(g_file);   /* 每批一刷：与异步通道 ≤5ms 延迟窗口一致 */
-            }
-        }
-        nl__unlock();
-    }
+    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0)
+        nl__file_sink_write(b, n);
 }
 
 /* 后台 drain：无锁地从数据环取槽，拷入栈批缓冲，攒满 16KB 即写一批，
