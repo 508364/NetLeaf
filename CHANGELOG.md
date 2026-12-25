@@ -2,6 +2,13 @@
 
 ## v3.1.2-12/23-1c（2026-12-23）
 
+### 访问日志异步通道改为无锁双环（nl_mpmc_ring 复用）
+
+- **无锁双环入队**（`src/common/nl_logsys.c`）：访问日志（`nl_log_acc` / `nl_log_acc_line`）生产侧格式化完成后，经基于 `nl_mpmc_ring` 的**数据环 + 空闲槽环**交给后台线程批量写出：生产者从空闲环取槽、写内容、发布到数据环；后台 drain（或 `nl_log_flush`）从数据环取槽、按 16KB 批量写 stderr/文件后归还空闲槽。槽对象（4096 × 240B）启动时一次性分配，热路径**不取锁、不 malloc**。原互斥量保护的环形槽队列（`g_acc_head/tail`）移除。
+- **语义保持**：空闲槽耗尽（等效满环）时原子累加丢弃计数，drain 后以 ERROR 汇总报出；超长行（>240B）仍按既有语义同步写；callback 模式同步分发、级别过滤、文件 sink/轮转不变。
+- **唤醒与生命周期**：唤醒仍节流到 1ms，但改为 32 位原子 CAS（只有胜出的生产者调用 `pthread_cond_signal`/`WakeAllConditionVariable`，后台线程 5ms 条件变量超时兜底）；锁仅用于首次启动、后台等待与 fork 子进程重置，不再保护环数据。懒启动幂等；fork 子进程销毁继承的双环并标记懒重启（槽池保留），下次入队时重建，保持“环内容归父进程”语义。
+- **回归测试**：`LogSystemTest` 与 `LegacyAccessLogIsolationTest`（4 worker × 16 客户端 × 8 请求，188 行访问日志逐行校验）通过；Linux glibc 与 musl `ctest` **19/19** 通过。
+
 ### 非阻塞 TLS 传输适配与 HTTPS/WSS 事件路径（Linux，可选开启）
 
 - **非阻塞 TLS 操作表**（`src/http/netleaf_http_internal.h`）：`nl_http_tls_ops_t` 追加可选的非阻塞回调 `start_nb` / `handshake_nb` / `alpn_nb` / `recv_nb` / `send_nb` / `close_nb`，并定义 `NL_HTTP_TLS_WANT_READ/WRITE` 返回码（与 tls2/tls3 的 `WANT_*` 对齐）。未提供这些回调的操作表（如 macOS/Windows 当前实现）不受影响，仍走每连接线程路径。

@@ -34,6 +34,7 @@
 #include "netleaf.h"
 #include "netleaf_module.h"   /* nl_extension_access：set_source_ext 的 id 联动校验 */
 #include "nl_log_lang.h"   /* NL_LIB_LOG：本地化日志词条空间（core 仅取枚举） */
+#include "nl_mpmc_ring.h"  /* 访问日志无锁双环（数据环 + 空闲槽池） */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -465,9 +466,9 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
  * —— 继承的环内容归父进程（父进程负责写出），子进程线程不存在，标记
  * 懒重启，下次入环时重新拉起。Windows 无 fork。
  * ============================================================ */
-#define NL_ACC_RING_SIZE 4096    /* 2 的幂；内联槽环。250k 行/s × 5ms 批窗 ≈ 1250
-                                  * 行峰值，4096 充裕（第109轮 1024→4096：signal
-                                  * 节流到 1ms 后 drain 频率下降，峰值积压变大） */
+#define NL_ACC_RING_SIZE 4096    /* 2 的幂；槽池大小与两个无锁环容量。250k 行/s × 5ms
+                                  * 批窗 ≈ 1250 行峰值，4096 充裕（第109轮 1024→4096：
+                                  * signal 节流到 1ms 后 drain 频率下降，峰值积压变大） */
 #define NL_ACC_SLOT_SIZE 240     /* 槽内联容量（含换行）；实测访问行均 ~70B。
                                   * 超长行（路径 >170 字符，罕见）生产侧同步写，
                                   * 不入环 —— 语义不变、常见路径零 malloc（第109轮） */
@@ -477,13 +478,17 @@ struct nl__acc_slot {
     char data[NL_ACC_SLOT_SIZE];
 };
 
-static struct nl__acc_slot* g_acc_ring = NULL;
-static unsigned g_acc_head = 0, g_acc_tail = 0;   /* 生产 head / 消费 tail（锁内移动） */
-static unsigned g_acc_dropped = 0;                /* 环满丢弃计数（flush 时报出） */
-static int g_acc_running = 0;                     /* 后台线程存活（fork 后子进程=0）；
-                                                   * 读侧原子快速路径省每行加锁（第109轮） */
+/* 无锁双环：g_acc_data 承载已填好的槽（生产 → 后台/维护 flush）；
+ * g_acc_free 承载空闲槽（消费/初始化 → 生产）。两环均为无锁 MPMC，
+ * 生产者入队路径不取锁；槽对象在启动时一次性分配，热路径零 malloc。 */
+static nl_mpmc_ring_t g_acc_data;
+static nl_mpmc_ring_t g_acc_free;
+static struct nl__acc_slot* g_acc_slots = NULL;
+static int g_acc_rings_inited = 0;   /* 双环是否已初始化（fork 后子进程清 0） */
+static unsigned g_acc_dropped = 0;   /* 环满/空闲槽耗尽丢弃计数（原子） */
+static int g_acc_running = 0;        /* 后台线程存活（fork 后子进程=0） */
 static int g_acc_stop = 0;
-static long long g_acc_last_sig_ns = 0;           /* 唤醒节流基准（锁内读写，第109轮） */
+static unsigned g_acc_last_sig_ms = 0;   /* 唤醒节流基准（32 位毫秒，原子） */
 
 #if defined(_WIN32)
 static CRITICAL_SECTION g_acc_cs;
@@ -509,7 +514,8 @@ static void nl__acc_lock(void)   { pthread_mutex_lock(&g_acc_cs); }
 static void nl__acc_unlock(void) { pthread_mutex_unlock(&g_acc_cs); }
 #endif
 
-/* 单调毫秒（唤醒节流用；锁内调用，vDSO ~20ns） */
+/* 单调毫秒（唤醒节流用，vDSO ~20ns）。g_acc_cs/g_acc_cv 现只用于
+ * 启动/等待与 fork 子进程重置，热路径入队不取锁。 */
 static long long nl__acc_now_ms(void) {
 #if defined(_WIN32)
     return (long long)GetTickCount64();
@@ -566,35 +572,27 @@ static void nl__acc_write_batch(const char* b, size_t n) {
     }
 }
 
-/* 后台 drain：把环内行拷入栈批缓冲，攒满 16KB 即一次批写；
- * 报告丢弃计数。锁内逐行拷出（drain 低频，锁开销可忽略），批写在锁外。 */
+/* 后台 drain：无锁地从数据环取槽，拷入栈批缓冲，攒满 16KB 即写一批，
+ * 用过的槽立即归还空闲环；批写与报丢弃在锁外。 */
 static void nl__acc_drain(void) {
     char batch[16 * 1024];
     size_t bn = 0;
-    unsigned dropped = 0;
-    int dropped_taken = 0;
+    void* p = NULL;
 
-    for (;;) {
-        nl__acc_lock();
-        if (g_acc_tail == g_acc_head) {
-            if (!dropped_taken) { dropped = g_acc_dropped; g_acc_dropped = 0; dropped_taken = 1; }
-            nl__acc_unlock();
-            break;
-        }
-        struct nl__acc_slot* s = &g_acc_ring[g_acc_tail & (NL_ACC_RING_SIZE - 1)];
-        if (bn + s->len > sizeof(batch)) {   /* 批满：锁外先写一批 */
-            nl__acc_unlock();
+    while (nl_ring_pop(&g_acc_data, &p) == NL_RING_OK && p) {
+        struct nl__acc_slot* s = (struct nl__acc_slot*)p;
+        if (bn + s->len > sizeof(batch)) {   /* 批满：先写一批 */
             nl__acc_write_batch(batch, bn);
             bn = 0;
-            continue;
         }
         memcpy(batch + bn, s->data, s->len);
         bn += s->len;
-        g_acc_tail++;
-        nl__acc_unlock();
+        (void)nl_ring_push(&g_acc_free, s);
+        p = NULL;
     }
     nl__acc_write_batch(batch, bn);
 
+    unsigned dropped = __atomic_exchange_n(&g_acc_dropped, 0, __ATOMIC_RELAXED);
     if (dropped) {
         /* 丢弃是内部故障：同步补一条 ERROR（不入环，防再次溢出循环） */
         nl_log(NL_LOG_ERROR, "access log ring full, %u line(s) dropped", dropped);
@@ -606,10 +604,10 @@ static DWORD WINAPI nl__acc_thread_fn(LPVOID arg) {
     (void)arg;
     for (;;) {
         nl__acc_lock();
-        int stop = g_acc_stop;
-        if (!stop && g_acc_tail == g_acc_head)
+        int stop = __atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE);
+        if (!stop && nl_ring_size(&g_acc_data) == 0)
             SleepConditionVariableCS(&g_acc_cv, &g_acc_cs, 5);   /* 5ms 批量窗口 */
-        stop = g_acc_stop;
+        stop = __atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE);
         nl__acc_unlock();
         nl__acc_drain();
         if (stop) break;
@@ -621,14 +619,15 @@ static void* nl__acc_thread_fn(void* arg) {
     (void)arg;
     for (;;) {
         nl__acc_lock();
-        if (!g_acc_stop && g_acc_tail == g_acc_head) {
+        if (!__atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE) &&
+            nl_ring_size(&g_acc_data) == 0) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 5 * 1000 * 1000;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&g_acc_cv, &g_acc_cs, &ts);
         }
-        int stop = g_acc_stop;
+        int stop = __atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE);
         nl__acc_unlock();
         nl__acc_drain();
         if (stop) break;
@@ -636,39 +635,60 @@ static void* nl__acc_thread_fn(void* arg) {
     return NULL;
 }
 
-/* fork 子进程：环内容归父（父进程线程负责写出），本侧线程不存在，懒重启 */
+/* fork 子进程：继承的环内容归父（父进程线程负责写出），本侧线程不存在；
+ * 销毁继承的双环并标记懒重启，下次入环时重新初始化。 */
 static void nl__acc_fork_child(void) {
     if (!__atomic_load_n(&g_acc_running, __ATOMIC_ACQUIRE)) return;
     nl__acc_lock();
-    g_acc_tail = g_acc_head;   /* 内联槽无堆内存：丢弃继承的半成品（父进程会写） */
-    g_acc_dropped = 0;
-    g_acc_stop = 0;
     __atomic_store_n(&g_acc_running, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_acc_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_acc_dropped, 0, __ATOMIC_RELEASE);
+    if (g_acc_rings_inited) {
+        nl_ring_destroy(&g_acc_data);
+        nl_ring_destroy(&g_acc_free);
+        g_acc_rings_inited = 0;
+        /* g_acc_slots 保留，后续 start 重新初始化双环并灌入空闲槽 */
+    }
     nl__acc_unlock();
 }
 #endif
 
-/* 启动后台线程（懒启动；幂等）。环一次性分配。 */
+/* 双环初始化（调用方持 g_acc_lock）：一次性分配槽池并把所有槽放入空闲环。 */
+static int nl__acc_rings_init(void) {
+    if (g_acc_rings_inited) return 0;
+    if (!g_acc_slots) {
+        g_acc_slots = (struct nl__acc_slot*)calloc(NL_ACC_RING_SIZE, sizeof(struct nl__acc_slot));
+        if (!g_acc_slots) return -1;
+    }
+    if (nl_ring_init(&g_acc_data, NL_ACC_RING_SIZE) != NL_RING_OK) return -1;
+    if (nl_ring_init(&g_acc_free, NL_ACC_RING_SIZE) != NL_RING_OK) {
+        nl_ring_destroy(&g_acc_data);
+        return -1;
+    }
+    for (size_t i = 0; i < NL_ACC_RING_SIZE; i++)
+        (void)nl_ring_push(&g_acc_free, &g_acc_slots[i]);
+    g_acc_rings_inited = 1;
+    return 0;
+}
+
+/* 启动后台线程（懒启动；幂等）。 */
 static void nl__acc_start(void) {
     static int hook_done = 0;
     nl__acc_lock();
-    if (!g_acc_ring) {
-        g_acc_ring = (struct nl__acc_slot*)calloc(NL_ACC_RING_SIZE, sizeof(struct nl__acc_slot));
-        if (!g_acc_ring) { nl__acc_unlock(); return; }   /* 分配失败：退化为不同步写 */
-    }
     if (__atomic_load_n(&g_acc_running, __ATOMIC_ACQUIRE)) { nl__acc_unlock(); return; }
+    if (nl__acc_rings_init() != 0) { nl__acc_unlock(); return; }   /* 分配失败：退化为同步写 */
     g_acc_stop = 0;
 #if defined(_WIN32)
-    __atomic_store_n(&g_acc_running, 1, __ATOMIC_RELEASE);
     g_acc_thread = CreateThread(NULL, 0, nl__acc_thread_fn, NULL, 0, NULL);
-    if (!g_acc_thread) __atomic_store_n(&g_acc_running, 0, __ATOMIC_RELEASE);
+    if (!g_acc_thread) { nl__acc_unlock(); return; }
 #else
-    __atomic_store_n(&g_acc_running, 1, __ATOMIC_RELEASE);
-    if (pthread_create(&g_acc_thread, NULL, nl__acc_thread_fn, NULL) != 0)
-        __atomic_store_n(&g_acc_running, 0, __ATOMIC_RELEASE);
-    else
-        pthread_detach(g_acc_thread);   /* 生命周期 = 进程；flush 经环状态同步 */
+    if (pthread_create(&g_acc_thread, NULL, nl__acc_thread_fn, NULL) != 0) {
+        nl__acc_unlock();
+        return;
+    }
+    pthread_detach(g_acc_thread);   /* 生命周期 = 进程；flush 经环状态同步 */
 #endif
+    __atomic_store_n(&g_acc_running, 1, __ATOMIC_RELEASE);
     if (!hook_done) {
         hook_done = 1;
         atexit(nl_log_flush);           /* 退出前排空：最后 ≤5ms 的行不丢 */
@@ -759,7 +779,7 @@ NL_API void nl_log_error(const char* format, ...) {
     va_end(ap);
 }
 
-/* ---- 访问日志异步通道（第108轮，P0-2，实现见上文通道段）---- */
+/* ---- 访问日志异步通道（无锁双环；入队不取锁）---- */
 
 /* 已完成前缀/时间戳/换行的访问日志行入环（或按既有语义同步退化）。 */
 static void nl__acc_enqueue(char* buf, int n) {
@@ -777,22 +797,28 @@ static void nl__acc_enqueue(char* buf, int n) {
         return;
     }
 
-    nl__acc_lock();
-    unsigned used = g_acc_head - g_acc_tail;
-    if (used >= NL_ACC_RING_SIZE) {
-        g_acc_dropped++;          /* 环满：丢本行，drain 侧汇总报 ERROR */
-    } else {
-        struct nl__acc_slot* s = &g_acc_ring[g_acc_head & (NL_ACC_RING_SIZE - 1)];
-        s->len = (unsigned short)n;
-        memcpy(s->data, buf, (size_t)n);
-        g_acc_head++;
-        /* 唤醒节流到 1ms（第109轮）：每行 cond_signal 在有等待者时是 futex
-         * 系统调用（后台线程 drain 期间多数有等待者），250k 行/s 下是热
-         * 路径最大单项开销；1ms 最多唤醒 1k 次/s，最坏延迟由后台 5ms
-         * 超时兜底（不丢行、语义不变）。 */
-        long long now = nl__acc_now_ms();
-        if (now - g_acc_last_sig_ns >= 1) {
-            g_acc_last_sig_ns = now;
+    /* 取空闲槽 → 写内容 → 发布到数据环；无锁、热路径零 malloc。 */
+    void* p = NULL;
+    if (nl_ring_pop(&g_acc_free, &p) != NL_RING_OK || !p) {
+        __atomic_add_fetch(&g_acc_dropped, 1, __ATOMIC_RELAXED);
+        return;                         /* 槽池耗尽：丢本行，drain 侧汇总报 ERROR */
+    }
+    struct nl__acc_slot* s = (struct nl__acc_slot*)p;
+    s->len = (unsigned short)n;
+    memcpy(s->data, buf, (size_t)n);
+    if (nl_ring_push(&g_acc_data, s) != NL_RING_OK) {
+        (void)nl_ring_push(&g_acc_free, s);
+        __atomic_add_fetch(&g_acc_dropped, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    /* 唤醒节流到 1ms（第109轮语义）：原子比较，只有一个生产者负责唤醒；
+     * 后台线程 5ms 超时兜底，保证不丢行。 */
+    unsigned now = (unsigned)nl__acc_now_ms();
+    unsigned last = __atomic_load_n(&g_acc_last_sig_ms, __ATOMIC_RELAXED);
+    if ((unsigned)(now - last) >= 1) {
+        unsigned expected = last;
+        if (__atomic_compare_exchange_n(&g_acc_last_sig_ms, &expected, now, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 #if defined(_WIN32)
             WakeAllConditionVariable(&g_acc_cv);
 #else
@@ -800,7 +826,6 @@ static void nl__acc_enqueue(char* buf, int n) {
 #endif
         }
     }
-    nl__acc_unlock();
 }
 
 NL_API void nl_log_acc(const char* line, int status) {
@@ -844,13 +869,10 @@ NL_API void nl_log_acc_line(const char* line) {
 
 NL_API void nl_log_flush(void) {
     if (!__atomic_load_n(&g_acc_running, __ATOMIC_ACQUIRE)) return;
-    /* 主动排空到环空（判定空 = 调用时刻前入环的行全部写出）。
-     * 与后台线程并发 drain 安全：各自在锁内取子集。 */
+    /* 主动排空到数据环空（判定空 = 调用时刻前入环的行全部写出）。
+     * 与后台线程并发 drain 安全：nl_mpmc_ring 多消费者互斥取槽。 */
     for (;;) {
-        nl__acc_lock();
-        int empty = (g_acc_tail == g_acc_head);
-        nl__acc_unlock();
-        if (empty) break;
+        if (nl_ring_size(&g_acc_data) == 0) break;
         nl__acc_drain();
     }
 }
