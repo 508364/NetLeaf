@@ -1,0 +1,20 @@
+ModulesTest 2 0.00168081
+FullTest 2 0.00169042
+LinkAggPullTest 2 0.803164
+VariableSubstitutionTest 2 0.00136729
+AllModulesTest 2 0.00159016
+MqttFramesTest 2 0.00109945
+HttpFramesTest 2 0.00198171
+RestTest 2 0.000867791
+AccessTest 2 0.00711213
+HttpsWsTest 2 0.338455
+TlsMigrationTest 2 1.21272
+MqttServerLoopbackTest 2 7.89766
+WebEngineTest 2 27.8406
+UriTest 2 0.00116324
+LogSystemTest 2 0.00180635
+LegacyAccessLogIsolationTest 2 0.158758
+PlatformMetadataTest 2 0.000761028
+ReactorRingTest 2 0.0771196
+HttpEventTest 2 0.0570435
+---
