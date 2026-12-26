@@ -2765,28 +2765,10 @@ static intptr_t pr_local_connect_linux(void* ctx, const nl_px_local_route* route
     char host[256];
     int port = 80;
     if (!nl_px_split_hostport(route->upstream, host, sizeof(host), &port, 80)) return -1;
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
-    int fd = socket(res->ai_family, SOCK_STREAM, 0);
-    if (fd < 0) { freeaddrinfo(res); return -1; }
-    struct timeval tv;
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-        close(fd);
-        freeaddrinfo(res);
-        return -1;
-    }
-    freeaddrinfo(res);
-    return (intptr_t)fd;
+    /* 第134轮：H2 桥接 stream worker 内建连改用公共限时实现（非阻塞 connect
+     * + poll 5 秒），消除上游不可达时连接长阻塞；解析仍在本 worker 线程内。 */
+    int fd = nl_px_connect_timeout(host, port, 5);
+    return fd < 0 ? -1 : (intptr_t)fd;
 }
 
 static const nl_px_local_ops g_pr_local_ops_linux = {
