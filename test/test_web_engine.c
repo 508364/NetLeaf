@@ -1535,6 +1535,202 @@ static void case_upstream_connect_nonblocking(void) {
     for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
     nl_sock_close(ls);
 }
+
+/* s. 域名异步解析（第133轮）：域名上游反代成功、域名 CONNECT 隧道、
+ *    解析后连接失败快速 502、挂起期间引擎仍快速服务本地路由（5s 超时 502）。 */
+static void case_dns_async_proxy(void) {
+    printf("\n[用例] s. 域名异步解析（反代/CONNECT/失败/挂起）\n");
+    int up_port = g_port++;
+    nl_web_server_t* up = engine_start(up_port, 0, 0);
+    if (!up) { expect("start dns upstream", 0); return; }
+    nl_web_add_route(up, "/p", "DNS-UPSTREAM-OK", "text/plain");
+    nl_sleep_ms(50);
+
+    /* echo 上游：域名 CONNECT 隧道目标 */
+    int echo_port = g_port++;
+    echo_ctx_t ectx;
+    memset(&ectx, 0, sizeof(ectx));
+    ectx.port = echo_port;
+    pthread_t eth;
+    pthread_create(&eth, NULL, echo_proc, &ectx);
+    for (int i = 0; i < 100 && !ectx.ready; i++) nl_sleep_ms(10);
+    expect("echo 上游就绪", ectx.ready != 0);
+
+    /* 挂起上游：占满 accept 队列让 connect 停在 EINPROGRESS */
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    expect("创建挂起上游监听", ls >= 0);
+    int stall_port = 0;
+    int fill[8];
+    int nfill = 0;
+    if (ls >= 0) {
+        int yes = 1;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in la;
+        memset(&la, 0, sizeof(la));
+        la.sin_family = AF_INET;
+        la.sin_port = 0;
+        la.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(ls, (struct sockaddr*)&la, sizeof(la)) == 0 && listen(ls, 1) == 0) {
+            socklen_t llen = sizeof(la);
+            getsockname(ls, (struct sockaddr*)&la, &llen);
+            stall_port = (int)ntohs(la.sin_port);
+            for (int i = 0; i < 8; i++) {
+                int f = socket(AF_INET, SOCK_STREAM, 0);
+                if (f < 0) break;
+                int fl = fcntl(f, F_GETFL, 0);
+                if (fl >= 0) fcntl(f, F_SETFL, fl | O_NONBLOCK);
+                (void)connect(f, (struct sockaddr*)&la, sizeof(la));
+                fill[nfill++] = f;
+                nl_sleep_ms(20);
+            }
+        }
+    }
+    expect("挂起上游就绪", stall_port > 0);
+
+    /* 已关闭端口：localhost 可解析但连接被拒 → 解析线程返回失败 → 502 */
+    int dead_port = 0;
+    int dead_ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (dead_ls >= 0) {
+        struct sockaddr_in da;
+        memset(&da, 0, sizeof(da));
+        da.sin_family = AF_INET;
+        da.sin_port = 0;
+        da.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(dead_ls, (struct sockaddr*)&da, sizeof(da)) == 0) {
+            socklen_t dl = sizeof(da);
+            getsockname(dead_ls, (struct sockaddr*)&da, &dl);
+            dead_port = (int)ntohs(da.sin_port);
+        }
+        nl_sock_close(dead_ls);
+    }
+
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) {
+        expect("start dns proxy server", 0);
+        for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+        if (ls >= 0) nl_sock_close(ls);
+        engine_stop(up);
+        return;
+    }
+    nl_web_add_route(s, "/c", "dns-fast-ok", "text/plain");
+    char t_up[64], t_dead[64], t_stall[64];
+    snprintf(t_up, sizeof(t_up), "http://localhost:%d", up_port);
+    nl_web_add_proxy(s, "/p", t_up);
+    if (dead_port > 0) {
+        snprintf(t_dead, sizeof(t_dead), "http://localhost:%d", dead_port);
+        nl_web_add_proxy(s, "/dead", t_dead);
+    }
+    if (stall_port > 0) {
+        snprintf(t_stall, sizeof(t_stall), "http://localhost:%d", stall_port);
+        nl_web_add_proxy(s, "/stall", t_stall);
+    }
+    nl_web_connect_allow(s, "localhost", 0);
+    nl_sleep_ms(50);
+
+    char buf[4096];
+    int n = http_exchange(port,
+        "GET /p HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    expect("域名反代 200", n > 0 && http_status(buf) == 200);
+    expect("域名反代 body 来自上游",
+           n > 0 && strstr(buf, "DNS-UPSTREAM-OK") != NULL);
+
+    /* CONNECT 域名隧道：101/200 切换 + 同连接裸字节 echo */
+    nl_sock_t fd = ka_connect(port);
+    expect("CONNECT 域名建连", fd != NL_SOCK_INVALID);
+    if (fd != NL_SOCK_INVALID) {
+        char req[256];
+        snprintf(req, sizeof(req),
+                 "CONNECT localhost:%d HTTP/1.1\r\nHost: tun\r\n\r\n", echo_port);
+        expect("CONNECT 域名发送", nl_sock_send(fd, req, (int)strlen(req), 0) > 0);
+        char cbuf[4096];
+        int cn = http_recv_full(fd, cbuf, sizeof(cbuf) - 1);
+        if (cn > 0) cbuf[cn] = '\0'; else cbuf[0] = '\0';
+        expect("CONNECT 域名 200",
+               cn > 0 && http_status(cbuf) == 200 &&
+               strstr(cbuf, "Connection Established") != NULL);
+        expect("域名隧道发 ping", nl_sock_send(fd, "ping", 4, 0) == 4);
+        memset(cbuf, 0, sizeof(cbuf));
+        int m = nl_sock_recv(fd, cbuf, sizeof(cbuf) - 1, 0);
+        expect("域名隧道 echo ping", m == 4 && memcmp(cbuf, "ping", 4) == 0);
+        nl_sock_close(fd);
+    }
+
+    /* 解析成功但连接失败：快速 502 */
+    if (dead_port > 0) {
+        double t0 = nb_now_ms();
+        n = http_exchange(port,
+            "GET /dead HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            buf, sizeof(buf));
+        double elapsed = nb_now_ms() - t0;
+        expect("域名解析后连接失败回 502",
+               n > 0 && strstr(buf, "502 Bad Gateway") != NULL);
+        expect("连接失败快速返回 (<1.5s)", elapsed < 1500.0);
+    }
+
+    /* 域名挂起：本地请求不被阻塞；超时后回 502 */
+    if (stall_port > 0) {
+        nl_sock_t st = socket(AF_INET, SOCK_STREAM, 0);
+        int st_ok = 0;
+        if (st != NL_SOCK_INVALID) {
+            struct sockaddr_in pa;
+            memset(&pa, 0, sizeof(pa));
+            pa.sin_family = AF_INET;
+            pa.sin_port = htons((unsigned short)port);
+            pa.sin_addr.s_addr = htonl(0x7F000001);
+            if (connect(st, (struct sockaddr*)&pa, sizeof(pa)) == 0) {
+                const char* sreq =
+                    "GET /stall HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+                st_ok = nl_sock_send(st, sreq, (int)strlen(sreq), 0) > 0;
+            }
+        }
+        expect("发起域名挂起反代请求", st_ok);
+        nl_sleep_ms(200);
+        double t0 = nb_now_ms();
+        n = http_exchange(port,
+            "GET /c HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            buf, sizeof(buf));
+        double elapsed = nb_now_ms() - t0;
+        expect("域名挂起期间本地请求成功",
+               n > 0 && strstr(buf, "dns-fast-ok") != NULL);
+        expect("本地请求未被阻塞 (<1.5s)", elapsed < 1500.0);
+        if (st != NL_SOCK_INVALID) {
+            struct timeval tv = {10, 0};
+            setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            char sbuf[4096];
+            int sn = 0;
+            sbuf[0] = '\0';
+            while (sn < (int)sizeof(sbuf) - 1) {
+                int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
+                if (r <= 0) break;
+                sn += r;
+                sbuf[sn] = '\0';
+            }
+            expect("域名建连超时回 502", strstr(sbuf, "502 Bad Gateway") != NULL);
+            nl_sock_close(st);
+        }
+    }
+
+    engine_stop(s);
+    for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+    if (ls >= 0) nl_sock_close(ls);
+    /* 解除 echo 线程可能阻塞的 accept 后 join */
+    {
+        nl_sock_t ub = socket(AF_INET, SOCK_STREAM, 0);
+        if (ub != NL_SOCK_INVALID) {
+            struct sockaddr_in ua;
+            memset(&ua, 0, sizeof(ua));
+            ua.sin_family = AF_INET;
+            ua.sin_port = htons((unsigned short)echo_port);
+            ua.sin_addr.s_addr = htonl(0x7F000001);
+            (void)connect(ub, (struct sockaddr*)&ua, sizeof(ua));
+            nl_sock_close(ub);
+        }
+    }
+    pthread_join(eth, NULL);
+    engine_stop(up);
+}
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -1665,6 +1861,7 @@ int main(void) {
     case_ws_upgrade();           /* 第206轮 WS 同端口升级（HTTP/WS 混合） */
 #if defined(__linux__)
     case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
+    case_dns_async_proxy();                /* 第133轮：域名异步解析 */
 #endif
 
     printf("\n==== 汇总: %d 项, 通过 %d, 失败 %d ====\n",

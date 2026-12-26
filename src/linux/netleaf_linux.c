@@ -2394,6 +2394,18 @@ typedef struct {
     pr_tls_owner_t** pr_tls_hdl;// [idx] -> 活动 TLS/H2 隧道所有权句柄（可随槽位迁移）
     int       wake_pipe[2];     // [0]=读端（注册 epoll），[1]=隧道线程写端
     volatile int pr_tls_threads; // 存活隧道线程数（拆卸时等待归零）
+    // 第133轮：域名异步解析线程（getaddrinfo 移出引擎线程）
+    pthread_t pr_dns_thr;              // 解析线程句柄
+    int       pr_dns_thr_started;      // 1=线程已创建
+    int       pr_dns_mu_init;          // 1=mu/cv 已初始化
+    volatile int pr_dns_stop;          // 1=通知解析线程退出（置位/读取均在 mu 内）
+    pthread_mutex_t pr_dns_mu;         // 保护解析队列与完成队列
+    pthread_cond_t  pr_dns_cv;         // 队列非空唤醒
+    struct pr_dns_job* pr_dns_q_head;  // 待解析队列头
+    struct pr_dns_job* pr_dns_q_tail;  // 待解析队列尾
+    struct pr_dns_job* pr_dns_done_head; // 已完成队列头（解析线程写，引擎线程收）
+    struct pr_dns_job* pr_dns_done_tail; // 已完成队列尾
+    struct pr_dns_job** pr_dns_req;    // [idx] -> 该槽位在途解析任务（引擎线程独占）
     // 第188轮：运行时伸缩状态。scale_state 受 server->engine_lock 保护写入，
     // retire/exited 由引擎线程与伸缩线程跨线程访问，均用原子操作。
     volatile int scale_state;  // 0=空闲槽 1=运行中 2=退役排空中
@@ -2830,6 +2842,8 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_WS           8  // 第206轮：WS 帧阶段（101 已切换，脱离 HTTP 状态机，EOF/错误直接关）
 #define PR_PHASE_PROXY_CONNECTING   9   // 第132轮：反代路由上游非阻塞 connect 进行中
 #define PR_PHASE_CONNECT_CONNECTING 10  // 第132轮：CONNECT 隧道上游非阻塞 connect 进行中
+#define PR_PHASE_PROXY_RESOLVING    11  // 第133轮：反代路由域名异步解析/建连进行中
+#define PR_PHASE_CONNECT_RESOLVING  12  // 第133轮：CONNECT 隧道域名异步解析/建连进行中
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -2928,6 +2942,7 @@ static void pr_free_slot(nl_web_engine_t* eng, int idx) {
     eng->pr_state[idx] = 0;
     eng->pr_fd_client[idx] = -1;
     eng->pr_fd_upstream[idx] = 0;
+    if (eng->pr_dns_req) eng->pr_dns_req[idx] = NULL;   /* 第133轮：在途解析任务作废（结果到达时丢弃） */
     eng->pr_route_idx[idx] = -1;
     if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;   // P5: 重置缓存的 route 指针
     if (eng->pr_last_active_ms) eng->pr_last_active_ms[idx] = 0;  // P7: 重置空闲超时时间戳
@@ -4594,7 +4609,61 @@ static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
  * ============================================================ */
 #define PR_CONNECT_TIMEOUT_MS 5000
 
-/* 发起非阻塞连接。返回 0=已连接（*out_fd 可用）、1=EINPROGRESS、-1=失败。
+/* 对已解析的地址发起非阻塞连接。返回 0=已连接（*out_fd 可用）、
+ * 1=EINPROGRESS、-1=失败（fd 已关闭）。 */
+static int pr_nb_connect_addr(const struct sockaddr* sa, socklen_t salen, int* out_fd) {
+    *out_fd = -1;
+    if (!sa || salen == 0) return -1;
+    int s = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); return -1; }
+    /* 保留 5s 收发超时：首包发送的阻塞回退与隧道首包都依赖它兜底 */
+    struct timeval tv;
+    tv.tv_sec = PR_CONNECT_TIMEOUT_MS / 1000;
+    tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int cr = connect(s, sa, salen);
+    if (cr == 0) { *out_fd = s; return 0; }
+    if (errno == EINPROGRESS) { *out_fd = s; return 1; }
+    close(s);
+    return -1;
+}
+
+/* 第133轮：数字字面量快路径 —— IP 直接建连，不触发 DNS（引擎线程可安全调用）。
+ * 返回 0/1/-1 同 pr_nb_connect；2 表示 host 不是数字地址，需异步解析。 */
+static int pr_nb_connect_fast(const char* host, int port, int* out_fd) {
+    *out_fd = -1;
+    if (!host || !host[0] || port <= 0 || port > 65535) return -1;
+    struct sockaddr_in sa4;
+    memset(&sa4, 0, sizeof(sa4));
+    sa4.sin_family = AF_INET;
+    sa4.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa4.sin_addr) == 1)
+        return pr_nb_connect_addr((struct sockaddr*)&sa4, sizeof(sa4), out_fd);
+    /* [::1] 形式：去括号后再试 IPv6 */
+    char h6[64];
+    const char* p = host;
+    if (host[0] == '[') {
+        size_t len = strlen(host);
+        if (len >= 2 && host[len - 1] == ']' && len - 2 < sizeof(h6)) {
+            memcpy(h6, host + 1, len - 2);
+            h6[len - 2] = '\0';
+            p = h6;
+        }
+    }
+    struct sockaddr_in6 sa6;
+    memset(&sa6, 0, sizeof(sa6));
+    sa6.sin6_family = AF_INET6;
+    sa6.sin6_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET6, p, &sa6.sin6_addr) == 1)
+        return pr_nb_connect_addr((struct sockaddr*)&sa6, sizeof(sa6), out_fd);
+    return 2;
+}
+
+/* 解析并发起非阻塞连接（含 getaddrinfo，可能阻塞 —— 仅在解析线程或回退
+ * 路径调用）。返回 0=已连接（*out_fd 可用）、1=EINPROGRESS、-1=失败。
  * loopback_fallback 保持 proxy 原行为：解析失败时回退 127.0.0.1。 */
 static int pr_nb_connect(const char* host, int port, int loopback_fallback, int* out_fd) {
     *out_fd = -1;
@@ -4619,20 +4688,8 @@ static int pr_nb_connect(const char* host, int port, int loopback_fallback, int*
     int fd = -1;
     int rc = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s < 0) continue;
-        int fl = fcntl(s, F_GETFL, 0);
-        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); continue; }
-        /* 保留 5s 收发超时：首包发送的阻塞回退与隧道首包都依赖它兜底 */
-        struct timeval tv;
-        tv.tv_sec = PR_CONNECT_TIMEOUT_MS / 1000;
-        tv.tv_usec = 0;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        int cr = connect(s, ai->ai_addr, ai->ai_addrlen);
-        if (cr == 0) { fd = s; rc = 0; break; }
-        if (errno == EINPROGRESS) { fd = s; rc = 1; break; }
-        close(s);
+        int r = pr_nb_connect_addr(ai->ai_addr, ai->ai_addrlen, &fd);
+        if (r >= 0) { rc = r; break; }
     }
     freeaddrinfo(res);
     if (fd < 0) return -1;
@@ -4895,6 +4952,11 @@ static void pr_connect_event(nl_web_engine_t* eng, int idx, int is_up, uint32_t 
             pr_proxy_fail(eng, idx, 0);
         return;
     }
+    /* 第133轮：RESOLVING 阶段尚未注册上游 fd，上游侧事件只可能是旧连接
+     * 残留（同批迟到），忽略即可。 */
+    if (eng->pr_phase[idx] == PR_PHASE_PROXY_RESOLVING ||
+        eng->pr_phase[idx] == PR_PHASE_CONNECT_RESOLVING)
+        return;
     int ufd = eng->pr_fd_upstream[idx];
     int err = 0;
     socklen_t el = sizeof(err);
@@ -4914,6 +4976,166 @@ static void pr_connect_event(nl_web_engine_t* eng, int idx, int is_up, uint32_t 
         pr_connect_tunnel_connected(eng, idx, ufd, 1);
     else
         pr_proxy_connect_finish(eng, idx);
+}
+
+/* ============================================================
+ * 第133轮：域名异步解析（每引擎一个解析线程）
+ *
+ * 域名形式的 upstream/CONNECT 目标不再在引擎事件循环线程内调
+ * getaddrinfo：任务入队，由解析线程完成「解析 + 非阻塞 connect」，
+ * 结果回写完成队列并通过 wake_pipe 唤醒引擎，引擎线程在事件循环
+ * 中应用结果（开始连接/进入 CONNECTING/回 502）。槽位在等待期间
+ * 处于 RESOLVING 阶段并暂停客户端读；槽位提前回收时 pr_dns_req
+ * 清空，迟到的结果按指针不匹配丢弃并关闭其 fd。
+ * ============================================================ */
+typedef struct pr_dns_job {
+    struct pr_dns_job* next;
+    char host[512];
+    int  port;
+    int  fallback;    // 解析失败回退 127.0.0.1（同 pr_nb_connect 语义）
+    int  is_tunnel;   // 1=CONNECT 隧道；0=反代路由
+    int  idx;         // 槽位号
+    int  rc;          // 结果：0=已连 / 1=EINPROGRESS / -1=失败
+    int  fd;          // 结果 fd（无则 -1）
+} pr_dns_job_t;
+
+static void* pr_dns_thread_main(void* param) {
+    nl_web_engine_t* eng = (nl_web_engine_t*)param;
+    for (;;) {
+        pthread_mutex_lock(&eng->pr_dns_mu);
+        while (!eng->pr_dns_stop && !eng->pr_dns_q_head)
+            pthread_cond_wait(&eng->pr_dns_cv, &eng->pr_dns_mu);
+        if (eng->pr_dns_stop) { pthread_mutex_unlock(&eng->pr_dns_mu); break; }
+        pr_dns_job_t* job = eng->pr_dns_q_head;
+        eng->pr_dns_q_head = job->next;
+        if (!eng->pr_dns_q_head) eng->pr_dns_q_tail = NULL;
+        job->next = NULL;
+        pthread_mutex_unlock(&eng->pr_dns_mu);
+
+        int fd = -1;
+        int rc = pr_nb_connect(job->host, job->port, job->fallback, &fd);
+        job->rc = rc;
+        job->fd = fd;
+
+        pthread_mutex_lock(&eng->pr_dns_mu);
+        if (eng->pr_dns_done_tail) eng->pr_dns_done_tail->next = job;
+        else eng->pr_dns_done_head = job;
+        eng->pr_dns_done_tail = job;
+        job->next = NULL;
+        pthread_mutex_unlock(&eng->pr_dns_mu);
+
+        int wp = __atomic_load_n(&eng->wake_pipe[1], __ATOMIC_ACQUIRE);
+        if (wp >= 0 && wp != 0) {
+            char b = 1;
+            ssize_t wr = write(wp, &b, 1);
+            (void)wr;
+        }
+    }
+    return NULL;
+}
+
+/* 挂起槽位并发起异步解析。返回 0=已入队（调用方直接返回等待结果），
+ * -1=无法异步（线程未启动/参数非法/内存不足），由调用方回退同步建连。 */
+static int pr_dns_start(nl_web_engine_t* eng, int idx, int is_tunnel,
+                        const char* host, int port, int fallback) {
+    if (!eng->pr_dns_thr_started || !eng->pr_dns_req || !eng->pr_dns_mu_init)
+        return -1;
+    if (!host || !host[0] || port <= 0 || port > 65535) return -1;
+    size_t hl = strlen(host);
+    if (hl >= sizeof(((pr_dns_job_t*)0)->host)) return -1;
+    pr_dns_job_t* job = (pr_dns_job_t*)calloc(1, sizeof(*job));
+    if (!job) return -1;
+    memcpy(job->host, host, hl + 1);
+    job->port = port;
+    job->fallback = fallback;
+    job->is_tunnel = is_tunnel;
+    job->idx = idx;
+    job->fd = -1;
+    job->rc = -1;
+
+    eng->pr_dns_req[idx] = job;
+    eng->pr_role[idx] = PR_ROLE_PROXY;
+    eng->pr_phase[idx] = is_tunnel ? PR_PHASE_CONNECT_RESOLVING
+                                   : PR_PHASE_PROXY_RESOLVING;
+    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    int cfd = eng->pr_fd_client[idx];
+    struct epoll_event cev;
+    memset(&cev, 0, sizeof(cev));
+    cev.events = EPOLLRDHUP;
+    cev.data.u64 = pr_ev_pack(idx, 0, cfd);
+    epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &cev);
+
+    pthread_mutex_lock(&eng->pr_dns_mu);
+    if (eng->pr_dns_q_tail) eng->pr_dns_q_tail->next = job;
+    else eng->pr_dns_q_head = job;
+    eng->pr_dns_q_tail = job;
+    pthread_cond_signal(&eng->pr_dns_cv);
+    pthread_mutex_unlock(&eng->pr_dns_mu);
+    return 0;
+}
+
+/* 应用一个解析完成结果到槽位（引擎线程调用，已确认任务仍属该槽位）。 */
+static void pr_dns_job_apply(nl_web_engine_t* eng, int idx, pr_dns_job_t* job) {
+    int cfd = eng->pr_fd_client[idx];
+    if (job->rc == 0 && job->fd >= 0) {
+        int fd = job->fd;
+        job->fd = -1;
+        /* 恢复客户端读 */
+        struct epoll_event cev;
+        memset(&cev, 0, sizeof(cev));
+        cev.events = EPOLLIN | EPOLLRDHUP;
+        cev.data.u64 = pr_ev_pack(idx, 0, cfd);
+        epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &cev);
+        eng->pr_fd_upstream[idx] = fd;
+        if (job->is_tunnel)
+            pr_connect_tunnel_connected(eng, idx, fd, 0);
+        else
+            pr_proxy_connect_finish(eng, idx);
+        return;
+    }
+    if (job->rc == 1 && job->fd >= 0) {
+        int ufd = job->fd;
+        job->fd = -1;
+        /* 连接进行中：沿用第132轮 CONNECTING 流程 */
+        eng->pr_fd_upstream[idx] = ufd;
+        eng->pr_phase[idx] = job->is_tunnel ? PR_PHASE_CONNECT_CONNECTING
+                                            : PR_PHASE_PROXY_CONNECTING;
+        struct epoll_event uev;
+        memset(&uev, 0, sizeof(uev));
+        uev.events = EPOLLOUT;
+        uev.data.u64 = pr_ev_pack(idx, 1, ufd);
+        epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
+        return;
+    }
+    if (job->fd >= 0) close(job->fd);
+    pr_proxy_fail(eng, idx, 1);
+}
+
+/* 收取完成队列：结果仍对应槽位则应用，否则视为过期结果丢弃（关闭 fd）。 */
+static void pr_dns_process_done(nl_web_engine_t* eng) {
+    if (!eng->pr_dns_mu_init) return;
+    pthread_mutex_lock(&eng->pr_dns_mu);
+    pr_dns_job_t* list = eng->pr_dns_done_head;
+    eng->pr_dns_done_head = NULL;
+    eng->pr_dns_done_tail = NULL;
+    pthread_mutex_unlock(&eng->pr_dns_mu);
+    while (list) {
+        pr_dns_job_t* job = list;
+        list = job->next;
+        job->next = NULL;
+        int idx = job->idx;
+        int live = (idx >= 0 && idx < eng->cap && eng->pr_dns_req &&
+                    eng->pr_dns_req[idx] == job &&
+                    (eng->pr_phase[idx] == PR_PHASE_PROXY_RESOLVING ||
+                     eng->pr_phase[idx] == PR_PHASE_CONNECT_RESOLVING));
+        if (live) {
+            eng->pr_dns_req[idx] = NULL;
+            pr_dns_job_apply(eng, idx, job);
+        } else if (job->fd >= 0) {
+            close(job->fd);
+        }
+        free(job);
+    }
 }
 
 /* ============================================================
@@ -5017,9 +5239,15 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 pr_free_slot(eng, idx);
                 return;
             }
-            /* b. 建连：非阻塞 connect（5 秒超时由每秒扫描判定），不走 route/up_pool */
+            /* b. 建连：非阻塞 connect（5 秒超时由每秒扫描判定），不走 route/up_pool。
+             * 第133轮：数字地址直接连；域名交给解析线程，槽位挂起等待唤醒。 */
             int ufd = -1;
-            int nb = pr_nb_connect(thost, tport, 0, &ufd);
+            int nb = pr_nb_connect_fast(thost, tport, &ufd);
+            if (nb == 2) {
+                if (pr_dns_start(eng, idx, 1, thost, tport, 0) == 0)
+                    return;
+                nb = pr_nb_connect(thost, tport, 0, &ufd);   /* 线程未就绪：回退同步 */
+            }
             if (nb < 0) {
                 send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
                 close(eng->pr_fd_client[idx]);
@@ -5377,7 +5605,13 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (ufd >= 0) from_pool = 1;   /* 池取出的 fd 保持非阻塞不变式 */
         }
         if (ufd < 0) {
-            int nb = pr_nb_connect(up_host, up_port, 1, &ufd);
+            /* 第133轮：数字地址直接连；域名交给解析线程（槽位挂起等待唤醒） */
+            int nb = pr_nb_connect_fast(up_host, up_port, &ufd);
+            if (nb == 2) {
+                if (pr_dns_start(eng, idx, 0, up_host, up_port, 1) == 0)
+                    return;
+                nb = pr_nb_connect(up_host, up_port, 1, &ufd);   /* 线程未就绪：回退同步 */
+            }
             if (nb < 0) { pr_proxy_fail(eng, idx, 1); return; }
             if (nb == 1) {
                 /* 非阻塞 connect 进行中：保存上游 fd、暂停客户端读、注册上游 EPOLLOUT */
@@ -5451,6 +5685,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
     // TLS/H2 隧道所有权句柄数组（迁移时随槽位转移）
     eng->pr_tls_hdl = (pr_tls_owner_t**)calloc((size_t)cap, sizeof(pr_tls_owner_t*));
+    // 第133轮：在途域名解析任务数组（每槽位至多一个）
+    eng->pr_dns_req = (struct pr_dns_job**)calloc((size_t)cap, sizeof(struct pr_dns_job*));
     for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
     eng->free_top = cap - 1;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
@@ -5461,7 +5697,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         !eng->pr_out_len || !eng->pr_out_off || !eng->pr_body_src ||
         !eng->pr_body_remain || !eng->pr_body_kind || !eng->pr_body_offset || !eng->pr_req_drain ||
         !eng->pr_use_chunked ||
-        !eng->pr_last_active_ms || !eng->pr_tls_hdl) {
+        !eng->pr_last_active_ms || !eng->pr_tls_hdl || !eng->pr_dns_req) {
         close(eng->epfd); eng->epfd = -1;
         return;
     }
@@ -5481,6 +5717,27 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             __atomic_store_n(&eng->wake_pipe[0], wp[0], __ATOMIC_RELEASE);
             __atomic_store_n(&eng->wake_pipe[1], wp[1], __ATOMIC_RELEASE);
         }
+    }
+
+    /* 第133轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。创建失败
+     * 不致命：域名请求回退为引擎线程内同步解析，功能不受影响。 */
+    if (pthread_mutex_init(&eng->pr_dns_mu, NULL) == 0) {
+        if (pthread_cond_init(&eng->pr_dns_cv, NULL) == 0) {
+            eng->pr_dns_mu_init = 1;
+            eng->pr_dns_stop = 0;
+            eng->pr_dns_q_head = eng->pr_dns_q_tail = NULL;
+            eng->pr_dns_done_head = eng->pr_dns_done_tail = NULL;
+            if (nl_thread_create(&eng->pr_dns_thr, pr_dns_thread_main, eng) == 0) {
+                eng->pr_dns_thr_started = 1;
+            } else {
+                eng->pr_dns_thr_started = 0;
+                nl_log(NL_LOG_WARN, "engine: dns resolver thread create failed, falling back to synchronous resolve");
+            }
+        } else {
+            pthread_mutex_destroy(&eng->pr_dns_mu);
+        }
+    } else {
+        nl_log(NL_LOG_WARN, "engine: dns resolver mutex init failed, falling back to synchronous resolve");
     }
 
     // 初始化上游 keep-alive 连接池（公共层实现，单线程持有，无需锁）
@@ -5567,9 +5824,12 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接语义
                      * 由应用层 PING/PONG 与 EOF 管理（半开连接随写错误回收）。 */
                     if (eng->pr_phase[si] == PR_PHASE_WS) continue;
-                    /* 第132轮：上游非阻塞建连超时（5s，粒度受 1s 扫描周期约束） */
+                    /* 第132轮：上游非阻塞建连超时（5s，粒度受 1s 扫描周期约束）。
+                     * 第133轮：域名解析阶段共用同一 5s 预算（自请求分发起算）。 */
                     if (eng->pr_phase[si] == PR_PHASE_PROXY_CONNECTING ||
-                        eng->pr_phase[si] == PR_PHASE_CONNECT_CONNECTING) {
+                        eng->pr_phase[si] == PR_PHASE_CONNECT_CONNECTING ||
+                        eng->pr_phase[si] == PR_PHASE_PROXY_RESOLVING ||
+                        eng->pr_phase[si] == PR_PHASE_CONNECT_RESOLVING) {
                         int64_t ts = eng->pr_last_active_ms[si];
                         if (ts <= 0 || (now_ms - ts) >= PR_CONNECT_TIMEOUT_MS)
                             pr_proxy_fail(eng, si, 1);
@@ -5626,9 +5886,10 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 continue;
             }
             if (ud == 0xFFFFFFFEu) {
-                // TLS 隧道线程完成唤醒：排空管道并回收完成槽位
+                // TLS 隧道线程/域名解析线程完成唤醒：排空管道并回收完成槽位
                 char tmp[64];
                 while (read(eng->wake_pipe[0], tmp, sizeof(tmp)) > 0) { }
+                pr_dns_process_done(eng);   /* 第133轮：应用域名解析结果（过期结果丢弃） */
                 for (int ti = 0; ti < eng->cap; ti++) {
                     if (!__atomic_load_n(&eng->pr_tls_done[ti], __ATOMIC_ACQUIRE)) continue;
                     __atomic_store_n(&eng->pr_tls_done[ti], 0, __ATOMIC_RELEASE);
@@ -5670,9 +5931,12 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             }
             if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
             /* 第132轮：CONNECTING 阶段单独处理（上游 connect 失败事件常带
-             * EPOLLERR/HUP，需回 502 而不是走下方静默断开分支） */
+             * EPOLLERR/HUP，需回 502 而不是走下方静默断开分支）。
+             * 第133轮：RESOLVING 阶段同走该分支（期间仅监听客户端 RDHUP）。 */
             if (eng->pr_phase[idx] == PR_PHASE_PROXY_CONNECTING ||
-                eng->pr_phase[idx] == PR_PHASE_CONNECT_CONNECTING) {
+                eng->pr_phase[idx] == PR_PHASE_CONNECT_CONNECTING ||
+                eng->pr_phase[idx] == PR_PHASE_PROXY_RESOLVING ||
+                eng->pr_phase[idx] == PR_PHASE_CONNECT_RESOLVING) {
                 pr_connect_event(eng, idx, is_up, events[i].events);
                 continue;
             }
@@ -6038,6 +6302,39 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 fclose((FILE*)eng->pr_body_src[i]);
         }
     }
+    /* 第133轮：停止域名解析线程并回收全部在途任务（必须在关闭 wake_pipe
+     * 之前 join，避免线程向已关闭的写端写数据）。 */
+    if (eng->pr_dns_mu_init) {
+        pthread_mutex_lock(&eng->pr_dns_mu);
+        eng->pr_dns_stop = 1;
+        pthread_cond_broadcast(&eng->pr_dns_cv);
+        pthread_mutex_unlock(&eng->pr_dns_mu);
+        if (eng->pr_dns_thr_started) {
+            pthread_join(eng->pr_dns_thr, NULL);
+            eng->pr_dns_thr_started = 0;
+        }
+        pthread_mutex_lock(&eng->pr_dns_mu);
+        pr_dns_job_t* jl = eng->pr_dns_q_head;
+        while (jl) {
+            pr_dns_job_t* nx = jl->next;
+            if (jl->fd >= 0) close(jl->fd);
+            free(jl);
+            jl = nx;
+        }
+        jl = eng->pr_dns_done_head;
+        while (jl) {
+            pr_dns_job_t* nx = jl->next;
+            if (jl->fd >= 0) close(jl->fd);
+            free(jl);
+            jl = nx;
+        }
+        eng->pr_dns_q_head = eng->pr_dns_q_tail = NULL;
+        eng->pr_dns_done_head = eng->pr_dns_done_tail = NULL;
+        pthread_mutex_unlock(&eng->pr_dns_mu);
+        pthread_cond_destroy(&eng->pr_dns_cv);
+        pthread_mutex_destroy(&eng->pr_dns_mu);
+        eng->pr_dns_mu_init = 0;
+    }
     if (eng->wake_pipe[0] >= 0) close(eng->wake_pipe[0]);
     if (eng->wake_pipe[1] >= 0) close(eng->wake_pipe[1]);
     eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
@@ -6071,6 +6368,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     free(eng->pr_req_drain);
     free(eng->pr_last_active_ms);
     free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
+    free(eng->pr_dns_req);     eng->pr_dns_req = NULL;
     if (eng->pr_tls_hdl) {
         int threads_left = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);
         for (int i = 0; i < eng->cap; i++) {

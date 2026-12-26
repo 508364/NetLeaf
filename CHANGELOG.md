@@ -1,5 +1,17 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/26-1f（2026-12-26）
+
+### Linux 引擎域名异步解析（解析线程 + 唤醒管道回投）
+
+- **数字地址快路径**（`src/linux/netleaf_linux.c`）：新增 `pr_nb_connect_addr` 与 `pr_nb_connect_fast`，先以 `inet_pton` 判定 IPv4 / IPv6（含 `[::1]` 去括号形式）直接发起非阻塞连接；非数字字面量返回待解析标记。`pr_nb_connect` 改为解析后对候选地址循环调用地址版 helper，行为不变。
+- **每引擎一个解析线程**：域名形式的反代上游与 CONNECT 目标不再在引擎事件循环线程内调用 `getaddrinfo`。任务结构 `pr_dns_job` 记录 host/port/回退标志/槽位，经互斥量与条件变量组成的待解析队列交给解析线程；线程完成「解析 + 非阻塞 connect」后把结果挂入完成队列并写 `wake_pipe` 唤醒引擎。
+- **槽位挂起与结果应用**：等待期间槽位处于新增的 `PR_PHASE_PROXY_RESOLVING` / `PR_PHASE_CONNECT_RESOLVING` 阶段，客户端 fd 仅保留 `EPOLLRDHUP`。引擎在 `wake_pipe` 事件中排空完成队列并应用结果：立即连上则恢复客户端读并走原反代 / CONNECT 后续；`EINPROGRESS` 则注册上游 `EPOLLOUT` 转入第132轮 CONNECTING 流程；失败回 502。槽位提前回收时清空 `pr_dns_req[idx]`，迟到的任务按指针不匹配丢弃并关闭其 fd。
+- **超时与容错**：解析阶段与建连阶段共用 5 秒预算（每秒扫描按 `pr_last_active_ms` 判定，超时回 502）。解析线程创建失败仅记 WARN，域名请求回退为引擎线程内同步解析。引擎拆卸时在关闭 `wake_pipe` 前置停止标志、广播唤醒、join 线程，再释放队列与完成队列中剩余任务并销毁互斥量/条件变量。
+- **不变项**：连接池复用快路径、legacy worker 路径、H2 桥接线程、macOS/Windows 引擎路径不变。
+- **回归测试**：`WebEngineTest` 新增 Linux 用例 s（`case_dns_async_proxy`，16 项断言）：域名反代 200 与上游 body、域名 CONNECT 隧道 200 与裸字节 echo、解析后连接失败快速 502、域名挂起期间本地请求 <1.5s 成功、约 5s 后超时 502；断言总数 138→**154**；glibc 与 musl `ctest` **19/19** 通过。
+- **版本号**：`3.1.2-12/26-1f`。
+
 ## v3.1.2-12/25-1e（2026-12-25）
 
 ### Linux 数据驱动引擎上游连接非阻塞化
