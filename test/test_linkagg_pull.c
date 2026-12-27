@@ -29,6 +29,7 @@
     #define test_close(s) closesocket(s)
 #else
     #include <unistd.h>
+    #include <signal.h>
     #include <sys/socket.h>
     #include <sys/time.h>
     #include <netinet/in.h>
@@ -46,6 +47,14 @@ static int net_init(void) {
     return 0;
 #endif
 }
+
+#ifndef _WIN32
+static int sig_ignored(int sig) {
+    struct sigaction sa;
+    if (sigaction(sig, NULL, &sa) != 0) return 0;
+    return sa.sa_handler == SIG_IGN;
+}
+#endif
 
 static void test_sleep_ms(int ms) {
 #ifdef _WIN32
@@ -173,6 +182,10 @@ int main(void) {
     /* 端口与 test_https_ws(18991)、test_web_engine(18881..)、bench(18925-18927)
      * 错开：原为 18991，与 HttpsWsTest 撞车，`ctest -j` 并行时两者必挂其一 */
     int port = 18960;
+    int failures = 0;
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_DFL);   /* 验证 nl_lagg_start 会忽略 SIGPIPE */
+#endif
     nl_lagg_server_t* server = NULL;
     for (int i = 0; i < 5 && !server; i++) {
         server = nl_lagg_create(port + i);
@@ -189,6 +202,26 @@ int main(void) {
         printf("FAIL: cannot start linkagg server\n");
         return 1;
     }
+#ifndef _WIN32
+    if (!sig_ignored(SIGPIPE)) {
+        printf("FAIL: nl_lagg_start did not ignore SIGPIPE\n");
+        failures++;
+    }
+    {
+        /* nl_ipc_listen 也应忽略 SIGPIPE（独立使用 IPC 库的场景） */
+        char ipc_path[128];
+        snprintf(ipc_path, sizeof(ipc_path), "/tmp/netleaf_ipc_sig_%d.sock", (int)getpid());
+        nl_ipc_t* ipt = nl_ipc_create(ipc_path);
+        signal(SIGPIPE, SIG_DFL);
+        int listen_ok = (ipt && nl_ipc_listen(ipt) == 0);
+        if (!listen_ok || !sig_ignored(SIGPIPE)) {
+            printf("FAIL: nl_ipc_listen did not ignore SIGPIPE\n");
+            failures++;
+        }
+        if (ipt) nl_ipc_destroy(ipt);
+        unlink(ipc_path);
+    }
+#endif
 
     if (nl_lagg_add_ipc_backend(server, "node.a", 1) != NL_LINKAGG_OK) {
         printf("FAIL: add backend\n");
@@ -196,8 +229,6 @@ int main(void) {
         return 1;
     }
     nl_lagg_set_pull_timeout(server, 300, 1); // 总等待 ≈ 600ms 后判定超时
-
-    int failures = 0;
 
     // ---- 1. 正常拉取 / 响应 ----
     test_sock_t c1 = connect_client(port);

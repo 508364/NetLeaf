@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 
 #include "netleaf_websocket.h"
@@ -282,6 +283,7 @@ void nl_ws_server_destroy(nl_websocket_server_t* server) {
 }
 
 int nl_ws_server_start(nl_websocket_server_t* server) {
+    signal(SIGPIPE, SIG_IGN);   /* 对端断开时写回（含 TLS）不触发 SIGPIPE */
     if (!server || server->running) return -1;
 
     server->running = 1;

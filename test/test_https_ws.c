@@ -89,6 +89,14 @@ static double https_test_now_ms(void) {
 #endif
 }
 
+#ifndef _WIN32
+static int sig_ignored(int sig) {
+    struct sigaction sa;
+    if (sigaction(sig, NULL, &sa) != 0) return 0;
+    return sa.sa_handler == SIG_IGN;
+}
+#endif
+
 /* 临时设置 HTTP 客户端读超时环境变量（传 NULL 清除） */
 static void set_client_timeout_env(const char* v) {
 #ifdef _WIN32
@@ -342,7 +350,13 @@ int main(void) {
         if (ws) {
             expect("core WS 启用 TLS（WSS）",
                    nl_ws_server_enable_tls(ws, cert, key) == 0);
+#ifndef _WIN32
+            signal(SIGPIPE, SIG_DFL);   /* 验证 WS 服务端启动会忽略 SIGPIPE */
+#endif
             expect("core WS 服务端启动", nl_ws_server_start(ws) == 0);
+#ifndef _WIN32
+            expect("core WS 服务启动后忽略 SIGPIPE", sig_ignored(SIGPIPE));
+#endif
             msleep(100);
             nl_http_client_t* c4 = nlh_client_connect("127.0.0.1", ws_port, &ccfg);
             expect("WSS 客户端连接", c4 != NULL);

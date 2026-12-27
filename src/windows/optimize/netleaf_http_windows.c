@@ -240,6 +240,7 @@ static SOCKET nlh_ev_accept_nb(SOCKET lfd, struct sockaddr* addr, int* alen) {
 #define NLH_EV_ACCEPT_NB(fd, addr, alen) nlh_ev_accept_nb((SOCKET)(fd), (addr), (alen))
 #define NLH_EV_READ(fd, buf, len)  recv((SOCKET)(fd), (buf), (int)(len), 0)
 #define NLH_EV_SEND(fd, buf, len)  send((SOCKET)(fd), (buf), (int)(len), 0)
+#define NLH_EV_IGNORE_SIGPIPE()    ((void)0)
 #define NLH_EV_WOULDBLOCK()        (WSAGetLastError() == WSAEWOULDBLOCK || \
                                     WSAGetLastError() == WSAEINPROGRESS)
 #define NLH_EV_INTR()              0

@@ -1,5 +1,18 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3i（2026-12-27）
+
+### 服务端入口统一忽略 SIGPIPE（POSIX，防止对端断开导致进程退出）
+
+- POSIX 平台在以下入口设置 `signal(SIGPIPE, SIG_IGN)`（只忽略该信号，不改动其他信号处理；Windows 无 SIGPIPE，不涉及）：
+  - HTTP 服务端 `nl_http_server_start`（公共事件服务端实现经平台宏 `NLH_EV_IGNORE_SIGPIPE` 调用，覆盖明文事件/线程回退及 HTTPS TLS 写）与 `nl_http2_server_start`（Linux/macOS 平台）；
+  - core WebSocket 服务端 `nl_ws_server_start`（Linux/macOS）；
+  - LinkAgg `nl_lagg_start`（共用核心文件，POSIX 条件）；
+  - IPC `nl_ipc_listen` / `nl_ipc_connect`（Linux/macOS）。
+- 背景：引擎/legacy Web worker/MQTT 服务端此前已忽略 SIGPIPE，但对端半关闭或提前断开时，HTTP/HTTPS/WS/LinkAgg/IPC 写路径的 `send`/`write`（含 mbedtls 发送）仍可能触发 SIGPIPE 终止进程。
+- 测试：`HttpEventTest` 先恢复 SIGPIPE 默认再启动服务端，断言启动后为 SIG_IGN（断言 55→**56**）；`HttpsWsTest` 的 core WS 段先恢复默认再启动，断言 SIG_IGN（36→**37**）；`LinkAggPullTest` 断言 `nl_lagg_start` 与 `nl_ipc_listen` 后 SIGPIPE 被忽略；全部通过。
+- 版本号：`3.1.2-12/27-3i`。
+
 ## v3.1.2-12/27-3h（2026-12-27）
 
 ### LinkAgg 前端连接可选上限（资源保护）

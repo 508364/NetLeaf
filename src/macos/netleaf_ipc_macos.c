@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 
 // macOS IPC uses TCP loopback (127.0.0.1) instead of Unix domain sockets
@@ -63,6 +64,7 @@ NL_IPC_API void nl_ipc_destroy(nl_ipc_t* ipc) {
 NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
     if (!ipc) return -1;
     if (ipc->listening) return 0;
+    signal(SIGPIPE, SIG_IGN);   /* 写已断开连接不触发 SIGPIPE */
 
     char host[256];
     int port = 0;
@@ -147,6 +149,7 @@ NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn) {
 
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn) {
     if (!ipc || !conn) return -1;
+    signal(SIGPIPE, SIG_IGN);
 
     char host[256];
     int port = 0;

@@ -243,6 +243,7 @@ static int nlh_ev_accept_nb(int lfd, struct sockaddr* addr, socklen_t* alen) {
 #define NLH_EV_ACCEPT_NB(fd, addr, addrlen) nlh_ev_accept_nb((int)(fd), (addr), (addrlen))
 #define NLH_EV_READ(fd, buf, len)  read((int)(fd), (buf), (len))
 #define NLH_EV_SEND(fd, buf, len)  send((int)(fd), (buf), (len), 0)
+#define NLH_EV_IGNORE_SIGPIPE() signal(SIGPIPE, SIG_IGN)
 #define NLH_EV_WOULDBLOCK()        (errno == EAGAIN || errno == EWOULDBLOCK)
 #define NLH_EV_INTR()              (errno == EINTR)
 #define NLH_EV_CLOSE(fd)           close((int)(fd))
@@ -305,6 +306,7 @@ void nl_http2_server_destroy(nl_http2_server_t* server) {
 
 int nl_http2_server_start(nl_http2_server_t* server) {
     if (!server || server->running) return -1;
+    signal(SIGPIPE, SIG_IGN);   /* 对端断开时写回不触发 SIGPIPE */
     server->running = 1;
     int rc = pthread_create(&server->thread, NULL, http2_server_thread, server);
     /* 启动时 INFO 打印监听端口（网络服务端口号展示） */

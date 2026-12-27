@@ -40,6 +40,14 @@ static double test_now_ms(void) {
 }
 
 #ifndef _WIN32
+static int sig_ignored(int sig) {
+    struct sigaction sa;
+    if (sigaction(sig, NULL, &sa) != 0) return 0;
+    return sa.sa_handler == SIG_IGN;
+}
+#endif
+
+#ifndef _WIN32
 /* 慢速滴流服务端：先回状态行/头，再每 100ms 发 1 字节，用于验证请求总时限 */
 static void* trickle_server_thread(void* arg) {
     int lfd = *(int*)arg;
@@ -158,13 +166,16 @@ static size_t build_client_text_frame(const char* text, size_t len, int first,
 int main(void) {
     printf("=== HTTP Event Server Test ===\n");
 #ifndef _WIN32
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_DFL);   /* 先恢复默认，验证服务端启动会忽略 SIGPIPE */
 #endif
     nl_http_server_t* s = nlh_server_create(18997);
     nlh_server_enable_http2(s, 0);
     nlh_server_set_handler(s, echo_handler, NULL);
     nlh_server_set_ws_handler(s, on_ws_message, NULL, NULL);
     expect("事件服务启动", nl_http_server_start(s) == 0);
+#ifndef _WIN32
+    expect("HTTP 服务启动后忽略 SIGPIPE", sig_ignored(SIGPIPE));
+#endif
 
     /* a. keep-alive 连续两条请求 + 第二条为 POST */
     {

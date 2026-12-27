@@ -370,6 +370,7 @@ static int ev_plain_opt_in(void) {
 
 int nl_http_server_start(nl_http_server_t* server) {
     if (!server || server->running) return -1;
+    NLH_EV_IGNORE_SIGPIPE();   /* 对端断开时写回不触发 SIGPIPE（POSIX 忽略；Windows 空操作） */
     int plain_enabled = NLH_EV_PLAIN_DEFAULT_ON || ev_plain_opt_in();
     int can_event = server->tls_ops
                         ? (server->tls_ops->start_nb && server->tls_ops->handshake_nb &&

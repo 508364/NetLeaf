@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
+#include <signal.h>
 
 NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
     if (!endpoint) return NULL;
@@ -36,6 +37,7 @@ NL_IPC_API void nl_ipc_destroy(nl_ipc_t* ipc) {
 NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
     if (!ipc) return -1;
     if (ipc->listening) return 0;
+    signal(SIGPIPE, SIG_IGN);   /* 写已断开连接不触发 SIGPIPE */
     
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock_fd < 0) return -1;
@@ -109,6 +111,7 @@ NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn) {
 
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn) {
     if (!ipc || !conn) return -1;
+    signal(SIGPIPE, SIG_IGN);
     
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock_fd < 0) return -1;

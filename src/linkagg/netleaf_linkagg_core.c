@@ -35,6 +35,7 @@
     #define NL_LAGG_SOCK_CLOSE(s)  closesocket(s)
 #else
     #include <unistd.h>
+#include <signal.h>
     #include <errno.h>
     #include <fcntl.h>
     #include <sys/socket.h>
@@ -1318,6 +1319,9 @@ NL_LINKAGG_API void nl_lagg_destroy(nl_lagg_server_t* server) {
 
 NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
     if (!server || server->running) return NL_LINKAGG_ERROR;
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);   /* 客户端断开时写回不触发 SIGPIPE */
+#endif
 
     intptr_t fd = nl_lagg_listen_socket(server->port);
     if (fd == -1) return NL_LINKAGG_ERROR_PORT_BIND_FAILED;

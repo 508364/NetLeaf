@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3i（2026-12-27）
+
+- **服务端 SIGPIPE 防护**：POSIX 下 HTTP/HTTP2/WS/LinkAgg/IPC 服务入口启动时忽略 SIGPIPE，避免对端断开时写回（含 TLS 发送）终止进程；Windows 不涉及。
+- **验证**：`HttpEventTest`（断言 55→56）、`HttpsWsTest`（36→37）、`LinkAggPullTest` 新增 SIGPIPE 忽略断言；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-3h（2026-12-27）
 
 - **LinkAgg 连接上限**：`NETLEAF_LINKAGG_MAX_CONNS` 可选设置前端活跃连接上限，超限新连接直接 503、不创建连接线程/不进入数据池（默认不限）。
@@ -572,6 +577,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3i | 2026-12-27 | POSIX 服务端入口忽略 SIGPIPE（HTTP/HTTP2/WS/LinkAgg/IPC），防对端断开写回杀进程；新增 SIGPIPE 忽略断言 |
 | 3.1.2-12/27-3h | 2026-12-27 | LinkAgg 前端连接可选上限 NETLEAF_LINKAGG_MAX_CONNS（超限 503、不建线程/不入池）；LinkAggPullTest 新增上限用例 |
 | 3.1.2-12/27-3g | 2026-12-27 | Web 引擎 TLS/H2C 隧道线程可选并发上限（NETLEAF_ENGINE_TLS_THREADS，超限 503，CAS 预留）；TlsMigrationTest 断言 13→20 |
 | 3.1.2-12/27-3f | 2026-12-27 | WebSocket 升级握手支持分片请求（三平台循环拼接到 \r\n\r\n）；修复 TLS2 构建 WSS 升级失败；HttpsWsTest WSS 升级分两段写入验证 |
