@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2i（2026-12-27）
+
+### HTTP 服务端事件驱动实现提取为公共 include，macOS 明文 HTTP 服务端可复用事件路径（opt-in）
+
+- 新增 `src/http/netleaf_http_event_common.inc.c`：把原 Linux HTTP 优化层中的事件驱动服务端（reactor 连接管理、H1/H2 增量状态机推进、TLS 非阻塞握手、`nl_http_server_create/destroy/start/stop` 及各 setter/attach 生命周期）提取为平台无关文本 include；平台差异经 `NLH_EV_PLAIN_DEFAULT_ON`、`NLH_EV_ACCEPT_NB`、`NLH_EV_SEND` 宏抹平。
+- Linux 保持原行为（`NLH_EV_PLAIN_DEFAULT_ON=1`，明文默认事件路径；TLS 仍由 `NETLEAF_HTTP_EVENT_TLS` 显式开启）。macOS 复用同一实现（`NLH_EV_PLAIN_DEFAULT_ON=0`，默认仍走每连接线程，设置 `NETLEAF_HTTP_EVENT=1` 启用明文事件路径；TLS 事件路径同样需 `NETLEAF_HTTP_EVENT_TLS=1`）；macOS 的 accept 宏用 `accept` + `fcntl(O_NONBLOCK)` + `FD_CLOEXEC` + `SO_NOSIGPIPE` 替代 Linux 的 `accept4`/`MSG_NOSIGNAL`。
+- Windows 仍为每连接线程路径（未接入，待后续适配）。
+- 验证：glibc/musl `ctest` **19/19**（`HttpEventTest` 47/47、`HttpsWsTest` 33/33 回归通过）；macOS clang 桩头语法检查通过（未实机验证）。
+- 版本号：`3.1.2-12/27-2i`。
+
 ## v3.1.2-12/27-2h（2026-12-27）
 
 ### 裸 socket 客户端封装限时非阻塞连接（nl_client_connect）

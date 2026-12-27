@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2i（2026-12-27）
+
+- **HTTP 服务端事件实现公共化 + macOS 接入（opt-in）**：新增 `netleaf_http_event_common.inc.c`（事件连接/生命周期/非阻塞 TLS 复用）；Linux 行为不变，macOS 可设 `NETLEAF_HTTP_EVENT=1` 走事件路径；Windows 仍为每连接线程。
+- **验证**：glibc/musl `ctest` 19/19；`HttpEventTest` 47/47、`HttpsWsTest` 33/33；macOS 桩头语法检查通过（未实机）。
+
 ### v3.1.2-12/27-2h（2026-12-27）
 
 - **裸 socket 客户端封装**：Linux/macOS/Windows `nl_client_connect` 改 `getaddrinfo`（域名）+ 5 秒限时非阻塞连接（poll/select + SO_ERROR，结束后恢复阻塞标志，仅成功置 connected）。
@@ -518,6 +523,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2i | 2026-12-27 | HTTP 服务端事件实现提取为公共 include（netleaf_http_event_common.inc.c）；macOS 复用同一实现并可经 NETLEAF_HTTP_EVENT=1 启用明文事件路径（默认线程路径不变，未实机）；Windows 待适配 |
 | 3.1.2-12/27-2h | 2026-12-27 | 裸 socket 客户端封装 nl_client_connect 限时非阻塞连接（getaddrinfo 域名解析、poll/select+SO_ERROR、恢复阻塞标志）；AllModulesTest 新增客户端用例（9 项断言） |
 | 3.1.2-12/27-2g | 2026-12-27 | HTTP 客户端 wrapper 限时非阻塞连接（AF_UNSPEC 域名/IPv6、多候选回退、select+SO_ERROR；三平台平台宏适配）；HttpEventTest 断言 37→47 |
 | 3.1.2-12/27-2f | 2026-12-27 | MQTT 服务端周期落盘后台化：事件循环只置请求标志，后台落盘线程 trylock 取 API 锁写文件，stop 先停线程再 compact；MqttServerLoopbackTest 断言 145→151 |
