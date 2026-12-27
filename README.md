@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2h（2026-12-27）
+
+- **裸 socket 客户端封装**：Linux/macOS/Windows `nl_client_connect` 改 `getaddrinfo`（域名）+ 5 秒限时非阻塞连接（poll/select + SO_ERROR，结束后恢复阻塞标志，仅成功置 connected）。
+- **验证**：`AllModulesTest` 新增客户端用例（9 项断言）；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-2g（2026-12-27）
 
 - **HTTP 客户端 wrapper**：`nl_http_client_connect` 改限时（5s）非阻塞连接（`AF_UNSPEC` 支持域名/IPv6、多候选回退、`select`+`SO_ERROR` 判定；连接后恢复阻塞态）；Linux/macOS/Windows 平台适配文件新增相应连接宏。
@@ -513,6 +518,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2h | 2026-12-27 | 裸 socket 客户端封装 nl_client_connect 限时非阻塞连接（getaddrinfo 域名解析、poll/select+SO_ERROR、恢复阻塞标志）；AllModulesTest 新增客户端用例（9 项断言） |
 | 3.1.2-12/27-2g | 2026-12-27 | HTTP 客户端 wrapper 限时非阻塞连接（AF_UNSPEC 域名/IPv6、多候选回退、select+SO_ERROR；三平台平台宏适配）；HttpEventTest 断言 37→47 |
 | 3.1.2-12/27-2f | 2026-12-27 | MQTT 服务端周期落盘后台化：事件循环只置请求标志，后台落盘线程 trylock 取 API 锁写文件，stop 先停线程再 compact；MqttServerLoopbackTest 断言 145→151 |
 | 3.1.2-12/27-2e | 2026-12-27 | MQTT 客户端 wrapper 去阻塞：限时非阻塞连接（getaddrinfo 域名/IPv6、多候选回退、select+SO_ERROR），非阻塞发送 EAGAIN 保留余量、接收 EAGAIN 跨平台判定；MqttServerLoopbackTest 断言 133→145 |

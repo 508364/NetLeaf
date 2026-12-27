@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2h（2026-12-27）
+
+### 裸 socket 客户端封装限时非阻塞连接（nl_client_connect）
+
+- Linux/macOS/Windows 的 `nl_client_connect`（`src/linux/netleaf_linux.c`、`src/macos/netleaf_macos.c`、`src/windows/netleaf_windows.c`）改用 `getaddrinfo`（AF_INET，支持域名解析）+ 5 秒限时非阻塞 `connect`：非阻塞 connect 后 POSIX 以 `poll(POLLOUT)` / Windows 以 `select` 等待可写，并用 `getsockopt(SO_ERROR)` 判定结果，结束后恢复原阻塞标志（后续 `nl_client_send/recv` 语义不变）；仅连接成功才置 `connected=1`（原实现把 EINPROGRESS 也视为已连接）。
+- 测试：`AllModulesTest`（`test/test_all.c`）新增 POSIX 裸客户端用例（9 项断言）：本地监听 + `nl_client_connect`/`nl_client_send` 字节往返、已关闭端口快速失败（<1.5s）、不可达地址限时返回（<7.5s）；全部通过。
+- 版本号：`3.1.2-12/27-2h`。
+
 ## v3.1.2-12/27-2g（2026-12-27）
 
 ### HTTP 客户端 wrapper 限时非阻塞连接

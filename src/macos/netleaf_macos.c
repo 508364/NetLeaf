@@ -1031,26 +1031,54 @@ void nl_client_destroy(nl_client_t* client) {
     free(client);
 }
 
+/* 客户端连接：getaddrinfo 解析（域名/IPv4）+ 限时（5 秒）非阻塞 connect。
+ * 成功恢复原阻塞标志（后续 nl_client_send/recv 语义不变）；失败返回 NL_ECONNECT。 */
 int nl_client_connect(nl_client_t* client, const char* host, int port) {
     if (!client || !host) return NL_EINVAL;
-    
+
     memset(&client->addr, 0, sizeof(client->addr));
     client->addr.sin_family = AF_INET;
-    client->addr.sin_port = htons(port);
-    
-    if (inet_pton(AF_INET, host, &client->addr.sin_addr) <= 0) {
-        struct hostent* he = gethostbyname(host);
-        if (!he) return NL_ECONNECT;
-        memcpy(&client->addr.sin_addr, he->h_addr_list[0], he->h_length);
+    client->addr.sin_port = htons((uint16_t)port);
+
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
+        nl_log(NL_LOG_ERROR, "macOS: resolve %s failed", host);
+        return NL_ECONNECT;
     }
-    
-    if (connect(client->fd, (struct sockaddr*)&client->addr, sizeof(client->addr)) == -1) {
-        if (errno != EINPROGRESS) {
-            nl_log(NL_LOG_ERROR, "macOS: connect() failed: %s", strerror(errno));
-            return NL_ECONNECT;
+    memcpy(&client->addr, res->ai_addr, sizeof(client->addr));
+    freeaddrinfo(res);
+
+    int ok = 0;
+    int fl = fcntl(client->fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(client->fd, F_SETFL, fl | O_NONBLOCK);
+    if (connect(client->fd, (struct sockaddr*)&client->addr, sizeof(client->addr)) == 0) {
+        ok = 1;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = client->fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr;
+        do { pr = poll(&pfd, 1, 5000); } while (pr < 0 && errno == EINTR);
+        if (pr > 0) {
+            int err = 0;
+            socklen_t el = sizeof(err);
+            if (getsockopt(client->fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
+                ok = 1;
         }
     }
-    
+    if (fl >= 0) fcntl(client->fd, F_SETFL, fl);   /* 恢复原阻塞标志 */
+    if (!ok) {
+        nl_log(NL_LOG_ERROR, "macOS: connect() to %s:%d failed/timeout", host, port);
+        return NL_ECONNECT;
+    }
+
     client->connected = 1;
     nl_log(NL_LOG_INFO, "macOS: Client connected to %s:%d", host, port);
     return NL_OK;

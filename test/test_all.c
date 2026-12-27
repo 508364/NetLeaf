@@ -35,6 +35,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <time.h>
+#endif
 
 #define TEST_PASSED  1
 #define TEST_FAILED  0
@@ -891,6 +898,88 @@ static int test_mqtt_server(void) {
 /* ============================================================
  * Main
  * ============================================================ */
+#ifndef _WIN32
+/* 裸 socket 客户端封装（nl_client_*）：限时非阻塞连接回归 */
+static void test_client_wrapper(void) {
+    TEST_BEGIN("Client wrapper (timed connect)");
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in la;
+    memset(&la, 0, sizeof(la));
+    la.sin_family = AF_INET;
+    la.sin_port = 0;
+    la.sin_addr.s_addr = htonl(0x7F000001);
+    int listen_ok = (lfd >= 0 && bind(lfd, (struct sockaddr*)&la, sizeof(la)) == 0 &&
+                     listen(lfd, 4) == 0);
+    int port = 0;
+    if (listen_ok) {
+        socklen_t ll = sizeof(la);
+        getsockname(lfd, (struct sockaddr*)&la, &ll);
+        port = (int)ntohs(la.sin_port);
+    }
+    ASSERT(listen_ok && port > 0, "监听端口准备");
+    if (port > 0) {
+        nl_client_t* c = nl_client_create(NL_PROTO_TCP);
+        ASSERT(c != NULL, "nl_client_create");
+        if (c) {
+            int rc = nl_client_connect(c, "127.0.0.1", port);
+            ASSERT(rc == NL_OK, "nl_client_connect 127.0.0.1 成功");
+            int afd = accept(lfd, NULL, NULL);
+            ASSERT(afd >= 0, "accept 客户端连接");
+            if (afd >= 0) {
+                int sent = nl_client_send(c, "ping", 4);
+                char b[8];
+                ssize_t r = recv(afd, b, sizeof(b), 0);
+                ASSERT(sent == 4 && r == 4 && memcmp(b, "ping", 4) == 0,
+                       "nl_client_send 字节往返");
+                close(afd);
+            }
+            nl_client_destroy(c);
+        }
+        close(lfd);
+    } else if (lfd >= 0) {
+        close(lfd);
+    }
+
+    int dead = 0;
+    int tfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (tfd >= 0) {
+        struct sockaddr_in da;
+        memset(&da, 0, sizeof(da));
+        da.sin_family = AF_INET;
+        da.sin_port = 0;
+        da.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(tfd, (struct sockaddr*)&da, sizeof(da)) == 0) {
+            socklen_t dl = sizeof(da);
+            getsockname(tfd, (struct sockaddr*)&da, &dl);
+            dead = (int)ntohs(da.sin_port);
+        }
+        close(tfd);
+    }
+    nl_client_t* c2 = nl_client_create(NL_PROTO_TCP);
+    if (c2 && dead > 0) {
+        time_t t0 = time(NULL);
+        int rc = nl_client_connect(c2, "127.0.0.1", dead);
+        double secs = (double)(time(NULL) - t0);
+        ASSERT(rc != NL_OK, "nl_client_connect 关闭端口失败");
+        ASSERT(secs < 1.5, "关闭端口快速失败 (<1.5s)");
+    } else {
+        SKIP("关闭端口测试（端口准备失败）");
+    }
+    if (c2) nl_client_destroy(c2);
+
+    nl_client_t* c3 = nl_client_create(NL_PROTO_TCP);
+    if (c3) {
+        time_t t0 = time(NULL);
+        int rc = nl_client_connect(c3, "192.0.2.1", 18999);
+        double secs = (double)(time(NULL) - t0);
+        ASSERT(rc != NL_OK, "nl_client_connect 不可达地址失败");
+        ASSERT(secs < 7.5, "不可达地址限时返回 (<7.5s)");
+        nl_client_destroy(c3);
+    }
+}
+#endif
+
 int main(void) {
     print_sep();
     printf("  NetLeaf v%s - All Module Tests\n", NETLEAF_VERSION);
@@ -934,6 +1023,9 @@ int main(void) {
     // test_lazy_loading();
     test_mqtt();
     test_mqtt_server();
+#ifndef _WIN32
+    test_client_wrapper();
+#endif
 
     print_sep();
     printf("  Results: %d passed, %d failed, %d skipped, %d total\n",
