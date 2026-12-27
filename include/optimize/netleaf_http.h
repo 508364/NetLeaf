@@ -341,6 +341,9 @@ NL_API void nlh_resp_file(nl_http_response_t* resp, const char* path, size_t siz
  * - cfg != NULL：执行 TLS 握手（HTTPS）；TLS 后端不可用时返回 NULL。
  * - cfg == NULL：明文 HTTP 连接（v3.1.0 起支持），不依赖 TLS 后端。
  * @return 句柄；NULL = 失败
+ * 连接成功后设置读写超时（默认 30 秒，可用环境变量
+ * NETLEAF_HTTP_CLIENT_TIMEOUT_MS 以毫秒覆盖）；nlh_client_request 在未读到
+ * 任何响应字节（对端关闭/读超时）时返回负值，不再返回 200。
  */
 NL_API nl_http_client_t* nlh_client_connect(const char* host, int port,
                                             const nl_http_tls_client_cfg_t* cfg);

@@ -120,6 +120,17 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
     /* 恢复阻塞态：后续 TLS 握手（10s 超时）与阻塞收发保持原语义 */
     (void)NL_HTTPS_SET_NONBLOCK(sock, 0);
 
+    /* 读写超时（毫秒）：默认 30 秒，可用 NETLEAF_HTTP_CLIENT_TIMEOUT_MS 覆盖。
+     * SO_RCVTIMEO/SO_SNDTIMEO 是单次读写等待上限，防止服务端接受连接后不响应
+     * 时调用方无限阻塞；超时后 recv 返回错误，请求以负值失败（不再伪装 200）。 */
+    int io_timeout_ms = 30000;
+    const char* tmo_env = getenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS");
+    if (tmo_env && tmo_env[0]) {
+        int v = atoi(tmo_env);
+        if (v > 0) io_timeout_ms = v;
+    }
+    (void)NLH_HTTPS_SET_IO_TIMEOUT(sock, io_timeout_ms);
+
     NL_HTTPS_TLS_CTX* tls_ctx = NULL;
     if (cfg) {
         tls_ctx = NL_HTTPS_TLS_create();
@@ -219,14 +230,20 @@ int nl_http_client_request(nl_http_client_t* client,
 
     if (out_buf && out_buf_size > 0) {
         size_t total = 0;
+        int first_rc = 0;
         while (total < out_buf_size - 1) {
             int n = nlh_client_recv(client, out_buf + total,
                                     out_buf_size - 1 - total);
+            if (total == 0) first_rc = n;
             if (n <= 0) break;
             total += (size_t)n;
         }
         out_buf[total] = '\0';
         if (out_body_len) *out_body_len = total;
+        if (total == 0 && first_rc <= 0) {
+            /* 未读到任何响应字节（对端立即关闭/读超时）：不再返回 200 */
+            return NL_HTTP_TLS_UNAVAILABLE;
+        }
     }
 
     if (out_buf && out_buf_size > 0) {

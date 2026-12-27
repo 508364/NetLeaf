@@ -65,6 +65,13 @@ static inline int nlh_https_wait_writable(SOCKET s, int timeout_ms) {
 #define NL_HTTPS_CONNECT_PENDING()    nlh_https_connect_pending()
 #define NL_HTTPS_NOW_MS()             nlh_https_now_ms()
 #define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
+static inline int nlh_https_set_io_timeout(SOCKET s, int timeout_ms) {
+    DWORD tv = (DWORD)timeout_ms;
+    int rcv = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    int snd = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+    return (rcv == 0 && snd == 0) ? 0 : -1;
+}
+#define NLH_HTTPS_SET_IO_TIMEOUT(s, ms) nlh_https_set_io_timeout((s), (ms))
 
 /* 内部库源码构建：调用原长名实现体不产生 deprecated 告警 */
 #define NL_HTTP_INTERNAL_BUILD

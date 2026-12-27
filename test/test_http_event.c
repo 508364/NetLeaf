@@ -399,6 +399,44 @@ int main(void) {
         expect("HTTP 客户端不可达地址限时返回 (<7s)", ums < 7000.0);
         if (uc) nlh_client_close(uc);
 
+        /* 静默服务端（listen 但不 accept/不响应）：读超时内请求应失败，
+         * 不再无限阻塞或把空响应当作 200。 */
+        {
+            int slfd = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in sla;
+            memset(&sla, 0, sizeof(sla));
+            sla.sin_family = AF_INET;
+            sla.sin_port = 0;
+            sla.sin_addr.s_addr = htonl(0x7F000001);
+            int sl_ok = (slfd >= 0 &&
+                         bind(slfd, (struct sockaddr*)&sla, sizeof(sla)) == 0 &&
+                         listen(slfd, 4) == 0);
+            int sl_port = 0;
+            if (sl_ok) {
+                socklen_t sll = sizeof(sla);
+                getsockname(slfd, (struct sockaddr*)&sla, &sll);
+                sl_port = (int)ntohs(sla.sin_port);
+            }
+            expect("静默服务端端口准备", sl_ok && sl_port > 0);
+            if (sl_port > 0) {
+                setenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS", "300", 1);
+                nl_http_client_t* sc = nlh_client_connect("127.0.0.1", sl_port, NULL);
+                expect("HTTP 客户端连接静默服务端", sc != NULL);
+                if (sc) {
+                    char sbuf[1024];
+                    size_t sbl = 0;
+                    double t0s = test_now_ms();
+                    int st = nlh_client_request(sc, "GET", "/", NULL, 0, sbuf, sizeof(sbuf), &sbl);
+                    double s_ms = test_now_ms() - t0s;
+                    expect("HTTP 客户端读超时返回错误", st < 0);
+                    expect("HTTP 客户端读超时在限时内返回 (<3s)", s_ms < 3000.0);
+                    nlh_client_close(sc);
+                }
+                unsetenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS");
+            }
+            if (slfd >= 0) close(slfd);
+        }
+
         if (cs) { nlh_server_stop(cs); nlh_server_destroy(cs); }
     }
 #endif /* NL_HTTPS_ENABLE */

@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3b（2026-12-27）
+
+- **HTTP 客户端读写超时**：连接后设置 SO_RCVTIMEO/SO_SNDTIMEO（默认 30s，可用 `NETLEAF_HTTP_CLIENT_TIMEOUT_MS` 覆盖）；未读到任何响应字节时请求返回负值（不再伪装 200）。
+- **验证**：`HttpEventTest` 新增静默服务端读超时用例，断言 47→51；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-3a（2026-12-27）
 
 - 版本号序列由 `2k` 切换至 `3a`（`CMakeLists.txt` / `include/netleaf.h`），无功能改动。
@@ -537,6 +542,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3b | 2026-12-27 | HTTP 客户端读写超时（默认 30s，环境变量可覆盖）+ 空响应返回负值；HttpEventTest 断言 47→51 |
 | 3.1.2-12/27-3a | 2026-12-27 | 版本号序列切换至 3a（无功能改动） |
 | 3.1.2-12/27-2k | 2026-12-27 | 通用 nl_log 输出与配置无锁化：stderr 直写 fd（去 stdio 锁）、级别/调试开关原子、回调 seqlock 快照；LogSystemTest 新增并发切换用例 |
 | 3.1.2-12/27-2j | 2026-12-27 | 公共 HTTP 事件 include 完成跨平台宏化；Windows 服务端接入同一事件实现（NETLEAF_HTTP_EVENT=1 启用，默认线程路径）；Linux/macOS 行为不变，Windows/macOS 仅语法检查 |

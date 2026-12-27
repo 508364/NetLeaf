@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3b（2026-12-27）
+
+### HTTP 客户端读写超时与空响应错误语义
+
+- `nlh_client_connect`（`src/http/netleaf_http_tls_common.inc.c`）连接成功后为 socket 设置 `SO_RCVTIMEO`/`SO_SNDTIMEO`：默认 30 秒，可用环境变量 `NETLEAF_HTTP_CLIENT_TIMEOUT_MS`（毫秒）覆盖，防止服务端接受连接但不响应时调用方无限阻塞。平台原语经三个 `netleaf_http_tls_*.c` 的 `NLH_HTTPS_SET_IO_TIMEOUT` 宏提供（POSIX `struct timeval` / Windows `DWORD`）。
+- `nlh_client_request` 修正空响应语义：未读到任何响应字节（对端立即关闭或读超时）时返回 `NL_HTTP_TLS_UNAVAILABLE` 负值，不再把空响应当作 200。
+- 测试：`HttpEventTest` 新增“静默服务端读超时”用例（4 项断言）：`listen` 但不 accept 的端口在 `NETLEAF_HTTP_CLIENT_TIMEOUT_MS=300` 下请求在 3 秒内以负值失败；断言 47→**51**，全部通过。
+- 版本号：`3.1.2-12/27-3b`。
+
 ## v3.1.2-12/27-3a（2026-12-27）
 
 ### 版本号序列切换至 3a

@@ -10,6 +10,7 @@
 #include <netdb.h>
 #include <sys/types.h>
 #include <sys/select.h>
+#include <sys/time.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
@@ -80,6 +81,15 @@ static inline int nlh_https_wait_writable(NL_HTTPS_SOCK s, int timeout_ms) {
 #define NL_HTTPS_CONNECT_PENDING()    nlh_https_connect_pending()
 #define NL_HTTPS_NOW_MS()             nlh_https_now_ms()
 #define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
+static inline int nlh_https_set_io_timeout(NL_HTTPS_SOCK s, int timeout_ms) {
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int rcv = setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int snd = setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return (rcv == 0 && snd == 0) ? 0 : -1;
+}
+#define NLH_HTTPS_SET_IO_TIMEOUT(s, ms) nlh_https_set_io_timeout((s), (ms))
 
 /* 内部库源码构建：调用原长名实现体不产生 deprecated 告警 */
 #define NL_HTTP_INTERNAL_BUILD
