@@ -231,9 +231,30 @@ static void* http2_server_thread(void* arg) {
 
 /* 平台原语：事件驱动传输公共实现所需（见 netleaf_http_event_common.inc.c） */
 #define NLH_EV_PLAIN_DEFAULT_ON 1
-#define NLH_EV_ACCEPT_NB(fd, addr, addrlen) \
-    accept4((int)(fd), (addr), (addrlen), SOCK_NONBLOCK | SOCK_CLOEXEC)
-#define NLH_EV_SEND(fd, buf, len) send((int)(fd), (buf), (len), MSG_NOSIGNAL)
+#define NLH_EV_FD_T              int
+#define NLH_EV_FD_INVALID        (-1)
+#define NLH_EV_FD_VALID(fd)      ((fd) >= 0)
+#define NLH_EV_ACCEPT_LEN_T      socklen_t
+#define NLH_EV_ACCEPT_NB(fd, addr, addrlen) accept4((int)(fd), (addr), (addrlen), SOCK_NONBLOCK | SOCK_CLOEXEC)
+#define NLH_EV_READ(fd, buf, len)  read((int)(fd), (buf), (len))
+#define NLH_EV_SEND(fd, buf, len)  send((int)(fd), (buf), (len), MSG_NOSIGNAL)
+#define NLH_EV_WOULDBLOCK()        (errno == EAGAIN || errno == EWOULDBLOCK)
+#define NLH_EV_INTR()              (errno == EINTR)
+#define NLH_EV_CLOSE(fd)           close((int)(fd))
+#define NLH_EV_SHUTDOWN(fd)        shutdown((int)(fd), SHUT_RDWR)
+#define NLH_EV_SETSOCKOPT(fd, lvl, opt, p, len) \
+    setsockopt((int)(fd), (lvl), (opt), (p), (len))
+#define NLH_EV_SLEEP_MS(ms)        usleep((useconds_t)((ms) * 1000))
+static int nlh_ev_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0 ? 0 : -1;
+}
+#define NLH_EV_SET_NONBLOCK(fd)    nlh_ev_set_nonblock((int)(fd))
+#define NLH_EV_THREAD_FN(name)     static void* name(void* arg)
+#define NLH_EV_THREAD_RET          return NULL
+#define NLH_EV_THREAD_START(srv, fn) pthread_create(&(srv)->thread, NULL, (fn), (srv))
+#define NLH_EV_THREAD_JOIN(srv)    pthread_join((srv)->thread, NULL)
 #include "http/netleaf_http_event_common.inc.c"
 
 /* ============================================================

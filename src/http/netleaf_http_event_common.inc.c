@@ -10,11 +10,20 @@
  *      "common/nl_reactor.h"；
  *   2. 已定义 `static void* server_thread(void* arg)`（事件路径不可用时的
  *      每连接线程回退入口）；
- *   3. 已定义下列平台宏（当前以 POSIX 平台为主，函数体内直接使用 close/
- *      fcntl/usleep/errno，Windows 适配需另行提供对应宏）：
- *        NLH_EV_PLAIN_DEFAULT_ON  明文事件路径是否默认开启（1/0）
- *        NLH_EV_ACCEPT_NB(fd, addr, addrlen)  非阻塞 accept（返回新 fd 或 -1）
- *        NLH_EV_SEND(fd, buf, len)            无 SIGPIPE 的 send
+ *   3. 已定义下列平台宏（POSIX 由平台文件以 fcntl/select 语义提供；Windows 由
+ *      平台文件以 winsock/ioctlsocket/CreateThread 语义提供）：
+ *        NLH_EV_PLAIN_DEFAULT_ON     明文事件路径是否默认开启（1/0）
+ *        NLH_EV_FD_T                 连接/监听 fd 类型（POSIX int / Windows SOCKET）
+ *        NLH_EV_FD_INVALID / NLH_EV_FD_VALID(fd)
+ *        NLH_EV_ACCEPT_NB(fd, addr, addrlen)  非阻塞 accept（失败返回 NLH_EV_FD_INVALID）
+ *        NLH_EV_ACCEPT_LEN_T         accept 地址长度类型（socklen_t / int）
+ *        NLH_EV_READ(fd, buf, len)   读（>0 字节、0 EOF、<0 错误）
+ *        NLH_EV_SEND(fd, buf, len)   无 SIGPIPE 的 send
+ *        NLH_EV_WOULDBLOCK() / NLH_EV_INTR()  最近一次 IO 是否 EAGAIN / EINTR
+ *        NLH_EV_CLOSE(fd) / NLH_EV_SHUTDOWN(fd) / NLH_EV_SET_NONBLOCK(fd)
+ *        NLH_EV_SETSOCKOPT(fd, lvl, opt, ptr, len) / NLH_EV_SLEEP_MS(ms)
+ *        NLH_EV_THREAD_FN(name) / NLH_EV_THREAD_RET / NLH_EV_THREAD_START(srv, fn) /
+ *        NLH_EV_THREAD_JOIN(srv)     事件/回退线程原语（pthread / CreateThread）
  *   4. 平台文件可定义 NETLEAF_HTTP_EVENT / NETLEAF_HTTP_EVENT_TLS 环境变量
  *      作为事件路径的 opt-in 开关（见 ev_plain_opt_in / ev_tls_enabled）。
  */
@@ -32,7 +41,7 @@ typedef struct nl_http_server_ev nl_http_server_ev_t;
 
 typedef struct http_ev_conn {
     struct nl_http_server_ev* ev;
-    int fd;
+    NLH_EV_FD_T fd;
     int is_h2;
     nl_http_h1_conn_t* h1;
     nl_http_h2_conn_t* h2;
@@ -67,7 +76,7 @@ static void ev_conn_close(nl_http_server_ev_t* ev, http_ev_conn_t* c) {
             ev->server->tls_ops->close(c->tls_conn);
         c->tls_conn = NULL;
     }
-    if (c->fd >= 0) close(c->fd);
+    if (NLH_EV_FD_VALID(c->fd)) NLH_EV_CLOSE(c->fd);
     free(c);
 }
 
@@ -171,7 +180,7 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
                 }
                 continue;
             }
-            ssize_t n = read((int)fd, buf, sizeof(buf));
+            long long n = (long long)NLH_EV_READ(fd, buf, sizeof(buf));
             if (n > 0) {
                 int frc = ev_conn_feed(c, buf, (size_t)n);
                 if (frc < 0) { ev_conn_close(ev, c); return; }
@@ -180,8 +189,8 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
                 peer_eof = 1;
                 break;
             } else {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (NLH_EV_INTR()) continue;
+                if (NLH_EV_WOULDBLOCK()) break;
                 peer_eof = 1;
                 break;
             }
@@ -209,13 +218,13 @@ static void ev_conn_io_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
                 ev_conn_close(ev, c);
                 return;
             }
-            ssize_t w = NLH_EV_SEND(fd, p, len);
+            long long w = (long long)NLH_EV_SEND(fd, p, len);
             if (w > 0) {
                 ev_conn_consume(c, (size_t)w);
                 continue;
             }
-            if (w < 0 && errno == EINTR) continue;
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (w < 0 && NLH_EV_INTR()) continue;
+            if (w < 0 && NLH_EV_WOULDBLOCK()) break;
             ev_conn_close(ev, c);
             return;
         }
@@ -244,22 +253,22 @@ static void ev_accept_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
     (void)events;
     for (;;) {
         struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-        int cfd = NLH_EV_ACCEPT_NB(fd, (struct sockaddr*)&client_addr, &client_len);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        NLH_EV_ACCEPT_LEN_T client_len = (NLH_EV_ACCEPT_LEN_T)sizeof(client_addr);
+        NLH_EV_FD_T cfd = NLH_EV_ACCEPT_NB(fd, (struct sockaddr*)&client_addr, &client_len);
+        if (!NLH_EV_FD_VALID(cfd)) {
+            if (NLH_EV_INTR()) continue;
+            if (NLH_EV_WOULDBLOCK()) break;
             /* 资源耗尽等错误：短暂退避，避免水平触发监听 fd 导致空转。 */
-            usleep(10000);
+            NLH_EV_SLEEP_MS(10000);
             break;
         }
         if (server->enable_http2 || server->tls_ops) {
             int nd = 1;
-            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+            NLH_EV_SETSOCKOPT(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
         http_ev_conn_t* c = (http_ev_conn_t*)calloc(1, sizeof(*c));
         if (!c) {
-            close(cfd);
+            NLH_EV_CLOSE(cfd);
             continue;
         }
         c->ev = ev;
@@ -270,13 +279,13 @@ static void ev_accept_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
                                           (intptr_t)cfd, server->enable_http2,
                                           &tconn) != 0 || !tconn) {
                 free(c);
-                close(cfd);
+                NLH_EV_CLOSE(cfd);
                 continue;
             }
             c->tls_conn = tconn;
         } else if (ev_conn_init_state(c, server->enable_http2) != 0) {
             free(c);
-            close(cfd);
+            NLH_EV_CLOSE(cfd);
             continue;
         }
         if (nl_reactor_add(ev->r, (nl_reactor_fd_t)cfd, NL_REACTOR_READ,
@@ -289,7 +298,7 @@ static void ev_accept_cb(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud,
     }
 }
 
-static void* http_ev_thread(void* arg) {
+NLH_EV_THREAD_FN(http_ev_thread) {
     nl_http_server_t* server = (nl_http_server_t*)arg;
     nl_http_server_ev_t* ev = (nl_http_server_ev_t*)server->ev_state;
     for (;;) {
@@ -299,7 +308,7 @@ static void* http_ev_thread(void* arg) {
     while (ev->conns) ev_conn_close(ev, ev->conns);
     nl_reactor_destroy(ev->r);
     ev->r = NULL;
-    return NULL;
+    NLH_EV_THREAD_RET;
 }
 
 nl_http_server_t* nl_http_server_create(int port) {
@@ -307,13 +316,13 @@ nl_http_server_t* nl_http_server_create(int port) {
     if (!server) return NULL;
 
     server->fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server->fd < 0) {
+    if (!NLH_EV_FD_VALID(server->fd)) {
         free(server);
         return NULL;
     }
 
     int opt = 1;
-    setsockopt(server->fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    NLH_EV_SETSOCKOPT(server->fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -322,13 +331,13 @@ nl_http_server_t* nl_http_server_create(int port) {
     addr.sin_port = htons(port);
 
     if (bind(server->fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(server->fd);
+        NLH_EV_CLOSE(server->fd);
         free(server);
         return NULL;
     }
 
     if (listen(server->fd, SOMAXCONN) < 0) {
-        close(server->fd);
+        NLH_EV_CLOSE(server->fd);
         free(server);
         return NULL;
     }
@@ -340,7 +349,7 @@ nl_http_server_t* nl_http_server_create(int port) {
 void nl_http_server_destroy(nl_http_server_t* server) {
     if (!server) return;
     nl_http_server_detach_tls(server);
-    if (server->fd >= 0) close(server->fd);
+    if (NLH_EV_FD_VALID(server->fd)) NLH_EV_CLOSE(server->fd);
     free(server);
 }
 
@@ -366,7 +375,7 @@ int nl_http_server_start(nl_http_server_t* server) {
                         ? (server->tls_ops->start_nb && server->tls_ops->handshake_nb &&
                            ev_tls_enabled())
                         : plain_enabled;
-    if (can_event && server->fd >= 0) {
+    if (can_event && NLH_EV_FD_VALID(server->fd)) {
         nl_http_server_ev_t* ev =
             (nl_http_server_ev_t*)calloc(1, sizeof(*ev));
         if (!ev) return -1;
@@ -376,9 +385,8 @@ int nl_http_server_start(nl_http_server_t* server) {
             return -1;
         }
         /* 事件循环中必须非阻塞：否则接受一个连接后循环里的下一次
-         * accept4 会卡住整个 owner 线程。 */
-        int fl = fcntl(server->fd, F_GETFL, 0);
-        if (fl >= 0) (void)fcntl(server->fd, F_SETFL, fl | O_NONBLOCK);
+         * accept 会卡住整个 owner 线程。 */
+        (void)NLH_EV_SET_NONBLOCK(server->fd);
         if (nl_reactor_add(ev->r, (nl_reactor_fd_t)server->fd,
                            NL_REACTOR_READ, ev_accept_cb, ev) != NL_REACTOR_OK) {
             nl_reactor_destroy(ev->r);
@@ -387,7 +395,7 @@ int nl_http_server_start(nl_http_server_t* server) {
         }
         server->ev_state = ev;
         server->running = 1;
-        int rc = pthread_create(&server->thread, NULL, http_ev_thread, server);
+        int rc = NLH_EV_THREAD_START(server, http_ev_thread);
         if (rc != 0) {
             server->running = 0;
             server->ev_state = NULL;
@@ -399,7 +407,7 @@ int nl_http_server_start(nl_http_server_t* server) {
         return 0;
     }
     server->running = 1;
-    int rc = pthread_create(&server->thread, NULL, server_thread, server);
+    int rc = NLH_EV_THREAD_START(server, server_thread);
     /* 启动时 INFO 打印监听端口（网络服务端口号展示） */
     if (rc == 0) nl_log_info("HTTP server started on port %d", server->port);
     return rc;
@@ -411,10 +419,10 @@ void nl_http_server_stop(nl_http_server_t* server) {
     if (server->ev_state) {
         nl_http_server_ev_t* ev = (nl_http_server_ev_t*)server->ev_state;
         if (ev->r) nl_reactor_stop(ev->r);
-        pthread_join(server->thread, NULL);
-        if (server->fd >= 0) {
-            close(server->fd);
-            server->fd = -1;
+        NLH_EV_THREAD_JOIN(server);
+        if (NLH_EV_FD_VALID(server->fd)) {
+            NLH_EV_CLOSE(server->fd);
+            server->fd = NLH_EV_FD_INVALID;
         }
         free(ev);
         server->ev_state = NULL;
@@ -423,12 +431,12 @@ void nl_http_server_stop(nl_http_server_t* server) {
     /* shutdown 唤醒阻塞在 accept 的线程（POSIX 上仅 close 不保证唤醒），
      * close 后立即置 -1：destroy 会再次 close 同一 fd 号，期间若新 socket
      * 复用了该号，第二次 close 会关掉无关连接。 */
-    if (server->fd >= 0) {
-        shutdown(server->fd, SHUT_RDWR);
-        close(server->fd);
-        server->fd = -1;
+    if (NLH_EV_FD_VALID(server->fd)) {
+        NLH_EV_SHUTDOWN(server->fd);
+        NLH_EV_CLOSE(server->fd);
+        server->fd = NLH_EV_FD_INVALID;
     }
-    pthread_join(server->thread, NULL);
+    NLH_EV_THREAD_JOIN(server);
 }
 
 void nl_http_server_set_handler(nl_http_server_t* server, nl_http_handler handler, void* user_data) {

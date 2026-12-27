@@ -42,6 +42,7 @@
 #include "netleaf_http.h"
 #include "netleaf_optimize.h"
 #include "http/netleaf_http_internal.h"
+#include "common/nl_reactor.h"
 
 void nl_log_info(const char* format, ...);   /* netleaf core（src/common/nl_logsys.c） */
 
@@ -212,107 +213,50 @@ static DWORD WINAPI http2_server_thread(LPVOID arg) {
     return 0;
 }
 
-nl_http_server_t* nl_http_server_create(int port) {
-    nl_http_server_t* server = calloc(1, sizeof(nl_http_server_t));
-    if (!server) return NULL;
-
-    server->fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server->fd == INVALID_SOCKET) {
-        free(server);
-        return NULL;
-    }
-
-    BOOL opt = TRUE;
-    setsockopt(server->fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((u_short)port);
-
-    if (bind(server->fd, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(server->fd);
-        free(server);
-        return NULL;
-    }
-
-    if (listen(server->fd, SOMAXCONN) == SOCKET_ERROR) {
-        closesocket(server->fd);
-        free(server);
-        return NULL;
-    }
-
-    server->port = port;
-    return server;
-}
-
-void nl_http_server_destroy(nl_http_server_t* server) {
-    if (!server) return;
-    nl_http_server_detach_tls(server);
-    if (NL_HTTPS_SOCK_VALID(server->fd)) NL_HTTPS_CLOSOBJ(server->fd);
-    free(server);
-}
-
-int nl_http_server_start(nl_http_server_t* server) {
-    if (!server || server->running) return -1;
-    server->running = 1;
-    server->thread = CreateThread(NULL, 0, server_thread, server, 0, NULL);
-    /* 启动时 INFO 打印监听端口（网络服务端口号展示）；线程创建成功才打 */
-    if (server->thread) nl_log_info("HTTP server started on port %d", server->port);
-    return server->thread ? 0 : -1;
-}
-
-void nl_http_server_stop(nl_http_server_t* server) {
-    if (!server || !server->running) return;
-    server->running = 0;
-    if (NL_HTTPS_SOCK_VALID(server->fd)) {
-        NL_HTTPS_CLOSOBJ(server->fd);
-        server->fd = NL_HTTPS_INVALID;
-    }
-    if (server->thread) {
-        WaitForSingleObject(server->thread, INFINITE);
-        CloseHandle(server->thread);
-    }
-}
-
-void nl_http_server_set_handler(nl_http_server_t* server, nl_http_handler handler, void* user_data) {
-    if (!server) return;
-    server->handler = handler;
-    server->user_data = user_data;
-}
-
-int nl_http_server_attach_tls(nl_http_server_t* server,
-                              const nl_http_tls_ops_t* ops, void* ctx) {
-    if (!server || server->running) return -1;
-    if (server->tls_ops && server->tls_ops->ctx_free && server->tls_ctx)
-        server->tls_ops->ctx_free(server->tls_ctx);
-    server->tls_ops = ops;
-    server->tls_ctx = ops ? ctx : NULL;
+/* 平台原语：事件驱动传输公共实现所需（见 netleaf_http_event_common.inc.c）。
+ * 事件路径在 Windows 默认关闭（reactor WSAPoll 后端未实机验证），设置
+ * NETLEAF_HTTP_EVENT=1 启用明文事件路径；TLS 仍需 NETLEAF_HTTP_EVENT_TLS=1。 */
+static int nlh_ev_thread_start(HANDLE* out, DWORD (WINAPI *fn)(LPVOID), void* arg) {
+    HANDLE h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (!h) return -1;
+    *out = h;
     return 0;
 }
-
-void nl_http_server_detach_tls(nl_http_server_t* server) {
-    if (!server) return;
-    if (server->tls_ops && server->tls_ops->ctx_free && server->tls_ctx)
-        server->tls_ops->ctx_free(server->tls_ctx);
-    server->tls_ops = NULL;
-    server->tls_ctx = NULL;
+static int nlh_ev_set_nonblock(SOCKET s) {
+    u_long v = 1;
+    return ioctlsocket(s, FIONBIO, &v) == 0 ? 0 : -1;
 }
-
-void nl_http_server_set_ws_handler(nl_http_server_t* server,
-                                     nl_http_ws_on_message_fn on_message,
-                                     nl_http_ws_on_close_fn on_close,
-                                     void* user_data) {
-    if (!server) return;
-    server->ws_on_message = on_message;
-    server->ws_on_close = on_close;
-    server->ws_user_data = user_data;
+static SOCKET nlh_ev_accept_nb(SOCKET lfd, struct sockaddr* addr, int* alen) {
+    SOCKET cfd = accept(lfd, addr, alen);
+    if (cfd == INVALID_SOCKET) return INVALID_SOCKET;
+    (void)nlh_ev_set_nonblock(cfd);
+    return cfd;
 }
-
-void nl_http_server_enable_http2(nl_http_server_t* server, int enable) {
-    if (server) server->enable_http2 = enable;
-}
+#define NLH_EV_PLAIN_DEFAULT_ON 0
+#define NLH_EV_FD_T              SOCKET
+#define NLH_EV_FD_INVALID        INVALID_SOCKET
+#define NLH_EV_FD_VALID(fd)      ((fd) != INVALID_SOCKET)
+#define NLH_EV_ACCEPT_LEN_T      int
+#define NLH_EV_ACCEPT_NB(fd, addr, alen) nlh_ev_accept_nb((SOCKET)(fd), (addr), (alen))
+#define NLH_EV_READ(fd, buf, len)  recv((SOCKET)(fd), (buf), (int)(len), 0)
+#define NLH_EV_SEND(fd, buf, len)  send((SOCKET)(fd), (buf), (int)(len), 0)
+#define NLH_EV_WOULDBLOCK()        (WSAGetLastError() == WSAEWOULDBLOCK || \
+                                    WSAGetLastError() == WSAEINPROGRESS)
+#define NLH_EV_INTR()              0
+#define NLH_EV_CLOSE(fd)           closesocket((SOCKET)(fd))
+#define NLH_EV_SHUTDOWN(fd)        shutdown((SOCKET)(fd), SD_BOTH)
+#define NLH_EV_SETSOCKOPT(fd, lvl, opt, p, len) \
+    setsockopt((SOCKET)(fd), (lvl), (opt), (const char*)(p), (len))
+#define NLH_EV_SLEEP_MS(ms)        Sleep((DWORD)(ms))
+#define NLH_EV_SET_NONBLOCK(fd)    nlh_ev_set_nonblock((SOCKET)(fd))
+#define NLH_EV_THREAD_FN(name)     static DWORD WINAPI name(LPVOID arg)
+#define NLH_EV_THREAD_RET          return 0
+#define NLH_EV_THREAD_START(srv, fn) nlh_ev_thread_start(&(srv)->thread, (fn), (srv))
+#define NLH_EV_THREAD_JOIN(srv) do { if ((srv)->thread) { \
+    WaitForSingleObject((srv)->thread, INFINITE); \
+    CloseHandle((srv)->thread); \
+    (srv)->thread = NULL; } } while (0)
+#include "http/netleaf_http_event_common.inc.c"
 
 nl_http2_server_t* nl_http2_server_create(int port) {
     nl_http2_server_t* server = calloc(1, sizeof(nl_http2_server_t));

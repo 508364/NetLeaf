@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2j（2026-12-27）
+
+### Windows 明文 HTTP 服务端接入公共事件实现（opt-in），公共事件 include 完成跨平台宏化
+
+- `src/http/netleaf_http_event_common.inc.c` 进一步宏化：连接/监听 fd 类型（`NLH_EV_FD_T`）、有效性（`NLH_EV_FD_VALID/INVALID`）、`accept` 长度类型、读写（`NLH_EV_READ/SEND`）、错误判定（`NLH_EV_WOULDBLOCK/INTR`）、关闭/`shutdown`/非阻塞/`setsockopt`/睡眠（`NLH_EV_CLOSE/SHUTDOWN/SET_NONBLOCK/SETSOCKOPT/SLEEP_MS`）与线程原语（`NLH_EV_THREAD_FN/RET/START/JOIN`）；Linux/macOS 在各自平台文件中提供 POSIX 语义宏，行为不变。
+- Windows 平台文件 `src/windows/optimize/netleaf_http_windows.c` 增加 winsock/`CreateThread` 语义的对应宏（`SOCKET`、`ioctlsocket`、`recv/send`、`WSAGetLastError` 判定、`closesocket`、`shutdown(SD_BOTH)`、`Sleep`、`CreateThread/WaitForSingleObject`），并包含公共事件实现（`#include "http/netleaf_http_event_common.inc.c"`）；事件路径默认关闭（`NLH_EV_PLAIN_DEFAULT_ON=0`，reactor 的 WSAPoll 后端未实机验证），设置 `NETLEAF_HTTP_EVENT=1` 启用明文事件路径，TLS 事件路径仍需 `NETLEAF_HTTP_EVENT_TLS=1`。
+- Windows 原 `nl_http_server_create/destroy/start/stop` 与 setter/attach 生命周期改由公共实现提供；`server_thread` 每连接线程回退路径保留。
+- 验证：glibc/musl `ctest` **19/19**（`HttpEventTest` 47/47）；Windows（mingw）与 macOS（clang 桩头）语法检查通过（均未实机）。
+- 版本号：`3.1.2-12/27-2j`。
+
 ## v3.1.2-12/27-2i（2026-12-27）
 
 ### HTTP 服务端事件驱动实现提取为公共 include，macOS 明文 HTTP 服务端可复用事件路径（opt-in）

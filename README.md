@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2j（2026-12-27）
+
+- **Windows 明文 HTTP 服务端接入公共事件实现（opt-in）**：公共事件 include 完成 fd/IO/错误/线程/监听生命周期的跨平台宏化；Windows 提供 winsock/CreateThread 宏并包含该实现，默认仍走每连接线程路径，`NETLEAF_HTTP_EVENT=1` 启用事件路径；Linux/macOS 行为不变。
+- **验证**：glibc/musl `ctest` 19/19；Windows（mingw）/macOS（clang 桩头）语法检查通过（未实机）。
+
 ### v3.1.2-12/27-2i（2026-12-27）
 
 - **HTTP 服务端事件实现公共化 + macOS 接入（opt-in）**：新增 `netleaf_http_event_common.inc.c`（事件连接/生命周期/非阻塞 TLS 复用）；Linux 行为不变，macOS 可设 `NETLEAF_HTTP_EVENT=1` 走事件路径；Windows 仍为每连接线程。
@@ -523,6 +528,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2j | 2026-12-27 | 公共 HTTP 事件 include 完成跨平台宏化；Windows 服务端接入同一事件实现（NETLEAF_HTTP_EVENT=1 启用，默认线程路径）；Linux/macOS 行为不变，Windows/macOS 仅语法检查 |
 | 3.1.2-12/27-2i | 2026-12-27 | HTTP 服务端事件实现提取为公共 include（netleaf_http_event_common.inc.c）；macOS 复用同一实现并可经 NETLEAF_HTTP_EVENT=1 启用明文事件路径（默认线程路径不变，未实机）；Windows 待适配 |
 | 3.1.2-12/27-2h | 2026-12-27 | 裸 socket 客户端封装 nl_client_connect 限时非阻塞连接（getaddrinfo 域名解析、poll/select+SO_ERROR、恢复阻塞标志）；AllModulesTest 新增客户端用例（9 项断言） |
 | 3.1.2-12/27-2g | 2026-12-27 | HTTP 客户端 wrapper 限时非阻塞连接（AF_UNSPEC 域名/IPv6、多候选回退、select+SO_ERROR；三平台平台宏适配）；HttpEventTest 断言 37→47 |
