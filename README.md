@@ -408,6 +408,14 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/26-2a（2026-12-26）
+
+- **公共限时建连**：`nl_px_connect_timeout` 改非阻塞 connect + poll 限时；Linux H2 桥接本地连接回调改用该接口。
+- **macOS 引擎**：域名异步解析线程 + 非阻塞建连（解析中/连接中阶段、5s 超时回 502、迟到结果按连接代号丢弃）。
+- **Windows IOCP 引擎**：域名异步解析线程（`IOCP_DNS_KEY` 完成包回投）+ ConnectEx 覆盖 CONNECT 隧道，建连成功收口复用。
+- **修复**：Linux/macOS `pr_nb_connect` 多候选快速失败探测；Linux 解析线程直接连上时上游 fd 以 ADD 注册（原固定 MOD 导致响应不被读取）。
+- **验证**：glibc 与 musl `ctest` 19/19，`WebEngineTest` 154 项断言；macOS/Windows 仅语法检查。
+
 ### v3.1.2-12/26-1f（2026-12-26）
 
 - **Linux 引擎域名异步解析**：域名上游与 CONNECT 目标不再在引擎事件循环线程内调 `getaddrinfo`——数字地址走 `inet_pton` 快路径直接非阻塞连接，域名任务交给每引擎一个解析线程（解析 + 非阻塞 connect），完成后经 `wake_pipe` 唤醒引擎应用结果；槽位以新增 RESOLVING 阶段挂起并暂停客户端读，解析与建连共用 5 秒超时，失败回 502，过期结果丢弃并关闭 fd。解析线程创建失败回退同步解析。`WebEngineTest` 新增域名反代 / 域名 CONNECT / 失败 502 / 挂起不阻塞用例，断言 154 项，ctest 19/19。
@@ -474,6 +482,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/26-2a | 2026-12-26 | 公共层限时建连（非阻塞 connect + poll）与 H2 桥接限时；macOS 引擎域名异步解析和非阻塞建连；Windows IOCP 引擎 DNS 解析线程 + ConnectEx CONNECT；修复多候选快速失败与解析直连时上游 fd 注册；`WebEngineTest` 154 项断言 |
 | 3.1.2-12/26-1f | 2026-12-26 | Linux 引擎域名异步解析：数字地址 `inet_pton` 快路径 + 每引擎解析线程（解析与非阻塞 connect 移出事件循环，结果经 wake_pipe 回投）；RESOLVING 阶段挂起槽位、5s 预算超时回 502、过期结果丢弃；`WebEngineTest` 154 项断言 |
 | 3.1.2-12/25-1e | 2026-12-25 | Linux 引擎上游连接非阻塞化：`O_NONBLOCK` 发起 connect、CONNECTING 阶段挂 EPOLLOUT 并以 SO_ERROR 收口，覆盖反代 / HTTPS 隧道 / CONNECT；5s 建连超时与拒绝连接回 502；`WebEngineTest` 138 项断言 |
 | 3.1.2-12/25-1d | 2026-12-25 | 通用日志文件 sink 改为 O_APPEND 裸 fd 无锁直写、轮转持锁串行且轮转窗口不丢行；访问日志异步通道改为 `nl_mpmc_ring` 无锁双环（槽池一次性分配、入队零锁零 malloc） |

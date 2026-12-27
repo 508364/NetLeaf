@@ -4671,7 +4671,33 @@ static int pr_nb_connect(const char* host, int port, int loopback_fallback, int*
     int rc = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
         int r = pr_nb_connect_addr(ai->ai_addr, ai->ai_addrlen, &fd);
-        if (r >= 0) { rc = r; break; }
+        if (r == 0) { rc = 0; break; }
+        if (r == 1) {
+            /* 多候选：EINPROGRESS 后先短 poll 判快速失败/成功再决定是否交给引擎
+             * CONNECTING。系统解析常把 localhost 的 ::1 排在前（目标仅监听 IPv4
+             * 时 ::1 会被 RST），原逻辑在第一个 EINPROGRESS 处即停用该地址，
+             * 导致可用候选被忽略、最终 502。快速失败则继续下一候选；短窗未决
+             * 才交引擎按 5s 预算等待（不长时间占用解析线程）。 */
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr;
+            do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
+            if (pr > 0) {
+                int err = 0;
+                socklen_t el = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) {
+                    rc = 0;
+                    break;
+                }
+                close(fd);
+                fd = -1;
+                continue;
+            }
+            rc = 1;
+            break;
+        }
     }
     freeaddrinfo(res);
     if (fd < 0) return -1;
@@ -4881,8 +4907,10 @@ static void pr_connect_tunnel_connected(nl_web_engine_t* eng, int idx, int ufd,
     else epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
 }
 
-/* 反代 CONNECTING 完成（从 hbuf 重建请求行/头/body 位置后走统一后续）。 */
-static void pr_proxy_connect_finish(nl_web_engine_t* eng, int idx) {
+/* 反代连接就绪（从 hbuf 重建请求行/头/body 位置后走统一后续）。
+ * up_registered 非 0 表示上游 fd 已注册 epoll（CONNECTING 完成路径）；
+ * 解析线程直接连上（RESOLVING 完成）时尚未注册，需传 0。 */
+static void pr_proxy_connect_finish(nl_web_engine_t* eng, int idx, int up_registered) {
     char* hbuf = eng->pr_hbuf[idx];
     int hlen = eng->pr_hdr_len[idx];
     char method[16] = {0}, path[4096] = {0}, proto[32] = {0};
@@ -4921,7 +4949,7 @@ static void pr_proxy_connect_finish(nl_web_engine_t* eng, int idx) {
     }
     size_t body_len = (size_t)hlen - body_off;
     int ufd = eng->pr_fd_upstream[idx];
-    pr_proxy_connected(eng, idx, ufd, 0, 1, route_proto, up_host, up_port,
+    pr_proxy_connected(eng, idx, ufd, 0, up_registered, route_proto, up_host, up_port,
                        method, path, proto, raw, raw_len,
                        hbuf + body_off, body_len);
 }
@@ -4957,7 +4985,7 @@ static void pr_connect_event(nl_web_engine_t* eng, int idx, int is_up, uint32_t 
     if (eng->pr_phase[idx] == PR_PHASE_CONNECT_CONNECTING)
         pr_connect_tunnel_connected(eng, idx, ufd, 1);
     else
-        pr_proxy_connect_finish(eng, idx);
+        pr_proxy_connect_finish(eng, idx, 1);
 }
 
 /* ============================================================
@@ -5072,7 +5100,7 @@ static void pr_dns_job_apply(nl_web_engine_t* eng, int idx, pr_dns_job_t* job) {
         if (job->is_tunnel)
             pr_connect_tunnel_connected(eng, idx, fd, 0);
         else
-            pr_proxy_connect_finish(eng, idx);
+            pr_proxy_connect_finish(eng, idx, 0);
         return;
     }
     if (job->rc == 1 && job->fd >= 0) {

@@ -1,5 +1,35 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/26-2a（2026-12-26）
+
+### 公共限时建连与 H2 桥接建连超时（POSIX）
+
+- `nl_px_connect_timeout`（`src/common/nl_proxy_core.c`）不再使用阻塞 `connect`：解析后逐候选地址 `socket(O_NONBLOCK)` + 非阻塞 `connect`，`EINPROGRESS` 时以 `poll(POLLOUT)` 按总预算限时等待，成功后恢复阻塞态并保留 5 秒收发超时；全部失败返回 -1。Windows 仍由平台实现。
+- Linux H2 桥接的本地连接回调 `pr_local_connect_linux` 改用该限时接口（原先自行阻塞 connect），流式 worker 线程不再被不可达上游无限阻塞。
+
+### macOS 引擎：域名异步解析与非阻塞建连
+
+- `src/macos/netleaf_macos.c` 与 Linux 引擎对齐：数字地址走 `inet_pton` 快路径直接非阻塞 `connect`；域名由每引擎一个解析线程完成 `getaddrinfo` + 非阻塞 `connect`，结果经唤醒管道回投。
+- 新增等待阶段（`pr_phase`）：反代/CONNECT 的解析中与连接中，槽位暂停客户端读；连接完成以 `SO_ERROR` 收口，成功后恢复客户端事件并走既有反代 / CONNECT 隧道流程；5 秒超时由空闲扫描判定并回 502；槽位回收/复用由 `pr_conn_id` 与阶段校验丢弃迟到结果。
+- 引擎创建/销毁同步管理解析线程与任务队列；解析线程不可用时回退同步解析。未在 macOS 实机验证，仅做 clang 语法检查。
+
+### Windows IOCP 引擎：域名异步解析与 ConnectEx CONNECT
+
+- `src/windows/netleaf_windows.c`：新增每引擎解析线程（`pr_dns_job`/`pr_dns_thread_main`/`pr_dns_submit`），任务结果通过 `PostQueuedCompletionStatus(IOCP_DNS_KEY)` 回投完成处理线程；数字地址经 `pr_win_fast_addr` + `nl_proxy_start_connectex_addr` 直接投递 ConnectEx。
+- CONNECT 隧道改用 ConnectEx（`IOCP_EV_CONNECT_TUNNEL_CONNECT`），与反代共用建连成功收口：回 200、转发头后残留、进入隧道泵；ConnectEx 不可用或投递失败时回退同步 `pr_connect_direct`。
+- `pr_phase` 标记解析/连接中阶段，空闲扫描按 5 秒预算超时回 502；`pr_conn_id` 递增与阶段校验丢弃迟到完成事件；引擎销毁时停止并 join 解析线程、释放任务队列。未在 Windows 实机验证，以 mingw 交叉语法检查。
+
+### 修复：多候选地址与非阻塞建连收口
+
+- Linux/macOS `pr_nb_connect` 在 `EINPROGRESS` 后先做短 `poll` 探测：快速失败（如 `localhost` 优先解析到 `::1` 而目标仅监听 IPv4 时被 RST）则继续尝试下一候选地址，短窗未决才交引擎 CONNECTING 等待；避免可用 IPv4 候选被忽略而错误回 502。
+- Linux `pr_proxy_connect_finish` 按是否已注册 epoll 区分 ADD/MOD：解析线程直接连上（RESOLVING 完成）时上游 fd 尚未注册，原固定 MOD 导致上游响应永远不被监听；修复后域名反代恢复响应转发。
+
+### 测试与验证
+
+- `WebEngineTest` 154 项断言全部通过（glibc、musl 各 19/19）；域名反代与域名 CONNECT 用例覆盖上述修复路径。
+- Linux H2 桥接、macOS、Windows 的限时/异步路径未做本机实机验证（Linux 回归全量覆盖其余套件）。
+- 版本号 `3.1.2-12/26-2a`。
+
 ## v3.1.2-12/26-1f（2026-12-26）
 
 ### Linux 引擎域名异步解析（解析线程 + 唤醒管道回投）

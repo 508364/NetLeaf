@@ -2236,6 +2236,14 @@ struct nl_web_server {
                                //           关闭时区分"空连接" vs 正常 keep-alive 结束）
     DWORD   *pr_conn_id;        // [idx] -> slot 连接代号（slot 复用竞态防护）
     DWORD    pr_conn_id_next;   // 连接代号单调递增计数（从 1 起）
+    // 域名异步解析线程（getaddrinfo 与 ConnectEx 投递移出 IOCP 完成处理线程）
+    uint8_t *pr_phase;          // [idx] -> 异步阶段：0=正常 1=反代解析 2=反代连接 3=CONNECT解析 4=CONNECT连接
+    CRITICAL_SECTION pr_dns_cs; // 解析任务链表与结果锁
+    CONDITION_VARIABLE pr_dns_cv;
+    int      pr_dns_cs_init;
+    HANDLE   pr_dns_thread;
+    volatile LONG pr_dns_stop;
+    struct pr_dns_job* pr_dns_jobs;  // 全部存活任务（含待解析/解析中/结果就绪）
     CRITICAL_SECTION pr_loop_cs; // IOCP 完成处理临界区（P6 多消费线程串行化）
     // 第191轮：AcceptEx 槽位独立锁 —— WSASocket/AcceptEx 内核调用（~300us/次）
     // 不再占 pr_loop_cs，accept 与读路径处理真正并行（嵌套顺序固定 loop→accept）
@@ -2349,7 +2357,24 @@ static void nl_proxy_resolve_upstream(const nl_web_route_t* route, char* host,
                                       size_t host_size, int* out_port);
 /* host:port -> 已解析地址（AF_UNSPEC，支持 IPv6 字面量与域名）；返回地址族，0=失败 */
 static int  nl_proxy_fill_addr(const char* host, int port, struct sockaddr_storage* ss);
-static int  nl_proxy_start_connect_async(nl_web_server_t* s, int idx, const nl_web_route_t* route);
+/* ConnectEx 地址版（已解析 sockaddr）：成功投递返回 1，等待 ev 完成事件。
+ * 引擎事件循环与 DNS 解析线程完成路径共用。 */
+static int  nl_proxy_start_connectex_addr(nl_web_server_t* s, int idx,
+                                          const struct sockaddr* sa, int af, int ev);
+static LPFN_CONNECTEX nl_get_connectex(void);
+/* 数字字面量快路径：命中（IPv4/IPv6，含 [::1] 形式）填 ss/af 返回 0；非数字返回 1 */
+static int  pr_win_fast_addr(const char* host, int port,
+                             struct sockaddr_storage* ss, int* out_af);
+/* 域名异步解析（每引擎一个解析线程）：提交任务返回 1，不可用返回 0 */
+static int  pr_dns_submit(nl_web_server_t* s, int idx, int kind,
+                          const char* host, int port);
+/* 解析完成包处理（持 pr_loop_cs 调用） */
+static void pr_dns_handle_done(nl_web_server_t* s, LPOVERLAPPED ov);
+/* 解析线程入口 */
+static DWORD WINAPI pr_dns_thread_main(LPVOID arg);
+/* CONNECT 隧道建连成功后的统一收口（回 200、残留转发、进入隧道泵） */
+static void pr_connect_tunnel_established(nl_web_server_t* s, int idx, SOCKET ufd_new,
+                                          pr_defer_t* defer, int* ndefer);
 // HTTPS 上游：把连接移交给 TLS 隧道线程（成功返回 1；失败已回 502/回收槽位，返回 0）
 static int  pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
                                 const char* host, const char* init, int init_len);
@@ -2390,7 +2415,29 @@ static int  pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
 #define IOCP_EV_UPSTREAM_READ 3  // WSARecv 上游读完成
 #define IOCP_EV_CLIENT_WRITE  4  // WSASend 客户端写完成（补发上游→客户端余量）
 #define IOCP_EV_UPSTREAM_CONNECT 5  // ConnectEx 异步连接完成（不再阻塞引擎消费线程）
+#define IOCP_EV_CONNECT_TUNNEL_CONNECT 6  // CONNECT 隧道目标 ConnectEx 完成
 #define IOCP_LISTEN_KEY 0xFFFFFFFFUL  // listen socket completion key 哨兵
+#define IOCP_DNS_KEY    0xFFFFFFFEUL  // DNS 解析完成哨兵（job->ov 完成包）
+
+// 异步阶段（pr_phase）：与 Linux 引擎 RESOLVING/CONNECTING 阶段对应
+#define PR_WIN_PHASE_PROXY_RESOLVING    1
+#define PR_WIN_PHASE_PROXY_CONNECTING   2
+#define PR_WIN_PHASE_CONNECT_RESOLVING  3
+#define PR_WIN_PHASE_CONNECT_CONNECTING 4
+
+// DNS 解析任务：首成员 OVERLAPPED 供 PostQueuedCompletionStatus 回投
+typedef struct pr_dns_job {
+    OVERLAPPED ov;             // 必须为首成员：完成包 p_ov 直接转回任务
+    struct pr_dns_job* next;   // 引擎任务链表（pr_dns_cs 保护）
+    char host[512];
+    int  port;
+    int  kind;                 // 0=反代路由；1=CONNECT 隧道
+    int  idx;                  // 槽位号
+    DWORD conn_id;             // 提交时的连接代号（槽位复用后结果作废）
+    volatile LONG state;       // 0=待解析 1=解析中 2=结果就绪
+    int  af;                   // 结果地址族（0=失败）
+    struct sockaddr_storage ss;
+} pr_dns_job_t;
 
 // IOCP OVERLAPPED 上下文（嵌 OVERLAPPED，每次 WSARecv/AcceptEx 唯一实例）
 typedef struct {
@@ -2475,6 +2522,7 @@ static void pr_free_slot(nl_web_server_t* s, int idx) {
     if (s->pr_req_drain) s->pr_req_drain[idx] = 0;   // 第204轮
     // 作废当前连接代号：旧连接的迟到完成事件（含空闲超时强关后的）将被丢弃
     if (s->pr_conn_id) s->pr_conn_id[idx] = ++s->pr_conn_id_next;
+    if (s->pr_phase) s->pr_phase[idx] = 0;
     s->pr_free[++(s->pr_free_top)] = idx;
     if (s->pr_count > 0) s->pr_count--;
 }
@@ -2494,6 +2542,7 @@ static void pr_conn_keep_win(nl_web_server_t* s, int idx) {
     s->pr_remain[idx]      = 0;
     s->pr_up_pend_len[idx] = 0;
     s->pr_up_req_len[idx]  = 0;
+    if (s->pr_phase) s->pr_phase[idx] = 0;
     if (s->pr_up) nl_px_upstate_reset(&s->pr_up[idx]);
     s->pr_hdr_len[idx]     = 0;
     if (s->pr_req_drain) s->pr_req_drain[idx] = 0;
@@ -2831,6 +2880,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_conn_id        = (DWORD*)calloc((size_t)cap, sizeof(DWORD));
     s->pr_req_drain      = (int64_t*)calloc((size_t)cap, sizeof(int64_t));   // 第204轮
     s->pr_seen           = (uint8_t*)calloc((size_t)cap, 1);   // 日志：完整请求已见标记
+    s->pr_phase          = (uint8_t*)calloc((size_t)cap, 1);   // 异步解析/建连阶段
     for (int i = 0; i < cap; i++) {
         s->pr_fd_client[i]   = INVALID_SOCKET;
         s->pr_fd_upstream[i] = 0;
@@ -2847,7 +2897,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         !s->pr_hdr_len || !s->pr_remain || !s->pr_free ||
         !s->pr_up || !s->pr_up_key ||
         !s->pr_up_pend || !s->pr_up_pend_len || !s->pr_up_req_len ||
-        !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain || !s->pr_seen) {
+        !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain || !s->pr_seen ||
+        !s->pr_phase) {
         goto cleanup_fail;
     }
     // 初始化上游 keep-alive 连接池（公共层实现；全局空闲 256，单 key 8，空闲 30s 回收）
@@ -2864,6 +2915,18 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     }
     // listen socket 关联到 IOCP，completion key 用哨兵
     CreateIoCompletionPort((HANDLE)listen_sock, s->iocp, (ULONG_PTR)IOCP_LISTEN_KEY, 0);
+
+    // 域名异步解析线程（失败仅 WARN：域名上游回退同步解析，功能不受影响）
+    InitializeCriticalSection(&s->pr_dns_cs);
+    s->pr_dns_cs_init = 1;
+    InitializeConditionVariable(&s->pr_dns_cv);
+    InterlockedExchange(&s->pr_dns_stop, 0);
+    s->pr_dns_jobs = NULL;
+    s->pr_dns_thread = nl_win_thread_create(pr_dns_thread_main, s);
+    if (!s->pr_dns_thread) {
+        nl_log(NL_LOG_WARN,
+               "IOCP: DNS resolver thread unavailable; domain upstreams fall back to synchronous resolve");
+    }
 
     // 预创建 per-slot OVERLAPPED 上下文数组（客户端侧 + 上游侧各 cap 个）
     s->pr_iocp_client_ctx = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
@@ -2967,6 +3030,29 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     }
 
 cleanup_fail:
+    // 停止 DNS 解析线程并释放全部任务（消费线程已 join，不会再取完成包；
+    // 关闭 IOCP 前释放，避免完成包持有已释放任务）
+    if (s->pr_dns_cs_init) {
+        InterlockedExchange(&s->pr_dns_stop, 1);
+        WakeAllConditionVariable(&s->pr_dns_cv);
+        if (s->pr_dns_thread) {
+            WaitForSingleObject(s->pr_dns_thread, INFINITE);
+            CloseHandle(s->pr_dns_thread);
+            s->pr_dns_thread = NULL;
+        }
+        EnterCriticalSection(&s->pr_dns_cs);
+        struct pr_dns_job* dj = s->pr_dns_jobs;
+        s->pr_dns_jobs = NULL;
+        LeaveCriticalSection(&s->pr_dns_cs);
+        while (dj) {
+            struct pr_dns_job* nx = dj->next;
+            free(dj);
+            dj = nx;
+        }
+        DeleteCriticalSection(&s->pr_dns_cs);
+        s->pr_dns_cs_init = 0;
+    }
+
     // 销毁上游 keep-alive 连接池（关闭所有空闲连接）
     if (s->up_pool) { nl_px_pool_destroy(s->up_pool); free(s->up_pool); s->up_pool = NULL; }
     // IOCP 清理：CloseHandle 会自动取消所有 pending I/O
@@ -3011,6 +3097,7 @@ cleanup_fail:
     free(s->pr_conn_id);        s->pr_conn_id        = NULL;  // slot 复用竞态防护
     free(s->pr_req_drain);      s->pr_req_drain      = NULL;  // 第204轮
     free(s->pr_seen);           s->pr_seen           = NULL;
+    free(s->pr_phase);          s->pr_phase          = NULL;
     s->pr_cap = s->pr_count = 0;
     // P6: 释放完成处理临界区（与引擎入口 InitializeCriticalSection 配对；
     // 重复 start/stop 每次引擎启动重新初始化，不泄漏）
@@ -3275,6 +3362,116 @@ static SOCKET pr_connect_direct(const char* host, int port) {
         return INVALID_SOCKET;
     }
     return fd;
+}
+
+/* CONNECT 隧道建连成功后的统一收口：回 200 Connection Established、转发
+ * 请求头后的残留字节、切非阻塞并关联 IOCP、进入隧道泵（双向 post WSARecv）。
+ * 同步立即连上、ConnectEx 完成（IOCP_EV_CONNECT_TUNNEL_CONNECT）两条路径共用。
+ * 请求头从槽位 hbuf/hdr_len 重算（等待期间 hbuf 不变）。 */
+static void pr_connect_tunnel_established(nl_web_server_t* s, int idx, SOCKET ufd_new,
+                                          pr_defer_t* defer, int* ndefer) {
+    SOCKET cfd = s->pr_fd_client[idx];
+    char*  hbuf = s->pr_hbuf[idx];
+    int*   hlen = &s->pr_hdr_len[idx];
+    char* line_end = (hbuf && *hlen > 0) ? memchr(hbuf, '\n', (size_t)*hlen) : NULL;
+    char* che = NULL;
+    if (line_end) {
+        int hstart = (int)(line_end - hbuf) + 1;
+        che = (char*)nl_px_find_hdr_end(hbuf + hstart, (size_t)(*hlen - hstart));
+    }
+    if (!che) {
+        if (ufd_new != INVALID_SOCKET) closesocket(ufd_new);
+        s->pr_fd_upstream[idx] = 0;
+        pr_close_defer(defer, ndefer, cfd);
+        s->pr_fd_client[idx] = INVALID_SOCKET;
+        pr_free_slot(s, idx);
+        return;
+    }
+    if (s->pr_phase) s->pr_phase[idx] = 0;
+    /* c. 回 200 Connection Established（临时切阻塞保证一次写完） */
+    /* 第206轮去重：隧道 200 响应头统一用 NL_PX_CONNECT_OK_HDR（三平台同一份） */
+    static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
+    u_long nb_off200 = 0;
+    ioctlsocket(cfd, FIONBIO, &nb_off200);
+    int ok_sent = 0;
+    while (ok_sent < (int)sizeof(ok_hdr) - 1) {
+        int w = send(cfd, ok_hdr + ok_sent, (int)sizeof(ok_hdr) - 1 - ok_sent, 0);
+        if (w <= 0) break;
+        ok_sent += w;
+    }
+    u_long nb_on200 = 1;
+    ioctlsocket(cfd, FIONBIO, &nb_on200);   /* 隧道期客户端保持非阻塞 */
+    if (ok_sent != (int)sizeof(ok_hdr) - 1) {
+        closesocket(ufd_new);
+        s->pr_fd_upstream[idx] = 0;
+        pr_close_defer(defer, ndefer, cfd);
+        s->pr_fd_client[idx] = INVALID_SOCKET;
+        pr_free_slot(s, idx);
+        return;
+    }
+    pr_acc_status(s, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
+    /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
+    int hdr_total = (int)(che + 4 - hbuf);
+    int leftn = *hlen - hdr_total;
+    if (leftn > 0) {
+        u_long nb_offl = 0;
+        ioctlsocket(ufd_new, FIONBIO, &nb_offl);
+        int offl = 0;
+        while (offl < leftn) {
+            int w = send(ufd_new, hbuf + hdr_total + offl, leftn - offl, 0);
+            if (w <= 0) break;
+            offl += w;
+        }
+    }
+    u_long nb_onu = 1;
+    ioctlsocket(ufd_new, FIONBIO, &nb_onu);
+    /* d. 进入隧道泵：关联 IOCP + 双向 post WSARecv；
+     *    up_parse=TUNNEL 让泵只做裸字节透传，不再做 HTTP 解析。
+     *    任一侧 EOF/错误 → CLIENT_READ / UPSTREAM_READ 完成分支
+     *    统一关双端回收槽位。 */
+    CreateIoCompletionPort((HANDLE)ufd_new, s->iocp, (ULONG_PTR)idx, 0);
+    s->pr_fd_upstream[idx] = ufd_new;
+    s->pr_route_idx[idx]   = -1;
+    s->pr_up_req_len[idx]  = 0;
+    s->pr_up_pend_len[idx] = 0;
+    s->pr_state[idx]       = PR_ST_DIR_W | PR_ST_ACTIVE;   /* KA/DRAIN 全清：不回 KA 复用 */
+    s->pr_up[idx].up_parse = PR_UP_TUNNEL;
+    *hlen = 0;   /* 请求头已消费，之后字节全是隧道负载 */
+    if (!s->pr_up_pend[idx]) {
+        s->pr_up_pend[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
+        if (!s->pr_up_pend[idx]) {
+            closesocket(ufd_new);
+            s->pr_fd_upstream[idx] = 0;
+            pr_close_defer(defer, ndefer, cfd);
+            s->pr_fd_client[idx] = INVALID_SOCKET;
+            pr_free_slot(s, idx);
+            return;
+        }
+    }
+    /* 上游→客户端方向：post 上游 WSARecv */
+    pr_iocp_ctx_t* uctx = &((pr_iocp_ctx_t*)s->pr_iocp_up_ctx)[idx];
+    memset(uctx, 0, sizeof(*uctx));
+    uctx->idx = idx;
+    uctx->conn_id = s->pr_conn_id[idx];
+    uctx->ev  = IOCP_EV_UPSTREAM_READ;
+    uctx->sock = ufd_new;
+    uctx->buf  = s->pr_up_pend[idx];
+    uctx->buflen = PR_PROXY_BUF_SZ;
+    WSABUF wsb_up = {PR_PROXY_BUF_SZ, s->pr_up_pend[idx]};
+    DWORD flg_up = 0, dummy_up = 0;
+    WSARecv(ufd_new, &wsb_up, 1, &dummy_up, &flg_up, (LPOVERLAPPED)uctx, NULL);
+    /* 客户端→上游方向：再 post 客户端 WSARecv（隧道裸字节） */
+    pr_iocp_ctx_t* cctx = &((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[idx];
+    memset(cctx, 0, sizeof(*cctx));
+    cctx->idx = idx;
+    cctx->conn_id = s->pr_conn_id[idx];
+    cctx->ev  = IOCP_EV_CLIENT_READ;
+    cctx->sock = cfd;
+    cctx->buf  = hbuf;
+    cctx->buflen = 8192;
+    WSABUF wsabuf_c = {8192, hbuf};
+    DWORD flg_c = 0, dummy_c = 0;
+    WSARecv(cfd, &wsabuf_c, 1, &dummy_c, &flg_c, (LPOVERLAPPED)cctx, NULL);
 }
 
 /* ============================================================
@@ -3695,6 +3892,7 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
         if (ctx->ev == IOCP_EV_UPSTREAM_CONNECT) {
             // ---- ConnectEx 异步上游连接完成（不阻塞引擎消费线程）----
             SOCKET ufd = s->pr_fd_upstream[idx];
+            if (s->pr_phase) s->pr_phase[idx] = 0;
             if (!completion_ok || ufd == 0 || ufd == INVALID_SOCKET) {
                 // 连接失败 / 无 socket：回 502 并回收槽位
                 s->pr_up_req_len[idx] = 0;
@@ -3785,6 +3983,23 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
 
             /* 第204轮：保留 PR_ST_KA（完成点复用判定依据），清 UP_EOF/DRAIN 等旧状态 */
 s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
+            return;
+        }
+
+        if (ctx->ev == IOCP_EV_CONNECT_TUNNEL_CONNECT) {
+            // ---- CONNECT 隧道目标 ConnectEx 完成：建连成功后统一收口 ----
+            SOCKET ufd = s->pr_fd_upstream[idx];
+            if (s->pr_phase) s->pr_phase[idx] = 0;
+            if (!completion_ok || ufd == 0 || ufd == INVALID_SOCKET) {
+                if (ufd > 0 && ufd != INVALID_SOCKET) closesocket(ufd);
+                s->pr_fd_upstream[idx] = 0;
+                send_http_error(cfd, 502, "Bad Gateway");
+                closesocket(cfd);
+                s->pr_fd_client[idx] = INVALID_SOCKET;
+                pr_free_slot(s, idx);
+                return;
+            }
+            pr_connect_tunnel_established(s, idx, ufd, defer, ndefer);
             return;
         }
 
@@ -3966,96 +4181,37 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         pr_free_slot(s, idx);
                         return;
                     }
-                    /* b. 建连：阻塞 connect（5 秒超时），不走 route/up_pool */
-                    SOCKET ufd_new = pr_connect_direct(thost, tport);
+                    /* b. 建连：ConnectEx 异步优先（不阻塞完成处理线程）；不可用时回退
+                     * 同步 connect（5 秒超时），不走 route/up_pool。第134轮对齐 Linux：
+                     * 域名交给解析线程（结果经 IOCP_DNS_KEY 完成包回投），数字地址直接
+                     * ConnectEx；槽位进入 phase 等待完成事件统一走 pr_connect_tunnel_established。 */
+                    int started_async = 0;
+                    if (nl_get_connectex() && s->iocp) {
+                        struct sockaddr_storage tss;
+                        int taf = 0;
+                        if (pr_win_fast_addr(thost, tport, &tss, &taf) == 0) {
+                            if (nl_proxy_start_connectex_addr(s, idx, (struct sockaddr*)&tss,
+                                                              taf, IOCP_EV_CONNECT_TUNNEL_CONNECT) > 0) {
+                                if (s->pr_phase) s->pr_phase[idx] = PR_WIN_PHASE_CONNECT_CONNECTING;
+                                if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
+                                started_async = 1;
+                            }
+                        } else if (pr_dns_submit(s, idx, 1, thost, tport) > 0) {
+                            if (s->pr_phase) s->pr_phase[idx] = PR_WIN_PHASE_CONNECT_RESOLVING;
+                            if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
+                            started_async = 1;
+                        }
+                    }
+                    if (started_async) return;   /* 等解析/连接完成包继续收口 */
+                    SOCKET ufd_new = pr_connect_direct(thost, tport);   /* 回退：同步 connect */
                     if (ufd_new == INVALID_SOCKET) {
                         send_http_error(cfd, 502, "Bad Gateway");
                         pr_close_defer(defer, ndefer, cfd);
+                        s->pr_fd_client[idx] = INVALID_SOCKET;
                         pr_free_slot(s, idx);
                         return;
                     }
-                    /* c. 回 200 Connection Established（临时切阻塞保证一次写完） */
-                    /* 第206轮去重：隧道 200 响应头统一用 NL_PX_CONNECT_OK_HDR（三平台同一份） */
-                    static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
-                    u_long nb_off200 = 0;
-                    ioctlsocket(cfd, FIONBIO, &nb_off200);
-                    int ok_sent = 0;
-                    while (ok_sent < (int)sizeof(ok_hdr) - 1) {
-                        int w = send(cfd, ok_hdr + ok_sent,
-                                     (int)sizeof(ok_hdr) - 1 - ok_sent, 0);
-                        if (w <= 0) break;
-                        ok_sent += w;
-                    }
-                    u_long nb_on200 = 1;
-                    ioctlsocket(cfd, FIONBIO, &nb_on200);   /* 隧道期客户端保持非阻塞 */
-                    if (ok_sent != (int)sizeof(ok_hdr) - 1) {
-                        closesocket(ufd_new);
-                        pr_close_defer(defer, ndefer, cfd);
-                        pr_free_slot(s, idx);
-                        return;
-                    }
-                    pr_acc_status(s, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
-                    /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
-                    int hdr_total = (int)(che + 4 - hbuf);
-                    int leftn = *hlen - hdr_total;
-                    if (leftn > 0) {
-                        u_long nb_offl = 0;
-                        ioctlsocket(ufd_new, FIONBIO, &nb_offl);
-                        int offl = 0;
-                        while (offl < leftn) {
-                            int w = send(ufd_new, hbuf + hdr_total + offl, leftn - offl, 0);
-                            if (w <= 0) break;
-                            offl += w;
-                        }
-                    }
-                    u_long nb_onu = 1;
-                    ioctlsocket(ufd_new, FIONBIO, &nb_onu);
-                    /* d. 进入隧道泵：关联 IOCP + 双向 post WSARecv；
-                     *    up_parse=TUNNEL 让泵只做裸字节透传，不再做 HTTP 解析。
-                     *    任一侧 EOF/错误 → CLIENT_READ / UPSTREAM_READ 完成分支
-                     *    统一关双端回收槽位。 */
-                    CreateIoCompletionPort((HANDLE)ufd_new, s->iocp, (ULONG_PTR)idx, 0);
-                    s->pr_fd_upstream[idx] = ufd_new;
-                    s->pr_route_idx[idx]   = -1;
-                    s->pr_up_req_len[idx]  = 0;
-                    s->pr_up_pend_len[idx] = 0;
-                    s->pr_state[idx]       = PR_ST_DIR_W | PR_ST_ACTIVE;   /* KA/DRAIN 全清：不回 KA 复用 */
-                    s->pr_up[idx].up_parse = PR_UP_TUNNEL;
-                    *hlen = 0;   /* 请求头已消费，之后字节全是隧道负载 */
-                    if (!s->pr_up_pend[idx]) {
-                        s->pr_up_pend[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
-                        if (!s->pr_up_pend[idx]) {
-                            closesocket(ufd_new);
-                            s->pr_fd_upstream[idx] = 0;
-                            pr_close_defer(defer, ndefer, cfd);
-                            pr_free_slot(s, idx);
-                            return;
-                        }
-                    }
-                    /* 上游→客户端方向：post 上游 WSARecv */
-                    pr_iocp_ctx_t* uctx = &((pr_iocp_ctx_t*)s->pr_iocp_up_ctx)[idx];
-                    memset(uctx, 0, sizeof(*uctx));
-                    uctx->idx = idx;
-                    uctx->conn_id = s->pr_conn_id[idx];
-                    uctx->ev  = IOCP_EV_UPSTREAM_READ;
-                    uctx->sock = ufd_new;
-                    uctx->buf  = s->pr_up_pend[idx];
-                    uctx->buflen = PR_PROXY_BUF_SZ;
-                    WSABUF wsb_up = {PR_PROXY_BUF_SZ, s->pr_up_pend[idx]};
-                    DWORD flg_up = 0, dummy_up = 0;
-                    WSARecv(ufd_new, &wsb_up, 1, &dummy_up, &flg_up, (LPOVERLAPPED)uctx, NULL);
-                    /* 客户端→上游方向：再 post 客户端 WSARecv（隧道裸字节） */
-                    pr_iocp_ctx_t* cctx = &((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[idx];
-                    memset(cctx, 0, sizeof(*cctx));
-                    cctx->idx = idx;
-                    cctx->conn_id = s->pr_conn_id[idx];
-                    cctx->ev  = IOCP_EV_CLIENT_READ;
-                    cctx->sock = cfd;
-                    cctx->buf  = hbuf;
-                    cctx->buflen = 8192;
-                    WSABUF wsabuf_c = {8192, hbuf};
-                    DWORD flg_c = 0, dummy_c = 0;
-                    WSARecv(cfd, &wsabuf_c, 1, &dummy_c, &flg_c, (LPOVERLAPPED)cctx, NULL);
+                    pr_connect_tunnel_established(s, idx, ufd_new, defer, ndefer);
                     return;
                 }
                 s->pr_up[idx].req_is_head = (strcmp(method, "HEAD") == 0) ? 1 : 0;
@@ -4479,7 +4635,25 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                             build_n += (int)body_len;
                         }
                     }
-                    if (build_n > 0 && nl_proxy_start_connect_async(s, idx, r) > 0) {
+                    /* 第135轮：ConnectEx 异步优先 + 域名交给解析线程（对齐 Linux 第133轮）。
+                     * 数字地址直接投递；域名提交解析任务（结果经 IOCP_DNS_KEY 回投后投递
+                     * ConnectEx）；不可用/失败回退同步 connect。 */
+                    int started_async = 0;
+                    if (build_n > 0 && nl_get_connectex() && s->iocp) {
+                        struct sockaddr_storage uss;
+                        int uaf = 0;
+                        if (pr_win_fast_addr(up_host, up_port, &uss, &uaf) == 0) {
+                            if (nl_proxy_start_connectex_addr(s, idx, (struct sockaddr*)&uss,
+                                                              uaf, IOCP_EV_UPSTREAM_CONNECT) > 0) {
+                                if (s->pr_phase) s->pr_phase[idx] = PR_WIN_PHASE_PROXY_CONNECTING;
+                                started_async = 1;
+                            }
+                        } else if (pr_dns_submit(s, idx, 0, up_host, up_port) > 0) {
+                            if (s->pr_phase) s->pr_phase[idx] = PR_WIN_PHASE_PROXY_RESOLVING;
+                            started_async = 1;
+                        }
+                    }
+                    if (started_async) {
                         // 记录池 key / 路由（归还与 TLS 握手需要），随后等完成事件
                         if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS) {
                             nl_px_pool_make_key(s->pr_up_key[idx], 576, up_host, up_port, (int)r->protocol);
@@ -4489,11 +4663,12 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         s->pr_route_idx[idx]  = ridx;
                         s->pr_up_req_len[idx] = build_n;
                         s->pr_state[idx]      = PR_ST_DIR_W | PR_ST_ACTIVE;
+                        if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
                         *hlen = 0;   // 头+首包 body 已全部交给上游请求缓冲
-                        return;   // 等待 IOCP_EV_UPSTREAM_CONNECT 完成事件
+                        return;   // 等待解析/连接完成事件
                     }
                     s->pr_up_req_len[idx] = 0;
-                    // 回退：ConnectEx 不可用 / 投递失败，走同步 connect
+                    // 回退：ConnectEx / 解析线程不可用或投递失败，走同步 connect
                     ufd_new = nl_proxy_connect_upstream(r);
                 }
                 if (ufd_new == INVALID_SOCKET) {
@@ -4904,6 +5079,19 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                          * 语义由应用层 PING/PONG 与 EOF 管理（见 pr_ws_on_read）。 */
                         if (s->pr_state[si] & PR_ST_WS) continue;
                         int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
+                        /* 第135轮：异步解析/建连阶段按 5 秒预算超时（同 Linux 语义），
+                         * 到期回 502 并回收槽位；未到期跳过 idle 判定。解析线程/ConnectEx
+                         * 的迟到结果在 pr_conn_id 递增后被丢弃。 */
+                        if (s->pr_phase && s->pr_phase[si] != 0) {
+                            if (last > 0 && (now_ms - last) < 5000) continue;
+                            SOCKET ufd_t = s->pr_fd_upstream[si];
+                            SOCKET cfd_t = s->pr_fd_client[si];
+                            if (cfd_t != INVALID_SOCKET) send_http_error(cfd_t, 502, "Bad Gateway");
+                            if (ufd_t > 0) { closesocket(ufd_t); s->pr_fd_upstream[si] = 0; }
+                            if (cfd_t != INVALID_SOCKET) closesocket(cfd_t);
+                            pr_free_slot(s, si);
+                            continue;
+                        }
                         if (last <= 0 || (now_ms - last) >= idle_ms) {
                             SOCKET ufd_t = s->pr_fd_upstream[si];
                             SOCKET cfd_t = s->pr_fd_client[si];
@@ -4930,6 +5118,13 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
             continue;   // 空闲退避
         }
         if (!p_ov) continue;   // 空 OVERLAPPED：跳过（仅 GQCS 自身失败/超时）
+        if (compkey == (ULONG_PTR)IOCP_DNS_KEY) {
+            // DNS 解析完成：应用结果（投递 ConnectEx 或回 502），持引擎临界区处理
+            EnterCriticalSection(&s->pr_loop_cs);
+            pr_dns_handle_done(s, p_ov);
+            LeaveCriticalSection(&s->pr_loop_cs);
+            continue;
+        }
         pr_iocp_ctx_t* ctx = (pr_iocp_ctx_t*)p_ov;
         pr_defer_t defer_ops[PR_DEFER_CLOSE_MAX];   // 延迟操作（锁外执行）
         int    ndefer = 0;
@@ -5034,6 +5229,146 @@ static int nl_proxy_fill_addr(const char* host, int port, struct sockaddr_storag
         memcpy(ss, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     return (af == AF_INET || af == AF_INET6) ? af : 0;
+}
+
+/* ============================================================
+ * Windows IOCP 引擎：域名异步解析线程（与 Linux 第133轮同语义）
+ *
+ * 反代上游与 CONNECT 目标的域名不再在 IOCP 完成处理线程内 getaddrinfo：
+ * 任务挂入链表交给每引擎一个解析线程，结果经 PostQueuedCompletionStatus
+ * (IOCP_DNS_KEY) 回投；消费线程在 pr_loop_cs 内应用结果（投递 ConnectEx
+ * 或回 502）。槽位用 pr_phase 标记等待阶段，5 秒超时由空闲扫描判定；
+ * 槽位回收以 pr_conn_id 递增使迟到结果作废。
+ * ============================================================ */
+static int pr_win_fast_addr(const char* host, int port,
+                            struct sockaddr_storage* ss, int* out_af) {
+    memset(ss, 0, sizeof(*ss));
+    if (out_af) *out_af = 0;
+    if (!host || !host[0] || port <= 0 || port > 65535) return 1;
+    struct sockaddr_in* a4 = (struct sockaddr_in*)ss;
+    a4->sin_family = AF_INET;
+    a4->sin_port = htons((u_short)port);
+    if (InetPton(AF_INET, host, &a4->sin_addr) == 1) {
+        if (out_af) *out_af = AF_INET;
+        return 0;
+    }
+    char h6[64];
+    const char* p = host;
+    if (host[0] == '[') {
+        size_t len = strlen(host);
+        if (len >= 2 && host[len - 1] == ']' && len - 2 < sizeof(h6)) {
+            memcpy(h6, host + 1, len - 2);
+            h6[len - 2] = '\0';
+            p = h6;
+        }
+    }
+    memset(ss, 0, sizeof(*ss));
+    struct sockaddr_in6* a6 = (struct sockaddr_in6*)ss;
+    a6->sin6_family = AF_INET6;
+    a6->sin6_port = htons((u_short)port);
+    if (InetPton(AF_INET6, p, &a6->sin6_addr) == 1) {
+        if (out_af) *out_af = AF_INET6;
+        return 0;
+    }
+    memset(ss, 0, sizeof(*ss));
+    return 1;
+}
+
+static DWORD WINAPI pr_dns_thread_main(LPVOID arg) {
+    nl_web_server_t* s = (nl_web_server_t*)arg;
+    for (;;) {
+        pr_dns_job_t* job = NULL;
+        EnterCriticalSection(&s->pr_dns_cs);
+        for (;;) {
+            if (InterlockedCompareExchange(&s->pr_dns_stop, 0, 0)) break;
+            for (pr_dns_job_t* j = s->pr_dns_jobs; j; j = j->next) {
+                if (InterlockedCompareExchange(&j->state, 1, 0) == 0) { job = j; break; }
+            }
+            if (job) break;
+            SleepConditionVariableCS(&s->pr_dns_cv, &s->pr_dns_cs, 1000);
+        }
+        int stop = InterlockedCompareExchange(&s->pr_dns_stop, 0, 0);
+        LeaveCriticalSection(&s->pr_dns_cs);
+        if (!job) { if (stop) break; continue; }
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        int af = nl_proxy_fill_addr(job->host, job->port, &ss);
+        job->ss = ss;
+        job->af = af;
+        InterlockedExchange(&job->state, 2);
+        PostQueuedCompletionStatus(s->iocp, 0, (ULONG_PTR)IOCP_DNS_KEY, &job->ov);
+    }
+    return 0;
+}
+
+static int pr_dns_submit(nl_web_server_t* s, int idx, int kind,
+                         const char* host, int port) {
+    if (!s || !s->pr_dns_cs_init || !s->pr_dns_thread || !s->iocp) return 0;
+    if (!host || !host[0] || port <= 0 || port > 65535) return 0;
+    size_t hl = strlen(host);
+    if (hl >= sizeof(((pr_dns_job_t*)0)->host)) return 0;
+    pr_dns_job_t* job = (pr_dns_job_t*)calloc(1, sizeof(*job));
+    if (!job) return 0;
+    memcpy(job->host, host, hl + 1);
+    job->port = port;
+    job->kind = kind;
+    job->idx = idx;
+    job->conn_id = s->pr_conn_id ? s->pr_conn_id[idx] : 0;
+    job->state = 0;
+    EnterCriticalSection(&s->pr_dns_cs);
+    job->next = s->pr_dns_jobs;
+    s->pr_dns_jobs = job;
+    LeaveCriticalSection(&s->pr_dns_cs);
+    WakeAllConditionVariable(&s->pr_dns_cv);
+    return 1;
+}
+
+static void pr_dns_handle_done(nl_web_server_t* s, LPOVERLAPPED ov) {
+    if (!s || !ov) return;
+    pr_dns_job_t* job = (pr_dns_job_t*)ov;
+    EnterCriticalSection(&s->pr_dns_cs);
+    pr_dns_job_t** pp = &s->pr_dns_jobs;
+    while (*pp && *pp != job) pp = &(*pp)->next;
+    if (*pp == job) *pp = job->next;
+    LeaveCriticalSection(&s->pr_dns_cs);
+
+    int idx = job->idx;
+    int kind = job->kind;
+    int af = job->af;
+    DWORD conn_id = job->conn_id;
+    struct sockaddr_storage ss = job->ss;
+    free(job);
+
+    if (idx < 0 || idx >= s->pr_cap) return;
+    if (!(s->pr_state[idx] & PR_ST_ACTIVE)) return;
+    if (s->pr_conn_id && s->pr_conn_id[idx] != conn_id) return;
+    int expect = kind ? PR_WIN_PHASE_CONNECT_RESOLVING : PR_WIN_PHASE_PROXY_RESOLVING;
+    if (!s->pr_phase || s->pr_phase[idx] != expect) return;
+    s->pr_phase[idx] = 0;
+    SOCKET cfd = s->pr_fd_client[idx];
+    if (af == 0 || cfd == INVALID_SOCKET) {
+        if (cfd != INVALID_SOCKET) {
+            send_http_error(cfd, 502, "Bad Gateway");
+            closesocket(cfd);
+            s->pr_fd_client[idx] = INVALID_SOCKET;
+        }
+        pr_free_slot(s, idx);
+        return;
+    }
+    int ev = kind ? IOCP_EV_CONNECT_TUNNEL_CONNECT : IOCP_EV_UPSTREAM_CONNECT;
+    if (nl_proxy_start_connectex_addr(s, idx, (const struct sockaddr*)&ss, af, ev) > 0) {
+        s->pr_phase[idx] = kind ? PR_WIN_PHASE_CONNECT_CONNECTING : PR_WIN_PHASE_PROXY_CONNECTING;
+        if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
+        return;
+    }
+    /* ConnectEx 投递失败：回 502 回收 */
+    if (s->pr_fd_upstream[idx] > 0) { closesocket(s->pr_fd_upstream[idx]); s->pr_fd_upstream[idx] = 0; }
+    if (cfd != INVALID_SOCKET) {
+        send_http_error(cfd, 502, "Bad Gateway");
+        closesocket(cfd);
+        s->pr_fd_client[idx] = INVALID_SOCKET;
+    }
+    pr_free_slot(s, idx);
 }
 
 /* ============================================================
@@ -5265,30 +5600,23 @@ static LPFN_CONNECTEX nl_get_connectex(void) {
 }
 
 /**
- * 异步发起上游连接（ConnectEx）。成功投递返回 1，等待 IOCP_EV_UPSTREAM_CONNECT；
+ * 异步发起连接（ConnectEx，已解析地址）。成功投递返回 1，等待 ev 完成事件
+ * （IOCP_EV_UPSTREAM_CONNECT / IOCP_EV_CONNECT_TUNNEL_CONNECT）；
  * 返回 0 表示扩展不可用/创建失败，调用方应回退同步 connect。
- * 前置条件：调用方已把上游请求构造进 pr_hbuf_out[idx]，长度写入 pr_up_req_len[idx]。
  */
-static int nl_proxy_start_connect_async(nl_web_server_t* s, int idx, const nl_web_route_t* route) {
+static int nl_proxy_start_connectex_addr(nl_web_server_t* s, int idx,
+                                         const struct sockaddr* sa, int af, int ev) {
     LPFN_CONNECTEX pfn = nl_get_connectex();
-    if (!pfn || !s->iocp) return 0;
+    if (!pfn || !s->iocp || !sa || (af != AF_INET && af != AF_INET6)) return 0;
 
-    char host[512];
-    int port = 0;
-    nl_proxy_resolve_upstream(route, host, sizeof(host), &port);
-
-    struct sockaddr_storage up_addr;
-    int up_af = nl_proxy_fill_addr(host, port, &up_addr);
-    if (up_af == 0) return 0;
-
-    SOCKET ufd = WSASocket(up_af, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+    SOCKET ufd = WSASocket(af, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (ufd == INVALID_SOCKET) return 0;
 
     // ConnectEx 要求 socket 已绑定本地地址（按上游地址族选通配地址）
     struct sockaddr_storage local_addr;
     memset(&local_addr, 0, sizeof(local_addr));
     int local_len;
-    if (up_af == AF_INET6) {
+    if (af == AF_INET6) {
         struct sockaddr_in6* l6 = (struct sockaddr_in6*)&local_addr;
         l6->sin6_family = AF_INET6;
         l6->sin6_addr = in6addr_any;
@@ -5316,11 +5644,12 @@ static int nl_proxy_start_connect_async(nl_web_server_t* s, int idx, const nl_we
     memset(uctx, 0, sizeof(*uctx));
     uctx->idx = idx;
     uctx->conn_id = s->pr_conn_id[idx];
-    uctx->ev  = IOCP_EV_UPSTREAM_CONNECT;
+    uctx->ev  = ev;
     uctx->sock = ufd;
 
-    BOOL ok = pfn(ufd, (struct sockaddr*)&up_addr, (int)sizeof(up_addr),
-                  NULL, 0, NULL, &uctx->ov);
+    int salen = (af == AF_INET6) ? (int)sizeof(struct sockaddr_in6)
+                                 : (int)sizeof(struct sockaddr_in);
+    BOOL ok = pfn(ufd, sa, salen, NULL, 0, NULL, &uctx->ov);
     if (!ok && WSAGetLastError() != WSA_IO_PENDING) {
         closesocket(ufd);
         return 0;

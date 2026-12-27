@@ -3376,7 +3376,31 @@ static int pr_nb_connect(const char* host, int port, int loopback_fallback, int*
     int rc = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
         int r = pr_nb_connect_addr(ai->ai_addr, ai->ai_addrlen, &fd);
-        if (r >= 0) { rc = r; break; }
+        if (r == 0) { rc = 0; break; }
+        if (r == 1) {
+            /* 多候选：EINPROGRESS 后先短 poll 判快速失败/成功再决定是否交给引擎
+             * CONNECTING，避免第一个候选被拒（如 localhost 的 ::1 而目标仅监听
+             * IPv4）时忽略后续可用候选。 */
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr;
+            do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
+            if (pr > 0) {
+                int err = 0;
+                socklen_t el = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) {
+                    rc = 0;
+                    break;
+                }
+                close(fd);
+                fd = -1;
+                continue;
+            }
+            rc = 1;
+            break;
+        }
     }
     freeaddrinfo(res);
     if (fd < 0) return -1;
