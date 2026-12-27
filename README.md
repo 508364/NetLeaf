@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3a（2026-12-27）
+
+- 版本号序列由 `2k` 切换至 `3a`（`CMakeLists.txt` / `include/netleaf.h`），无功能改动。
+
 ### v3.1.2-12/27-2k（2026-12-27）
 
 - **通用日志无锁化**：stderr 输出改直接 fd 写（去掉 stdio 锁）；级别/调试开关原子读写；回调配置 seqlock 无锁快照（并发设置不丢消息）。
@@ -533,6 +537,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3a | 2026-12-27 | 版本号序列切换至 3a（无功能改动） |
 | 3.1.2-12/27-2k | 2026-12-27 | 通用 nl_log 输出与配置无锁化：stderr 直写 fd（去 stdio 锁）、级别/调试开关原子、回调 seqlock 快照；LogSystemTest 新增并发切换用例 |
 | 3.1.2-12/27-2j | 2026-12-27 | 公共 HTTP 事件 include 完成跨平台宏化；Windows 服务端接入同一事件实现（NETLEAF_HTTP_EVENT=1 启用，默认线程路径）；Linux/macOS 行为不变，Windows/macOS 仅语法检查 |
 | 3.1.2-12/27-2i | 2026-12-27 | HTTP 服务端事件实现提取为公共 include（netleaf_http_event_common.inc.c）；macOS 复用同一实现并可经 NETLEAF_HTTP_EVENT=1 启用明文事件路径（默认线程路径不变，未实机）；Windows 待适配 |
