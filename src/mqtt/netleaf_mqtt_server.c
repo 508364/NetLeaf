@@ -1487,8 +1487,9 @@ static int nl_mqtt_server_tls_accept(nl_mqtt_server_t* srv,
     }
     int r = nl_tls2_handshake_ex(tls, (int)client->sock, 0);
     if (r == NL_TLS2_OK) {
-        /* 握手完成：恢复 tls2 阻塞会话语义（后续收发仍走原有路径） */
-        (void)nl_tls2_set_nonblocking(tls, 0);
+        /* 握手完成：保持非阻塞会话——事件循环的 TLS 收发由 recv 的 -2/WANT 与
+         * out_buf + POLLOUT 续发（flush_out 的 TLS 分支）驱动，慢 TLS 客户端
+         * 不再阻塞事件循环。同步注入 API 在 wait_handshake 中单独切回阻塞。 */
         client->tls_handshaking = 0;
         client->tls_want_write = 0;
         client->tls_hs_deadline_ms = 0;
@@ -1516,6 +1517,14 @@ static int nl_mqtt_server_tls_wait_handshake(nl_mqtt_server_t* srv,
                                              nl_mqtt_server_client_t* client) {
     for (;;) {
         int r = nl_mqtt_server_tls_accept(srv, client);
+        if (r == 0) {
+            /* 同步注入 API 后续走阻塞收发：握手完成后切回阻塞会话 */
+#ifdef NL_MQTT_SERVER_TLS_ENABLE
+            if (client->tls_ctx)
+                (void)nl_tls2_set_nonblocking((nl_tls2_ctx_t*)client->tls_ctx, 0);
+#endif
+            return 0;
+        }
         if (r != 1) return r;
         if (client->tls_hs_deadline_ms > 0 && nl_now_ms() >= client->tls_hs_deadline_ms)
             return -1;
@@ -1571,6 +1580,17 @@ static int nl_mqtt_server_client_recv(nl_mqtt_server_client_t* client,
 static int nl_mqtt_server_flush_out(nl_mqtt_server_client_t* client) {
     if (!client || !client->out_buf) return 0;
     while (client->out_off < client->out_len) {
+#ifdef NL_MQTT_SERVER_TLS_ENABLE
+        if (client->tls_ctx) {
+            int n = nl_tls2_send((nl_tls2_ctx_t*)client->tls_ctx,
+                                 client->out_buf + client->out_off,
+                                 client->out_len - client->out_off);
+            if (n == NL_TLS2_WANT_READ || n == NL_TLS2_WANT_WRITE) return 0;
+            if (n <= 0) return -1;
+            client->out_off += (size_t)n;
+            continue;
+        }
+#endif
         ssize_t n = send(client->sock, client->out_buf + client->out_off,
                          client->out_len - client->out_off, 0);
         if (n > 0) {
@@ -1603,7 +1623,7 @@ static int nl_mqtt_server_send_all(nl_mqtt_server_client_t* client,
         if (client->tls_ctx) {
             int n = nl_tls2_send((nl_tls2_ctx_t*)client->tls_ctx, buf + sent, len - sent);
             if (n == NL_TLS2_WANT_READ || n == NL_TLS2_WANT_WRITE) {
-                /* TLS 非阻塞会话（当前未启用）：剩余入队待事件循环续发 */
+                /* TLS 非阻塞会话需要更多数据/可写：剩余入队，事件循环按 POLLOUT 续发 */
                 if (nl_mqtt_out_append(client, buf + sent, len - sent) != 0) return -1;
                 sent = len;
                 break;

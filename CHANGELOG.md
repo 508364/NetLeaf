@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3e（2026-12-27）
+
+### MQTT 服务端 TLS 数据收发非阻塞化（TLS2 构建本地验证）
+
+- `nl_mqtt_server_tls_accept` 握手完成后不再把 TLS 会话切回阻塞（保持非阻塞）：事件循环对 TLS 客户端的读走 `nl_tls2_recv`（`WANT_*` → 暂无数据），发送经 `nl_mqtt_server_flush_out` 的 TLS 分支续发，慢 TLS 客户端不再阻塞事件循环。
+- `nl_mqtt_server_tls_wait_handshake`（同步注入 API `nl_mqtt_server_handle_connection` 专用）在握手完成后将 TLS 会话切回阻塞，保持一次性同步处理语义。
+- 测试：`MqttServerLoopbackTest` 新增 MQTT over TLS 回环用例（13 项断言，仅 TLS2 构建编译）：TLS 服务端启动并在独立线程运行事件循环推进客户端阻塞握手、QoS1 订阅/发布/内容校验、128KB 大负载发布不阻塞事件循环且客户端完整收到；TLS2 构建断言 151→**164**。
+- 本地验证环境说明：本机 mbedtls 2.x 缺 `pkgconfig/JoinPaths.cmake`，`BUILD_TLS=ON` 无法配置；本轮以临时补桩（未提交）在 `/tmp/build-tls2` 完成 TLS2 构建并运行测试。已知 TLS2 构建下 `HttpsWsTest` 的 core WS WSS 升级用例仍有 1 项失败（TLS3 构建通过），属 TLS2 既有差异，未在本轮处理。
+- 版本号：`3.1.2-12/27-3e`。
+
 ## v3.1.2-12/27-3d（2026-12-27）
 
 ### HTTPS 客户端非阻塞收发等待（单次读写超时与请求总时限对 TLS 生效）

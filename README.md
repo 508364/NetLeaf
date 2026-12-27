@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3e（2026-12-27）
+
+- **MQTT 服务端 TLS 收发非阻塞**：握手后保持非阻塞 TLS 会话，事件循环读 `WANT` 视为暂无数据、出站缓冲经 TLS `flush_out` 续发；同步 `handle_connection` 路径仍切回阻塞。TLS2 本地构建验证：新增 MQTT over TLS 回环用例（13 项断言，断言 151→164）。
+- **验证**：主配置 glibc/musl `ctest` 19/19；TLS2 构建 MQTT 用例 164/164；Windows/macOS 语法检查通过（TLS2 本地验证为临时补桩，未提交）。
+
 ### v3.1.2-12/27-3d（2026-12-27）
 
 - **HTTPS 客户端超时生效**：TLS 握手后切非阻塞 TLS 会话，发送/读取走带时限的等待循环（明文仍阻塞 send/recv）；请求总时限也约束发送阶段；三平台新增 `NL_HTTPS_WAIT_READABLE`。
@@ -552,6 +557,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3e | 2026-12-27 | MQTT 服务端 TLS 数据收发非阻塞化（握手后保持非阻塞、flush_out TLS 续发、同步注入 API 切回阻塞）；TLS2 本地补桩构建新增 MQTT over TLS 回环用例（断言 151→164） |
 | 3.1.2-12/27-3d | 2026-12-27 | HTTPS 客户端非阻塞 TLS 收发等待：单次读写超时与请求总时限对 TLS 生效，发送阶段计入总时限；HttpsWsTest 新增慢响应用例（断言 33→36） |
 | 3.1.2-12/27-3c | 2026-12-27 | HTTP 客户端请求总时限（默认 60s，环境变量可覆盖）+ 截断响应/读超时返回负值；HttpEventTest 断言 51→55 |
 | 3.1.2-12/27-3b | 2026-12-27 | HTTP 客户端读写超时（默认 30s，环境变量可覆盖）+ 空响应返回负值；HttpEventTest 断言 47→51 |

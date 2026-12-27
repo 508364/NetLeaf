@@ -211,6 +211,11 @@ if(BUILD_MQTT AND BUILD_MQTT_SERVER)
         target_link_libraries(test_mqtt_server_loopback PRIVATE ${NL_TEST_SYS_LIBS})
     endif()
     target_include_directories(test_mqtt_server_loopback PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    if(BUILD_TLS)
+        target_compile_definitions(test_mqtt_server_loopback PRIVATE
+            NL_TEST_MQTT_TLS=1
+            NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
+    endif()
     add_test(NAME MqttServerLoopbackTest COMMAND test_mqtt_server_loopback)
 endif()
 

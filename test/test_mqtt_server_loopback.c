@@ -79,6 +79,7 @@ static double mqtt_test_now_ms(void) {
 #define TEST_PORT15 18845  /* 慢客户端写队列：不读数据的客户端不阻塞事件循环 */
 #define TEST_PORT16 18846  /* MQTT 客户端 wrapper：域名/限时非阻塞连接 */
 #define TEST_PORT17 18847  /* 服务端周期落盘后台线程（不阻塞事件循环） */
+#define TEST_PORT18 18848  /* MQTT over TLS：服务端非阻塞 TLS 数据收发 */
 
 #ifdef _WIN32
     #define RAW_CLOSE closesocket
@@ -170,6 +171,13 @@ static void pump_until_connected(nl_mqtt_server_t* srv, nl_mqtt_client_t* c,
         nl_sleep_ms(5);
     }
 }
+
+#if defined(NL_TEST_MQTT_TLS) && !defined(_WIN32)
+static void* mqtt_tls_server_run_thread(void* p) {
+    (void)nl_mqtt_server_run((nl_mqtt_server_t*)p);
+    return NULL;
+}
+#endif
 
 /* ---------- 最小裸 MQTT 客户端（用于验证服务端 -> 客户端的重传） ----------
  * 该客户端只做 TCP 收发与最小报文构造/解析：连接、订阅后故意不应答
@@ -1721,6 +1729,97 @@ int main(void) {
         nl_mqtt_server_destroy(srv17);
         remove_store_files(store);
     }
+
+#if defined(NL_TEST_MQTT_TLS) && !defined(_WIN32)
+    /* 18) MQTT over TLS：服务端非阻塞 TLS 数据收发（握手后保持非阻塞会话）
+     * 客户端 TLS 握手是阻塞调用，故把服务端事件循环放进独立线程推进。 */
+    {
+        printf("\n[用例] 18) MQTT over TLS：非阻塞数据收发\n");
+        nl_mqtt_server_t* tsrv = nl_mqtt_server_create();
+        nl_mqtt_server_config_t tcfg;
+        memset(&tcfg, 0, sizeof(tcfg));
+        tcfg.port = TEST_PORT18;
+        tcfg.max_clients = 8;
+        tcfg.tls_enabled = 1;
+        char tcrt[600], tkey[600];
+        snprintf(tcrt, sizeof(tcrt), "%s/server1.crt", NL_TEST_CERT_DIR);
+        snprintf(tkey, sizeof(tkey), "%s/server1.key", NL_TEST_CERT_DIR);
+        tcfg.cert_file = tcrt;
+        tcfg.key_file = tkey;
+        tcfg.tls_handshake_timeout_sec = 5;
+        expect_int("TLS 服务端启动", nl_mqtt_server_start(tsrv, &tcfg), 0);
+
+        pthread_t srvth;
+        int srv_started = (pthread_create(&srvth, NULL, mqtt_tls_server_run_thread, tsrv) == 0);
+        expect_true("TLS 服务端事件线程启动", srv_started);
+
+        nl_mqtt_client_t* tc = nl_mqtt_create();
+        expect_true("TLS 客户端创建", tc != NULL);
+        if (tc) {
+            nl_mqtt_set_protocol_version(tc, NL_MQTT_PROTOCOL_V3_1_1);
+            nl_mqtt_set_tls(tc, 1);
+            nl_mqtt_set_tls_insecure(tc, 1);   /* 自签证书场景不校验证书链 */
+            nl_mqtt_connect_opts_t tco;
+            memset(&tco, 0, sizeof(tco));
+            tco.client_id = "TLS1";
+            tco.keep_alive = 60;
+            tco.clean_session = 1;
+            int crc = nl_mqtt_connect(tc, "127.0.0.1", TEST_PORT18, &tco, on_connect_cb);
+            expect_int("TLS 客户端发起连接（阻塞握手由服务端线程推进）", crc, 0);
+            for (int i = 0; i < 300 && nl_mqtt_get_status(tc) != NL_MQTT_CONNECTED; i++) {
+                nl_mqtt_maintain(tc, 0);
+                nl_sleep_ms(5);
+            }
+            expect_int("TLS 客户端已连接", (long)nl_mqtt_get_status(tc), (long)NL_MQTT_CONNECTED);
+
+            nl_mqtt_sub_opts_t tso;
+            memset(&tso, 0, sizeof(tso));
+            tso.qos = 1;
+            expect_true("TLS 客户端订阅",
+                        nl_mqtt_subscribe(tc, "tls/t", &tso, on_message, NULL) >= 0);
+            for (int i = 0; i < 20; i++) { nl_mqtt_maintain(tc, 0); nl_sleep_ms(5); }
+
+            g_msg_count = 0;
+            g_msg_payload[0] = '\0';
+            expect_int("TLS 服务端发布 QoS1",
+                       nl_mqtt_server_publish(tsrv, "tls/t", "tls-hello", 9, 1, 0), 0);
+            for (int i = 0; i < 300 && g_msg_count < 1; i++) {
+                nl_mqtt_maintain(tc, 0);
+                nl_sleep_ms(5);
+            }
+            expect_true("TLS 客户端收到 QoS1 消息", g_msg_count >= 1);
+            expect_true("TLS 消息内容正确", strcmp(g_msg_payload, "tls-hello") == 0);
+
+            /* 大负载：验证非阻塞 TLS 出站缓冲 + POLLOUT 续发（128KB） */
+            size_t tbig_len = 128u * 1024u;
+            char* tbig = (char*)malloc(tbig_len);
+            expect_true("TLS 大负载分配", tbig != NULL);
+            if (tbig) {
+                memset(tbig, 'T', tbig_len);
+                tbig[0] = 'T'; tbig[1] = 'L'; tbig[2] = 'S';
+                g_msg_count = 0;
+                g_msg_payload[0] = '\0';
+                double t0 = mqtt_test_now_ms();
+                int prc = nl_mqtt_server_publish(tsrv, "tls/t", tbig, tbig_len, 0, 0);
+                double pub_ms = mqtt_test_now_ms() - t0;
+                expect_int("TLS 大负载发布返回 0", prc, 0);
+                expect_true("TLS 大负载发布不阻塞事件循环 (<1000ms)", pub_ms < 1000.0);
+                for (int i = 0; i < 600 && g_msg_count < 1; i++) {
+                    nl_mqtt_maintain(tc, 0);
+                    nl_sleep_ms(5);
+                }
+                expect_true("TLS 客户端收到大负载",
+                            g_msg_count >= 1 && strncmp(g_msg_payload, "TLS", 3) == 0);
+                free(tbig);
+            }
+            nl_mqtt_destroy(tc);
+        }
+        nl_mqtt_server_stop(tsrv);
+        if (srv_started) pthread_join(srvth, NULL);
+        nl_mqtt_server_destroy(tsrv);
+    }
+#endif
+
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
            g_total - g_fail, g_total, g_fail);
