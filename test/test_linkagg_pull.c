@@ -7,6 +7,11 @@
  *  2. 宿主不拉取时，超时重试一次后返回 503，并把端点标记为异常；
  *  3. 宿主再次拉取并响应后端点恢复健康。
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* usleep / setenv 在严格 c99 + glibc 下可见 */
+#endif
+#define _DEFAULT_SOURCE
+
 #include "netleaf_linkagg.h"
 #include "netleaf_ipc.h"
 
@@ -39,6 +44,24 @@ static int net_init(void) {
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? 0 : -1;
 #else
     return 0;
+#endif
+}
+
+static void test_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((useconds_t)ms * 1000u);
+#endif
+}
+
+/* 临时设置/清除连接上限环境变量（传 NULL 清除） */
+static void set_max_conns_env(const char* v) {
+#ifdef _WIN32
+    _putenv_s("NETLEAF_LINKAGG_MAX_CONNS", v ? v : "");
+#else
+    if (v) setenv("NETLEAF_LINKAGG_MAX_CONNS", v, 1);
+    else unsetenv("NETLEAF_LINKAGG_MAX_CONNS");
 #endif
 }
 
@@ -254,6 +277,58 @@ int main(void) {
     if (nl_lagg_get_backend_health(server, "node.a") != 1) {
         printf("FAIL: backend health not restored\n");
         failures++;
+    }
+
+    // ---- 4. 可选连接上限：达到上限后新连接快速 503，且请求不进入数据池 ----
+    {
+        nl_lagg_server_t* s2 = NULL;
+        int port2 = 18970;
+        for (int i = 0; i < 5 && !s2; i++) {
+            s2 = nl_lagg_create(port2 + i);
+            if (s2) {
+                if (nl_lagg_start(s2) == NL_LINKAGG_OK) { port2 = port2 + i; break; }
+                nl_lagg_destroy(s2);
+                s2 = NULL;
+            }
+        }
+        if (!s2) {
+            printf("FAIL: cap server start\n");
+            failures++;
+        } else {
+            (void)nl_lagg_add_ipc_backend(s2, "cap.a", 1);
+            set_max_conns_env("1");
+            test_sock_t a = connect_client(port2);
+            if (a == TEST_SOCK_INVALID) {
+                printf("FAIL: cap first connect\n");
+                failures++;
+            } else {
+                test_sleep_ms(200);   /* 等 accept 线程把连接计入 active_conns */
+                test_sock_t b = connect_client(port2);
+                if (b == TEST_SOCK_INVALID) {
+                    printf("FAIL: cap second connect\n");
+                    failures++;
+                } else {
+                    (void)send_request(b, "/overcap");
+                    /* 若上限失效，B 的请求会进入数据池，pull 能取到 */
+                    nl_lagg_request_t* leaked = nl_lagg_pull(s2, "cap.a", 300);
+                    if (leaked) {
+                        printf("FAIL: over-cap request entered pool\n");
+                        failures++;
+                        nl_lagg_request_respond(leaked, "HTTP/1.1 503 X\r\nConnection: close\r\n\r\n", 40);
+                    }
+                    char buf[512];
+                    read_all(b, buf, sizeof(buf));
+                    if (strstr(buf, "503") == NULL) {
+                        printf("FAIL: expected 503 over conn cap, got: %s\n", buf);
+                        failures++;
+                    }
+                    test_close(b);
+                }
+                test_close(a);
+            }
+            set_max_conns_env(NULL);
+            nl_lagg_destroy(s2);
+        }
     }
 
     nl_lagg_destroy(server);

@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3h（2026-12-27）
+
+### LinkAgg 前端连接可选上限（资源保护）
+
+- `src/linkagg/netleaf_linkagg_core.c` 的接入 accept 循环在完成客户端 socket 超时设置后检查环境变量 `NETLEAF_LINKAGG_MAX_CONNS`（正整数；未设置或 `<=0` 表示不限）：活跃连接数达到上限时直接回 `503 Service Unavailable` 并关闭连接，不触发 `on_connect`、不创建连接线程、请求不进入数据池。默认不限，保持原行为；为 LinkAgg 事件化之前的资源保护。
+- 测试：`LinkAggPullTest` 新增连接上限用例：上限=1 时先建立并保持一个连接，再发起第二个请求；断言第二个连接收到 503，且 `nl_lagg_pull` 取不到请求（未进入数据池）；全部通过。
+- 版本号：`3.1.2-12/27-3h`。
+
 ## v3.1.2-12/27-3g（2026-12-27）
 
 ### Web 引擎 TLS/H2C 隧道线程并发上限（可选资源保护）

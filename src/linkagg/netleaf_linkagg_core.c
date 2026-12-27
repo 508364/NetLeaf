@@ -985,6 +985,24 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_accept_entry) {
         nl_lagg_sock_t cs = (nl_lagg_sock_t)client;
         nl_lagg_set_timeouts(cs, NL_LAGG_RECV_TIMEOUT_MS, NL_LAGG_RECV_TIMEOUT_MS);
 
+        /* 可选连接上限（NETLEAF_LINKAGG_MAX_CONNS；未设置或 <=0 表示不限）：
+         * 活跃连接数达到上限时立即回 503 并关闭，避免每连接线程无限增长
+         * （事件化之前的资源保护；默认不限，保持原行为）。 */
+        {
+            const char* capv = getenv("NETLEAF_LINKAGG_MAX_CONNS");
+            int cap = (capv && capv[0]) ? atoi(capv) : 0;
+            if (cap > 0) {
+                NL_LAGG_MUTEX_LOCK(&server->mutex);
+                int over = (server->active_conns >= cap);
+                NL_LAGG_MUTEX_UNLOCK(&server->mutex);
+                if (over) {
+                    nl_lagg_send_status(cs, 503, "Service Unavailable");
+                    NL_LAGG_SOCK_CLOSE(cs);
+                    continue;
+                }
+            }
+        }
+
         if (server->on_connect) server->on_connect((int)cs, server->user_data);
 
         NL_LAGG_MUTEX_LOCK(&server->mutex);

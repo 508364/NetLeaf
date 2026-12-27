@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3h（2026-12-27）
+
+- **LinkAgg 连接上限**：`NETLEAF_LINKAGG_MAX_CONNS` 可选设置前端活跃连接上限，超限新连接直接 503、不创建连接线程/不进入数据池（默认不限）。
+- **验证**：`LinkAggPullTest` 新增上限用例（保持一个连接后第二个请求 503 且 pull 取不到）；glibc/musl `ctest` 19/19；Windows 语法检查通过。
+
 ### v3.1.2-12/27-3g（2026-12-27）
 
 - **Web 引擎隧道线程上限**：`NETLEAF_ENGINE_TLS_THREADS` 可选设置 TLS/H2C 隧道线程并发上限，超限新请求立即 503（CAS 预留名额，默认不限）；作为事件化前的资源保护。
@@ -567,6 +572,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3h | 2026-12-27 | LinkAgg 前端连接可选上限 NETLEAF_LINKAGG_MAX_CONNS（超限 503、不建线程/不入池）；LinkAggPullTest 新增上限用例 |
 | 3.1.2-12/27-3g | 2026-12-27 | Web 引擎 TLS/H2C 隧道线程可选并发上限（NETLEAF_ENGINE_TLS_THREADS，超限 503，CAS 预留）；TlsMigrationTest 断言 13→20 |
 | 3.1.2-12/27-3f | 2026-12-27 | WebSocket 升级握手支持分片请求（三平台循环拼接到 \r\n\r\n）；修复 TLS2 构建 WSS 升级失败；HttpsWsTest WSS 升级分两段写入验证 |
 | 3.1.2-12/27-3e | 2026-12-27 | MQTT 服务端 TLS 数据收发非阻塞化（握手后保持非阻塞、flush_out TLS 续发、同步注入 API 切回阻塞）；TLS2 本地补桩构建新增 MQTT over TLS 回环用例（断言 151→164） |
