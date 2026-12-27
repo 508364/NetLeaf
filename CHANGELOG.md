@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2c（2026-12-27）
+
+### MQTT 服务端 TLS 握手非阻塞化
+
+- `src/mqtt/netleaf_mqtt_server.c`：服务端 TLS 握手（`nl_mqtt_server_tls_accept`）由阻塞等待改为非阻塞推进：创建 tls2 上下文并 `nl_tls2_set_nonblocking(tls, 1)`，每步 `nl_tls2_handshake_ex(tls, sock, 0)`；返回 `NL_TLS2_WANT_READ/WANT_WRITE` 时记录客户端 `tls_handshaking/tls_want_write` 并返回“进行中”，`nl_mqtt_server_poll` 对握手中的连接按其读写关注监听，并在处理连接前推进握手；握手完成后恢复 `nl_tls2_set_nonblocking(tls, 0)`（TLS 收发保持原有阻塞会话语义，慢 TLS 客户端问题留待后续）。
+- 握手超时按 `tls_handshake_timeout_sec` 语义：>0 时记录截止时间并在事件循环中到期断开；<=0 表示不设超时（原实现把 0 传给阻塞握手，会在首个 WANT 立即判超时，与配置注释不符，本次一并修正）。
+- `nl_mqtt_server_handle_connection`（外部注入连接的一次性处理 API）内部改用新增的 `nl_mqtt_server_tls_wait_handshake` 同步等待握手完成，保持该 API 语义。
+- 同时修正 MQTT TLS 代码中旧的返回码名 `nl_tls2_OK` → `NL_TLS2_OK`（原 TLS 代码路径在启用 `BUILD_TLS` 时无法编译通过）。
+- 未实机运行验证：本机 `third-party/mbedtls`（2.x）缺少 `pkgconfig/JoinPaths.cmake`，`BUILD_TLS=ON` 配置失败，无法构建 tls2 与运行 TLS 用例；已启用 `-DNL_MQTT_SERVER_TLS_ENABLE` 对 Linux gcc 与 Windows mingw 做语法检查（无错误）。
+- 版本号：`3.1.2-12/27-2c`。
+
 ## v3.1.2-12/27-2b（2026-12-27）
 
 ### MQTT 服务端事件循环去阻塞（poll 等待不持锁 + 非阻塞写队列）

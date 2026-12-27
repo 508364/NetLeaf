@@ -219,6 +219,9 @@ typedef struct nl_mqtt_server_client {
     char*                     auth_method;              // 对端声明的认证方法(增强认证)
     int                       assigned_id;              // v5 由服务端分配的 client id
     void*                     tls_ctx;
+    int                       tls_handshaking;          // 1=TLS 握手进行中（非阻塞推进）
+    int                       tls_want_write;           // 1=握手需要可写事件；0=可读
+    long long                 tls_hs_deadline_ms;       // 握手截止（单调毫秒；0=不设超时）
     nl_mqtt_server_t*         server;
     char*                     recv_buf;   // TCP 粘包/半包重组缓冲区
     size_t                    recv_len;
@@ -1428,36 +1431,99 @@ static void nl_mqtt_server_emit(nl_mqtt_server_client_t* client,
     nl_mqtt_server_props_free(props);
 }
 
-// 为已接受的连接建立服务端 TLS(握手)。未启用 TLS 时返回 0。
-// 成功时把 TLS 上下文挂到 client->tls_ctx；失败返回 -1(调用方应断开该连接)。
+// 服务端 TLS 握手（非阻塞推进；事件循环与同步注入 API 共用）。
+//   返回 0=握手已完成（tls_ctx 可用）；
+//        1=握手进行中（事件循环应按 tls_want_write 监听该连接读/写事件后再次调用）；
+//       -1=失败（已释放半成品 TLS 上下文，调用方应断开该连接）。
+// 未启用 TLS 时返回 0（无 TLS 要建）。tls_handshake_timeout_sec<=0 表示不设超时，
+// >0 时由事件循环按 tls_hs_deadline_ms 判定超时（同步 API 自行等待超时）。
 static int nl_mqtt_server_tls_accept(nl_mqtt_server_t* srv,
                                      nl_mqtt_server_client_t* client) {
     if (!srv || !srv->tls_enabled) return 0;
 #ifdef NL_MQTT_SERVER_TLS_ENABLE
     if (!srv->tls_cert_file || !srv->tls_key_file) return -1;   // 缺少服务端证书/私钥
-    nl_tls2_ctx_t* tls = nl_tls2_create();
-    if (!tls) return -1;
-    nl_tls2_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.is_server   = 1;
-    cfg.cert_file   = srv->tls_cert_file;
-    cfg.key_file    = srv->tls_key_file;
-    cfg.ca_file     = srv->tls_ca_file;
-    cfg.client_auth = srv->tls_client_auth;
-    cfg.verify_peer = 0;
-    if (nl_tls2_configure(tls, &cfg) != nl_tls2_OK) { nl_tls2_destroy(tls); return -1; }
-    int timeout_ms = srv->tls_handshake_timeout_sec > 0
-                         ? srv->tls_handshake_timeout_sec * 1000
-                         : 0;
-    if (nl_tls2_handshake_ex(tls, (int)client->sock, timeout_ms) != nl_tls2_OK) {
-        nl_tls2_destroy(tls); return -1;
+    nl_tls2_ctx_t* tls = (nl_tls2_ctx_t*)client->tls_ctx;
+    if (!tls) {
+        tls = nl_tls2_create();
+        if (!tls) return -1;
+        nl_tls2_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.is_server   = 1;
+        cfg.cert_file   = srv->tls_cert_file;
+        cfg.key_file    = srv->tls_key_file;
+        cfg.ca_file     = srv->tls_ca_file;
+        cfg.client_auth = srv->tls_client_auth;
+        cfg.verify_peer = 0;
+        if (nl_tls2_configure(tls, &cfg) != NL_TLS2_OK) { nl_tls2_destroy(tls); return -1; }
+        if (nl_tls2_set_nonblocking(tls, 1) != NL_TLS2_OK) { nl_tls2_destroy(tls); return -1; }
+        client->tls_ctx = tls;
+        client->tls_handshaking = 1;
+        client->tls_want_write = 0;
+        client->tls_hs_deadline_ms = srv->tls_handshake_timeout_sec > 0
+            ? nl_now_ms() + (long long)srv->tls_handshake_timeout_sec * 1000 : 0;
     }
-    client->tls_ctx = tls;
-    return 0;
+    int r = nl_tls2_handshake_ex(tls, (int)client->sock, 0);
+    if (r == NL_TLS2_OK) {
+        /* 握手完成：恢复 tls2 阻塞会话语义（后续收发仍走原有路径） */
+        (void)nl_tls2_set_nonblocking(tls, 0);
+        client->tls_handshaking = 0;
+        client->tls_want_write = 0;
+        client->tls_hs_deadline_ms = 0;
+        return 0;
+    }
+    if (r == NL_TLS2_WANT_READ || r == NL_TLS2_WANT_WRITE) {
+        client->tls_handshaking = 1;
+        client->tls_want_write = (r == NL_TLS2_WANT_WRITE) ? 1 : 0;
+        return 1;
+    }
+    nl_tls2_destroy(tls);
+    client->tls_ctx = NULL;
+    client->tls_handshaking = 0;
+    client->tls_hs_deadline_ms = 0;
+    return -1;
 #else
     (void)client;
     return -1;   // 构建时未启用 TLS 支持
 #endif
+}
+
+// 同步等待 TLS 握手完成（供 nl_mqtt_server_handle_connection 这类"一次调用完成处理"
+// 的外部注入路径使用）。返回 0=完成，-1=失败/超时。
+static int nl_mqtt_server_tls_wait_handshake(nl_mqtt_server_t* srv,
+                                             nl_mqtt_server_client_t* client) {
+    for (;;) {
+        int r = nl_mqtt_server_tls_accept(srv, client);
+        if (r != 1) return r;
+        if (client->tls_hs_deadline_ms > 0 && nl_now_ms() >= client->tls_hs_deadline_ms)
+            return -1;
+        int fd = (int)client->sock;
+        int wr = client->tls_want_write;
+        if (fd < 0) return -1;
+#ifdef _WIN32
+        fd_set rf, wf;
+        FD_ZERO(&rf);
+        FD_ZERO(&wf);
+        if (wr) FD_SET((SOCKET)fd, &wf);
+        else FD_SET((SOCKET)fd, &rf);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 100 * 1000;   /* 100ms 轮询以便检查停止/超时 */
+        int pr = select(0, wr ? NULL : &rf, wr ? &wf : NULL, NULL, &tv);
+#else
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = wr ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 100);
+#endif
+        if (pr < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return -1;
+        }
+        if (pr == 0) continue;   /* 超时轮询：回到循环检查 deadline */
+    }
 }
 
 // 从客户端读取数据：启用 TLS 时走 TLS，否则走裸 socket。
@@ -3612,8 +3678,8 @@ int nl_mqtt_server_handle_connection(nl_mqtt_server_t* server, fd_t sock) {
     nl_mqtt_server_client_t* client = nl_mqtt_server_create_client(server, sock);
     if (!client) { rc = -5; goto done; }
 
-    // 启用 TLS 时先完成服务端握手
-    if (server->tls_enabled && nl_mqtt_server_tls_accept(server, client) != 0) {
+    // 启用 TLS 时先完成服务端握手（本 API 为一次调用完成处理的同步入口，内部等待握手）
+    if (server->tls_enabled && nl_mqtt_server_tls_wait_handshake(server, client) != 0) {
         nl_mqtt_server_disconnect_client_internal(server, client, 0);
         rc = -7;   // NL_MQTT_SERVER_ERR_TLS
         goto done;
@@ -4570,7 +4636,8 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
         ent[ei].fd = (int)c->sock;
         ent[ei].id = c->id;
         ent[ei].is_listen = 0;
-        ent[ei].want_write = (c->out_buf && c->out_off < c->out_len) ? 1 : 0;
+        ent[ei].want_write = ((c->out_buf && c->out_off < c->out_len) ||
+                              (c->tls_handshaking && c->tls_want_write)) ? 1 : 0;
         ent[ei].r = 0; ent[ei].w = 0;
         ei++;
     }
@@ -4676,9 +4743,10 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
                     nl_mqtt_server_client_t* nc = nl_mqtt_server_create_client(server, sock);
                     if (!nc) {
                         closesocket_close(sock);
-                    } else if (server->tls_enabled &&
-                               nl_mqtt_server_tls_accept(server, nc) != 0) {
-                        nl_mqtt_server_disconnect_client_internal(server, nc, 0);   // TLS 握手失败
+                    } else if (server->tls_enabled) {
+                        /* 非阻塞握手：失败才断开；进行中（1）保持连接，事件循环随后推进 */
+                        if (nl_mqtt_server_tls_accept(server, nc) < 0)
+                            nl_mqtt_server_disconnect_client_internal(server, nc, 0);
                     }
                 }
                 events++;
@@ -4698,6 +4766,25 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
                 r = ent_p[i].r; w = ent_p[i].w;
                 break;
             }
+        }
+        /* TLS 握手进行中的连接：先推进握手；未完成不处理 MQTT 报文（超时断开） */
+        if (c->tls_handshaking) {
+            int hs = nl_mqtt_server_tls_accept(server, c);
+            if (hs < 0) {
+                nl_mqtt_server_disconnect_client_internal(server, c, 0);
+                events++;
+                c = next;
+                continue;
+            }
+            if (hs == 1) {
+                if (c->tls_hs_deadline_ms > 0 && nl_now_ms() >= c->tls_hs_deadline_ms) {
+                    nl_mqtt_server_disconnect_client_internal(server, c, 0);
+                    events++;
+                }
+                c = next;
+                continue;
+            }
+            /* 握手刚完成：若本轮读就绪则继续走 handle_client；否则等下一轮事件 */
         }
         if (r) {
             nl_mqtt_server_handle_client(server, c);   // 注意：可能 free(c)

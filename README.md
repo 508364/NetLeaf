@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2c（2026-12-27）
+
+- **MQTT 服务端 TLS 握手非阻塞化**：`nl_mqtt_server_tls_accept` 改为非阻塞推进（WANT_READ/WANT_WRITE 挂起、事件循环按读写关注推进、完成后恢复阻塞会话），`handle_connection` 用同步等待兼容；修正 `tls_handshake_timeout_sec<=0` 语义与旧常量名 `nl_tls2_OK`→`NL_TLS2_OK`。
+- **验证**：glibc 与 musl `ctest` 19/19（非 TLS 构建）；TLS 分支 Linux/Windows 语法检查通过（本机 mbedtls 2.x 缺 `JoinPaths.cmake`，`BUILD_TLS=ON` 无法配置）。
+
 ### v3.1.2-12/27-2b（2026-12-27）
 
 - **MQTT 服务端事件循环去阻塞**：`nl_mqtt_server_poll` 的 poll/select 等待移出全局 API 锁（外部 publish/stop/disconnect 不再被等待阻塞，等待返回后按 (客户端 id, fd) 快照匹配）；裸 TCP 客户端改非阻塞，慢客户端数据进入每连接写队列（上限 4MB）并由 `POLLOUT` 续发。
@@ -487,6 +492,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2c | 2026-12-27 | MQTT 服务端 TLS 握手非阻塞化（WANT_READ/WANT_WRITE 挂起、事件循环推进、超时语义修正、handle_connection 同步兼容）；修正旧常量名 nl_tls2_OK；TLS 分支 Linux/Windows 语法检查通过（本机无法构建 tls2） |
 | 3.1.2-12/27-2b | 2026-12-27 | MQTT 服务端事件循环去阻塞：poll/select 等待移出全局锁（外部 publish/stop 不被阻塞），裸 TCP 客户端非阻塞 + 每连接写队列（4MB 上限 + POLLOUT 续发，慢客户端不阻塞事件循环）；新增并发/慢客户端用例（断言 133）；glibc/musl ctest 19/19 |
 | 3.1.2-12/26-2a | 2026-12-26 | 公共层限时建连（非阻塞 connect + poll）与 H2 桥接限时；macOS 引擎域名异步解析和非阻塞建连；Windows IOCP 引擎 DNS 解析线程 + ConnectEx CONNECT；修复多候选快速失败与解析直连时上游 fd 注册；`WebEngineTest` 154 项断言 |
 | 3.1.2-12/26-1f | 2026-12-26 | Linux 引擎域名异步解析：数字地址 `inet_pton` 快路径 + 每引擎解析线程（解析与非阻塞 connect 移出事件循环，结果经 wake_pipe 回投）；RESOLVING 阶段挂起槽位、5s 预算超时回 502、过期结果丢弃；`WebEngineTest` 154 项断言 |
