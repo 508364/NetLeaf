@@ -27,6 +27,10 @@
 #include <sys/time.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
 #endif
 
 /* netleaf_module.h 中的扩展查函数（避免公共头互相包含） */
@@ -1295,18 +1299,52 @@ int nl_px_connect_timeout(const char* host, int port, int timeout_sec) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICSERV;
     if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
+    /* 第134轮：非阻塞 connect + poll 限时（阻塞 connect 不受收发超时约束）。
+     * 各候选地址共享同一超时预算；成功后恢复阻塞并保留收发超时，调用方
+     * 后续读写语义不变。 */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t deadline = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000
+                     + (int64_t)timeout_sec * 1000;
     int fd = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        struct timeval tv;
-        tv.tv_sec = timeout_sec;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        int fl = fcntl(s, F_GETFL, 0);
+        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); continue; }
+        int ok = 0;
+        if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+            ok = 1;
+        } else if (errno == EINPROGRESS) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t left = deadline
+                         - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+            if (left > 0) {
+                struct pollfd pfd;
+                pfd.fd = s;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int pr;
+                do { pr = poll(&pfd, 1, (int)left); } while (pr < 0 && errno == EINTR);
+                if (pr > 0) {
+                    int err = 0;
+                    socklen_t el = sizeof(err);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
+                        ok = 1;
+                }
+            }
+        }
+        if (ok) {
+            fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
+            struct timeval tv;
+            tv.tv_sec = timeout_sec;
+            tv.tv_usec = 0;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            fd = s;
+            break;
+        }
+        close(s);
     }
     freeaddrinfo(res);
     return fd;
