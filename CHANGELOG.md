@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2f（2026-12-27）
+
+### MQTT 服务端周期落盘后台化（事件循环不写文件）
+
+- `nl_mqtt_server_start` 为启用落盘且 `session_save_interval_sec > 0` 的服务端创建后台落盘线程（POSIX pthread 256KB 栈 / Windows `CreateThread`，20ms 轮询请求标志）：到间隔时 `nl_mqtt_server_poll` 只原子置 `save_requested` 并刷新 `last_save_ms`，不再在事件循环线程调用 `nl_mqtt_server_save_sessions`；后台线程以 `trylock` 获取 API 锁后执行落盘（拿不到锁则保留请求下轮重试，避免与事件循环/回调内 stop 互等）。线程创建失败仅 WARN 并回退原有同步落盘。
+- `nl_mqtt_server_stop` 在加锁前先置停止标志并 join 落盘线程（线程只做 trylock，不会与持锁调用方死锁），随后照常断开客户端/compact/释放存储锁；`nl_mqtt_server_destroy` 兜底停止可能残留的落盘线程。显式 `nl_mqtt_server_save_sessions` 仍同步执行。
+- 回归测试：`MqttServerLoopbackTest` 新增“服务端周期落盘”用例（6 项断言）：不调用 stop、驱动事件循环约 1.5 秒后落盘文件已由后台线程写出，随后 stop 返回 0 且等待线程退出耗时 <3s；断言总数 145→**151**，全部通过。
+- 版本号：`3.1.2-12/27-2f`。
+
 ## v3.1.2-12/27-2e（2026-12-27）
 
 ### MQTT 客户端 wrapper 限时非阻塞连接与收发处理

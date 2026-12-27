@@ -2,6 +2,7 @@
 #ifndef FD_SETSIZE
 #define FD_SETSIZE 4096       /* 提高 select() 并发上限(默认 POSIX 1024 / Windows 64) */
 #endif
+#include "netleaf.h"                 /* nl_log/NL_LOG_WARN（落盘线程启动失败告警） */
 #include "netleaf_mqtt_server.h"
 #include "netleaf_mqtt.h"
 #include "netleaf_mqtt_lang.h"
@@ -29,6 +30,7 @@
     #include <signal.h>
     #include <sys/file.h>
     #include <sys/select.h>
+    #include <unistd.h>
     #include <pthread.h>
 #endif
 
@@ -73,6 +75,15 @@ static void nl_mqtt_mutex_init_recursive(nl_mqtt_mutex_t* m) {
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(m, &attr);
     pthread_mutexattr_destroy(&attr);
+#endif
+}
+
+// 尝试获取 API 锁（不阻塞；后台落盘线程用，避免与持锁的调用方/事件回调互等）
+static int nl_mqtt_mutex_trylock(nl_mqtt_mutex_t* m) {
+#ifdef _WIN32
+    return TryEnterCriticalSection(m) ? 0 : 1;
+#else
+    return pthread_mutex_trylock(m) == 0 ? 0 : 1;
 #endif
 }
 
@@ -297,6 +308,15 @@ struct nl_mqtt_server {
     // API 级递归锁：串行化并发调用(事件回调内可安全再入服务端 API)
     nl_mqtt_mutex_t           api_mutex;
     int                       api_mutex_inited;
+    // 周期落盘后台线程：事件循环只置请求标志，文件写不占用事件循环等待窗口
+    #ifdef _WIN32
+    HANDLE                    save_thread;
+    #else
+    pthread_t                 save_thread;
+    #endif
+    int                       save_thread_started;
+    volatile int              save_stop;
+    volatile int              save_requested;
     // 延迟遗嘱队列(v5 Will Delay Interval)
     nl_mqtt_will_pending_t*   pending_wills;
     // 增量落盘状态：脏标记由各变更点设置，落盘时仅追加变更块
@@ -1041,6 +1061,9 @@ static int nl_mqtt_server_broadcast(nl_mqtt_server_t* srv,
 // 未配置 session_store_path 时返回 NL_MQTT_SERVER_ERR_NOT_RUNNING。
 int nl_mqtt_server_save_sessions(nl_mqtt_server_t* server);
 int nl_mqtt_server_load_sessions(nl_mqtt_server_t* server);
+// 周期落盘后台线程（提交请求/停止并等待退出）
+static int  nl_mqtt_server_save_thread_start(nl_mqtt_server_t* srv);
+static void nl_mqtt_server_save_thread_stop(nl_mqtt_server_t* srv);
 // 进程间独占文件锁：start 期间获取、stop/destroy 释放(定义见文件末尾)。
 static int  nl_mqtt_server_store_lock(nl_mqtt_server_t* server);
 static void nl_mqtt_server_store_unlock(nl_mqtt_server_t* server);
@@ -3372,6 +3395,9 @@ nl_mqtt_server_t* nl_mqtt_server_create(void) {
 void nl_mqtt_server_destroy(nl_mqtt_server_t* server) {
     if (!server) return;
 
+    // 兜底：若落盘线程仍存活（异常路径未走 stop），先停线程
+    if (server->save_thread_started) nl_mqtt_server_save_thread_stop(server);
+
     // Stop server if running
     if (server->running) {
         nl_mqtt_server_stop(server);
@@ -3582,12 +3608,22 @@ int nl_mqtt_server_start(nl_mqtt_server_t* server,
         server->event_callback(&event, server->event_user_data);
     }
 
+    /* 周期落盘后台线程（失败仅告警：回退到事件循环内同步落盘） */
+    if (server->session_store_path && server->session_save_interval_sec > 0) {
+        if (nl_mqtt_server_save_thread_start(server) != 0) {
+            nl_log(NL_LOG_WARN,
+                   "MQTT server: periodic session save thread unavailable; falling back to synchronous save");
+        }
+    }
+
     NL_SRV_UNLOCK(server);
     return 0;
 }
 
 int nl_mqtt_server_stop(nl_mqtt_server_t* server) {
     if (!server || !server->running) return -9;
+    /* 先停周期落盘线程并等其退出（它只做 trylock，不会与本线程持锁互等） */
+    nl_mqtt_server_save_thread_stop(server);
     NL_SRV_LOCK(server);
 
     // Disconnect all clients
@@ -4457,6 +4493,79 @@ int nl_mqtt_server_save_sessions(nl_mqtt_server_t* server) {
     return result;
 }
 
+/* ============================================================
+ * 周期落盘后台线程
+ *
+ * 事件循环只在到达间隔时置 save_requested（不在事件循环线程写文件）；
+ * 后台线程每 20ms 检查请求，以 trylock 获取 API 锁后调用 save_sessions
+ * （不阻塞等待锁：锁被占用时保留请求下轮重试，避免与事件回调内 stop
+ * 或持锁调用方互等）。stop/destroy 前置 save_stop 并 join。
+ * ============================================================ */
+#ifdef _WIN32
+static DWORD WINAPI nl_mqtt_save_thread_main(LPVOID arg) {
+#else
+static void* nl_mqtt_save_thread_main(void* arg) {
+#endif
+    nl_mqtt_server_t* srv = (nl_mqtt_server_t*)arg;
+    for (;;) {
+        if (__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE)) break;
+        if (__atomic_exchange_n(&srv->save_requested, 0, __ATOMIC_ACQ_REL)) {
+            if (srv->api_mutex_inited && nl_mqtt_mutex_trylock(&srv->api_mutex) == 0) {
+                if (srv->running && !__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE))
+                    (void)nl_mqtt_server_save_sessions(srv);
+                NL_MQTT_MUTEX_UNLOCK(&srv->api_mutex);
+            } else {
+                /* API 锁被占用（事件循环处理中/回调内 stop）：保留请求下一轮重试 */
+                __atomic_store_n(&srv->save_requested, 1, __ATOMIC_RELEASE);
+            }
+        }
+#ifdef _WIN32
+        Sleep(20);
+#else
+        usleep(20 * 1000);
+#endif
+    }
+    return 0;
+}
+
+static int nl_mqtt_server_save_thread_start(nl_mqtt_server_t* srv) {
+    if (!srv || srv->save_thread_started) return 0;
+    __atomic_store_n(&srv->save_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&srv->save_requested, 0, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    srv->save_thread = CreateThread(NULL, 256 * 1024, nl_mqtt_save_thread_main, srv, 0, NULL);
+    if (!srv->save_thread) return -1;
+#else
+    pthread_attr_t attr;
+    int rc = -1;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, 256 * 1024);
+        rc = pthread_create(&srv->save_thread, &attr, nl_mqtt_save_thread_main, srv);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) return -1;
+#endif
+    srv->save_thread_started = 1;
+    return 0;
+}
+
+static void nl_mqtt_server_save_thread_stop(nl_mqtt_server_t* srv) {
+    if (!srv || !srv->save_thread_started) return;
+    __atomic_store_n(&srv->save_stop, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    if (srv->save_thread) {
+        WaitForSingleObject(srv->save_thread, INFINITE);
+        CloseHandle(srv->save_thread);
+        srv->save_thread = NULL;
+    }
+#else
+    pthread_join(srv->save_thread, NULL);
+#endif
+    srv->save_thread_started = 0;
+    __atomic_store_n(&srv->save_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&srv->save_requested, 0, __ATOMIC_RELEASE);
+}
+
 int nl_mqtt_server_load_sessions(nl_mqtt_server_t* server) {
     if (!server) return -1;
     if (!server->session_store_path || !*server->session_store_path)
@@ -4822,12 +4931,18 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     // 5) 清理超时未收到 PUBREL 的入站 QoS2 记录 + 超期离线会话 + 过期保留消息
     nl_mqtt_server_prune_sessions(server, time(NULL), now_ms);
 
-    // 6) 周期性增量落盘(仅在配置了落盘路径时)
+    // 6) 周期性增量落盘(仅在配置了落盘路径时)：有后台线程时只置请求，写文件移出事件循环
     if (server->session_store_path &&
         server->session_save_interval_sec > 0 &&
         now_ms - server->last_save_ms >=
             (long long)server->session_save_interval_sec * 1000) {
-        nl_mqtt_server_save_sessions(server);
+        if (server->save_thread_started) {
+            /* 已在请求中则不再刷新时间戳；由后台线程完成落盘并更新时间戳 */
+            if (!__atomic_exchange_n(&server->save_requested, 1, __ATOMIC_ACQ_REL))
+                server->last_save_ms = now_ms;
+        } else {
+            (void)nl_mqtt_server_save_sessions(server);   /* 回退：事件循环内同步落盘 */
+        }
     }
 
     result = events;

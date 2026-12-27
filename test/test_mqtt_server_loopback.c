@@ -78,6 +78,7 @@ static double mqtt_test_now_ms(void) {
 #define TEST_PORT14 18844  /* 并发：poll 等待不持锁（外部 publish/stop 不被阻塞） */
 #define TEST_PORT15 18845  /* 慢客户端写队列：不读数据的客户端不阻塞事件循环 */
 #define TEST_PORT16 18846  /* MQTT 客户端 wrapper：域名/限时非阻塞连接 */
+#define TEST_PORT17 18847  /* 服务端周期落盘后台线程（不阻塞事件循环） */
 
 #ifdef _WIN32
     #define RAW_CLOSE closesocket
@@ -1667,6 +1668,58 @@ int main(void) {
 
         nl_mqtt_server_stop(srv16);
         nl_mqtt_server_destroy(srv16);
+    }
+
+    /* 17) 服务端周期落盘后台线程：不 stop 也能在间隔后由后台线程完成落盘 */
+    {
+        printf("\n[用例] 服务端周期落盘：后台线程写文件（事件循环不写盘）\n");
+        const char* store = "nl_session_store_async_test.bin";
+        remove_store_files(store);
+
+        nl_mqtt_server_t* srv17 = nl_mqtt_server_create();
+        nl_mqtt_server_config_t cfg17;
+        memset(&cfg17, 0, sizeof(cfg17));
+        cfg17.port = TEST_PORT17;
+        cfg17.max_clients = 8;
+        cfg17.session_store_path = store;
+        cfg17.session_save_interval_sec = 1;
+        expect_int("周期落盘服务端启动", nl_mqtt_server_start(srv17, &cfg17), 0);
+
+        unsigned char cbuf[256];
+        unsigned char acc[1024];
+        size_t acc_len = 0;
+        int pubs = 0, dups = 0, present = -1;
+        rsock_t rs = raw_connect("127.0.0.1", TEST_PORT17);
+        expect_true("周期落盘客户端 TCP 连接", rs >= 0);
+        if (rs >= 0) {
+            send(rs, (char*)cbuf, raw_build_connect(cbuf, "ASYNC1", 0), 0);
+            expect_true("周期落盘 CONNACK 可解析",
+                        raw_wait_connack(srv17, rs, acc, &acc_len, 300, &present));
+            acc_len = 0;
+            send(rs, (char*)cbuf, raw_build_subscribe(cbuf, "as/t", 0, 1), 0);
+            raw_pump(srv17, rs, acc, &acc_len, 200, &pubs, &dups);
+            RAW_CLOSE(rs);
+        }
+        pump(srv17, NULL, 30);   /* 服务端感知断开，保留持久会话(脏标记) */
+
+        /* 驱动事件循环约 1.5 秒触发周期落盘；不调用 stop */
+        pump(srv17, NULL, 500);
+
+        long fsz = -1;
+        FILE* fp = fopen(store, "rb");
+        if (fp) {
+            if (fseek(fp, 0, SEEK_END) == 0) fsz = ftell(fp);
+            fclose(fp);
+        }
+        expect_true("周期落盘由后台线程写出文件（未 stop）", fsz > 0);
+
+        double t0 = mqtt_test_now_ms();
+        int stc = nl_mqtt_server_stop(srv17);
+        double sms = mqtt_test_now_ms() - t0;
+        expect_int("周期落盘服务端停止返回 0", stc, 0);
+        expect_true("停止等待落盘线程退出不长时间阻塞 (<3s)", sms < 3000.0);
+        nl_mqtt_server_destroy(srv17);
+        remove_store_files(store);
     }
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
