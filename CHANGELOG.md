@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2e（2026-12-27）
+
+### MQTT 客户端 wrapper 限时非阻塞连接与收发处理
+
+- `nl_mqtt_connect`（`src/mqtt/netleaf_mqtt.c`）改用新增的 `nl_mqtt_client_dial` 限时（5 秒）非阻塞连接：`getaddrinfo` 支持域名与 IPv4/IPv6（修复原 `inet_addr` 仅支持 IPv4 字面量），多候选地址按剩余预算依次尝试，`connect` 后以 `select` 可写与 `SO_ERROR` 判定结果；成功返回的 socket 保持非阻塞态。连接失败仍在调用返回前确定（返回 -1），API 语义不变。
+- 收发去阻塞：`nl_mqtt_send_output` 把非阻塞 `EAGAIN` 视为“待下次 maintain 重试”（返回 0，不再报错）；`nl_mqtt_handle_incoming` 的 EAGAIN 判断改为跨平台宏（POSIX errno / Windows `WSAGetLastError`）；TLS 握手期间临时恢复阻塞、握手完成后切回非阻塞（TLS 分支未在本机构建）。
+- 回归测试：`MqttServerLoopbackTest` 新增“客户端连接”用例（12 项断言）：`localhost` 域名连接（优先解析到 `::1` 时回退 IPv4）成功、已关闭端口快速失败（<1s）、不可达地址限时返回（<7s）；断言总数 133→**145**，全部通过。
+- 版本号：`3.1.2-12/27-2e`。
+
 ## v3.1.2-12/27-2d（2026-12-27）
 
 ### Web 引擎迁移队列无锁化（nl_mpmc_ring 批次环）

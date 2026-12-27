@@ -51,6 +51,17 @@ static void* poll_wait_thread(void* p) {
 }
 #endif
 
+/* 跨平台毫秒时钟（客户端连接限时断言用） */
+static double mqtt_test_now_ms(void) {
+#ifdef _WIN32
+    return (double)GetTickCount64();
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+#endif
+}
+
 #define TEST_PORT 18831
 #define TEST_PORT2 18832   /* 会话持久化(内存) */
 #define TEST_PORT3 18833   /* 出站 QoS 超时重传 */
@@ -66,6 +77,7 @@ static void* poll_wait_thread(void* p) {
 #define TEST_PORT13 18843  /* MQTT 5.0 增补(能力/共享/NoLocal/原因码/QoS3/AUTH) */
 #define TEST_PORT14 18844  /* 并发：poll 等待不持锁（外部 publish/stop 不被阻塞） */
 #define TEST_PORT15 18845  /* 慢客户端写队列：不读数据的客户端不阻塞事件循环 */
+#define TEST_PORT16 18846  /* MQTT 客户端 wrapper：域名/限时非阻塞连接 */
 
 #ifdef _WIN32
     #define RAW_CLOSE closesocket
@@ -1563,6 +1575,98 @@ int main(void) {
         pump(srv13, NULL, 20);
         nl_mqtt_server_stop(srv13);
         nl_mqtt_server_destroy(srv13);
+    }
+
+    /* 16) MQTT 客户端 wrapper：限时非阻塞连接（域名解析 / 拒绝快速失败 / 不可达限时） */
+    {
+        printf("\n[用例] 客户端连接：域名解析与限时非阻塞连接\n");
+        nl_mqtt_server_t* srv16 = nl_mqtt_server_create();
+        nl_mqtt_server_config_t cfg16;
+        memset(&cfg16, 0, sizeof(cfg16));
+        cfg16.port = TEST_PORT16;
+        cfg16.max_clients = 8;
+        expect_int("客户端连接测试服务端启动", nl_mqtt_server_start(srv16, &cfg16), 0);
+
+        /* 域名连接：localhost（可能优先解析 ::1，服务端仅监听 IPv4，需回退到 127.0.0.1） */
+        nl_mqtt_client_t* hc = nl_mqtt_create();
+        expect_true("域名连接客户端创建", hc != NULL);
+        if (hc) {
+            nl_mqtt_set_protocol_version(hc, NL_MQTT_PROTOCOL_V3_1_1);
+            nl_mqtt_connect_opts_t co;
+            memset(&co, 0, sizeof(co));
+            co.client_id = "HOST1";
+            co.keep_alive = 60;
+            co.clean_session = 1;
+            double t0 = mqtt_test_now_ms();
+            int rc = nl_mqtt_connect(hc, "localhost", TEST_PORT16, &co, on_connect_cb);
+            double dms = mqtt_test_now_ms() - t0;
+            expect_int("域名连接发起返回 0", rc, 0);
+            expect_true("域名连接建立耗时合理 (<3s)", dms < 3000.0);
+            pump_until_connected(srv16, hc, 200);
+            expect_int("域名连接客户端已连接", (long)nl_mqtt_get_status(hc), (long)NL_MQTT_CONNECTED);
+            nl_mqtt_destroy(hc);
+        }
+
+        /* 已关闭端口：拒绝连接快速失败（<1s） */
+        int dead_port = 0;
+        int dl = socket(AF_INET, SOCK_STREAM, 0);
+        if (dl >= 0) {
+            struct sockaddr_in da;
+            memset(&da, 0, sizeof(da));
+            da.sin_family = AF_INET;
+            da.sin_port = 0;
+            da.sin_addr.s_addr = inet_addr("127.0.0.1");
+            if (bind(dl, (struct sockaddr*)&da, sizeof(da)) == 0) {
+#ifdef _WIN32
+                int dlen = (int)sizeof(da);
+#else
+                socklen_t dlen = (socklen_t)sizeof(da);
+#endif
+                getsockname(dl, (struct sockaddr*)&da, &dlen);
+                dead_port = (int)ntohs(da.sin_port);
+            }
+            RAW_CLOSE(dl);
+        }
+        expect_true("取得已关闭测试端口", dead_port > 0);
+        if (dead_port > 0) {
+            nl_mqtt_client_t* dc = nl_mqtt_create();
+            expect_true("拒绝连接客户端创建", dc != NULL);
+            if (dc) {
+                nl_mqtt_connect_opts_t co;
+                memset(&co, 0, sizeof(co));
+                co.client_id = "DEAD1";
+                co.keep_alive = 60;
+                co.clean_session = 1;
+                double t0 = mqtt_test_now_ms();
+                int rc = nl_mqtt_connect(dc, "127.0.0.1", (uint16_t)dead_port, &co, on_connect_cb);
+                double dms = mqtt_test_now_ms() - t0;
+                expect_true("关闭端口连接返回失败", rc < 0);
+                expect_true("关闭端口快速失败 (<1s)", dms < 1000.0);
+                nl_mqtt_destroy(dc);
+            }
+        }
+
+        /* 不可达地址：限时 5 秒内返回失败（原阻塞 connect 可能挂很久） */
+        {
+            nl_mqtt_client_t* uc = nl_mqtt_create();
+            expect_true("不可达地址客户端创建", uc != NULL);
+            if (uc) {
+                nl_mqtt_connect_opts_t co;
+                memset(&co, 0, sizeof(co));
+                co.client_id = "UNREACH1";
+                co.keep_alive = 60;
+                co.clean_session = 1;
+                double t0 = mqtt_test_now_ms();
+                int rc = nl_mqtt_connect(uc, "192.0.2.1", 18883, &co, on_connect_cb);
+                double dms = mqtt_test_now_ms() - t0;
+                expect_true("不可达地址连接返回失败", rc < 0);
+                expect_true("不可达地址限时返回 (<7s)", dms < 7000.0);
+                nl_mqtt_destroy(uc);
+            }
+        }
+
+        nl_mqtt_server_stop(srv16);
+        nl_mqtt_server_destroy(srv16);
     }
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",

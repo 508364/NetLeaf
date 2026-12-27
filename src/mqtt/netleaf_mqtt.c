@@ -31,6 +31,8 @@
     #include <sys/time.h>
     #include <netinet/in.h>
     #include <arpa/inet.h>
+    #include <netdb.h>
+    #include <fcntl.h>
     #include <unistd.h>
     #include <errno.h>
     #define closesocket_close close
@@ -1175,6 +1177,97 @@ void nl_mqtt_destroy(nl_mqtt_client_t* client) {
 // Public API: Connection
 // ============================================================
 
+/* ============================================================
+ * 非阻塞连接/收发辅助（客户端 wrapper 去阻塞）
+ * ============================================================ */
+#ifdef _WIN32
+static void nl_mqtt_client_set_nonblocking(int sock, int on) {
+    u_long v = on ? 1 : 0;
+    ioctlsocket((SOCKET)sock, FIONBIO, &v);
+}
+static int nl_mqtt_client_wouldblock(void) {
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+}
+#define NL_MQTT_NOW_MS() ((long long)GetTickCount64())
+#else
+static void nl_mqtt_client_set_nonblocking(int sock, int on) {
+    int fl = fcntl(sock, F_GETFL, 0);
+    if (fl < 0) return;
+    if (on) fl |= O_NONBLOCK;
+    else    fl &= ~O_NONBLOCK;
+    (void)fcntl(sock, F_SETFL, fl);
+}
+static int nl_mqtt_client_wouldblock(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+static long long nl_mqtt_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + (long long)(ts.tv_nsec / 1000000);
+}
+#define NL_MQTT_NOW_MS() nl_mqtt_now_ms()
+#endif
+
+/* 限时非阻塞连接（支持域名与 IPv4/IPv6，多个候选地址按剩余预算依次尝试）。
+ * 成功返回已连接的 socket（非阻塞态）；失败返回 -1。 */
+static int nl_mqtt_client_dial(const char* host, uint16_t port, int timeout_ms) {
+    if (!host || !host[0] || port == 0) return -1;
+    if (timeout_ms <= 0) timeout_ms = 5000;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%u", (unsigned)port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) return -1;
+
+    long long deadline = NL_MQTT_NOW_MS() + (long long)timeout_ms;
+    int out = -1;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        long long left = deadline - NL_MQTT_NOW_MS();
+        if (left <= 0) break;
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        nl_mqtt_client_set_nonblocking(s, 1);
+        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        int ok = 0;
+        if (rc == 0) {
+            ok = 1;
+        } else if (nl_mqtt_client_wouldblock() || errno == EINPROGRESS) {
+            fd_set wf;
+            FD_ZERO(&wf);
+#ifdef _WIN32
+            FD_SET((SOCKET)s, &wf);
+#else
+            FD_SET(s, &wf);
+#endif
+            struct timeval tv;
+            tv.tv_sec = (long)(left / 1000);
+            tv.tv_usec = (long)((left % 1000) * 1000);
+#ifdef _WIN32
+            int pr = select(0, NULL, &wf, NULL, &tv);
+#else
+            int pr = select(s + 1, NULL, &wf, NULL, &tv);
+#endif
+            if (pr > 0) {
+                int err = 0;
+#ifdef _WIN32
+                int el = sizeof(err);
+#else
+                socklen_t el = sizeof(err);
+#endif
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &el) == 0 && err == 0)
+                    ok = 1;
+            }
+        }
+        if (ok) { out = s; break; }
+        closesocket_close(s);
+    }
+    freeaddrinfo(res);
+    return out;
+}
+
 int nl_mqtt_connect(nl_mqtt_client_t* client,
                      const char* host, uint16_t port,
                      const nl_mqtt_connect_opts_t* opts,
@@ -1217,26 +1310,13 @@ int nl_mqtt_connect(nl_mqtt_client_t* client,
         client->clean_session = opts->clean_session;
     }
 
-    // Create socket
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    // Create socket + 限时非阻塞连接（支持域名与 IPv4/IPv6；原实现仅 IPv4 字面量且阻塞连接）
+    int sock = nl_mqtt_client_dial(host, port, 5000);
     if (sock < 0) {
         client->status = NL_MQTT_DISCONNECTED;
         return -1;
     }
     client->sock = sock;
-
-    // Connect
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = inet_addr(host);
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        closesocket_close(sock);
-        client->sock = -1;
-        client->status = NL_MQTT_DISCONNECTED;
-        return -1;
-    }
 
 #ifdef NL_MQTT_TLS_ENABLE
     if (client->tls_enabled && client->tls_ctx) {
@@ -1251,7 +1331,10 @@ int nl_mqtt_connect(nl_mqtt_client_t* client,
         int tls_timeout_ms = (client->keep_alive > 0)
             ? (int)client->keep_alive * 1000 : 30000;
         if (tls_timeout_ms < 30000) tls_timeout_ms = 30000;
+        /* TLS 握手使用 mbedtls 阻塞会话：握手期间临时恢复阻塞态，完成后切回非阻塞 */
+        nl_mqtt_client_set_nonblocking(sock, 0);
         int ret = nl_mqtt_tls_handshake_ex(client->tls_ctx, sock, tls_timeout_ms);
+        nl_mqtt_client_set_nonblocking(sock, 1);
         if (ret != NL_MQTT_TLS_OK) {
             closesocket_close(sock);
             client->sock = -1;
@@ -1507,7 +1590,12 @@ static int nl_mqtt_send_output(nl_mqtt_client_t* client) {
     {
         sent = send(client->sock, client->out_buf, client->out_buf_len, 0);
     }
-    if (sent <= 0) return -1;
+    if (sent < 0) {
+        /* 非阻塞 EAGAIN：余量保留，等下一次 maintain 重试 */
+        if (nl_mqtt_client_wouldblock()) return 0;
+        return -1;
+    }
+    if (sent == 0) return -1;
     // Shift remaining data
     if ((size_t)sent < client->out_buf_len) {
         memmove(client->out_buf, client->out_buf + sent, client->out_buf_len - sent);
@@ -1538,7 +1626,7 @@ int nl_mqtt_handle_incoming(nl_mqtt_client_t* client) {
         }
         memcpy(client->recv_buf + client->recv_len, tmp, (size_t)n);
         client->recv_len += (size_t)n;
-    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    } else if (n < 0 && !nl_mqtt_client_wouldblock()) {
         client->status = NL_MQTT_DISCONNECTED;
         return -1;
     }
