@@ -725,6 +725,8 @@ int nl_tls2_recv(nl_tls2_ctx_t* ctx, void* buf, size_t len) {
         if (r >= 0) return r;
         if (r == MBEDTLS_ERR_SSL_WANT_READ)  return NL_TLS2_WANT_READ;
         if (r == MBEDTLS_ERR_SSL_WANT_WRITE) return NL_TLS2_WANT_WRITE;
+        /* close_notify：对端正常关闭，按 EOF(0) 返回而非读错误 */
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         return NL_TLS2_READ;
     }
     int ret;
@@ -737,6 +739,7 @@ int nl_tls2_recv(nl_tls2_ctx_t* ctx, void* buf, size_t len) {
                 return NL_TLS2_TIMEOUT;
             continue;
         }
+        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         if (ret == MBEDTLS_ERR_SSL_CONN_EOF) return NL_TLS2_READ;
         return NL_TLS2_READ;
     } while (1);

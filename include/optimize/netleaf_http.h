@@ -343,7 +343,10 @@ NL_API void nlh_resp_file(nl_http_response_t* resp, const char* path, size_t siz
  * @return 句柄；NULL = 失败
  * 连接成功后设置读写超时（默认 30 秒，可用环境变量
  * NETLEAF_HTTP_CLIENT_TIMEOUT_MS 以毫秒覆盖）；nlh_client_request 在未读到
- * 任何响应字节（对端关闭/读超时）时返回负值，不再返回 200。
+ * 任何响应字节（对端关闭/读超时）时返回负值，不再返回 200；请求读取中发生
+ * 读错误/超时（即使已收到部分字节）同样返回负值。nlh_client_request 另有请求
+ * 总时限（默认 60 秒，可用 NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS 以毫秒覆盖，
+ * <=0 表示不限制总时长）。
  */
 NL_API nl_http_client_t* nlh_client_connect(const char* host, int port,
                                             const nl_http_tls_client_cfg_t* cfg);

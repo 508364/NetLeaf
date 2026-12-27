@@ -42,6 +42,7 @@ struct nl_http_client {
     NL_HTTPS_SOCK sock;
     NL_HTTPS_TLS_CTX* tls_ctx;
     char* hostname;
+    int io_timeout_ms;   /* 连接时确定的单次读写超时（毫秒），请求总时限按此切片 */
 };
 
 /* 客户端发送：TLS 时循环加密发送（mbedTLS 单次约 16KB 上限），
@@ -167,6 +168,7 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
     client->sock      = sock;
     client->tls_ctx   = tls_ctx;
     client->hostname  = NL_HTTPS_STRDUP(host);
+    client->io_timeout_ms = io_timeout_ms;
     if (!client->hostname) {
         if (tls_ctx) NL_HTTPS_TLS_destroy(tls_ctx);
         NL_HTTPS_CLOSOBJ(sock);
@@ -229,19 +231,42 @@ int nl_http_client_request(nl_http_client_t* client,
     }
 
     if (out_buf && out_buf_size > 0) {
+        /* 请求总时限（毫秒）：默认 60 秒；NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS 覆盖，
+         * 值 <=0 表示不限制总时长（此时仅受单次读写超时约束）。每轮 recv 前把
+         * socket 超时切成 min(剩余预算, 单次读写超时)，防止慢速滴流无限拖长请求。 */
+        int total_timeout_ms = 60000;
+        const char* total_env = getenv("NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS");
+        if (total_env && total_env[0]) {
+            int v = atoi(total_env);
+            total_timeout_ms = (v > 0) ? v : 0;
+        }
+        long long deadline = total_timeout_ms > 0
+                                 ? NL_HTTPS_NOW_MS() + total_timeout_ms : 0;
+
         size_t total = 0;
-        int first_rc = 0;
+        int read_err = 0;
         while (total < out_buf_size - 1) {
+            if (deadline > 0) {
+                long long remain = deadline - NL_HTTPS_NOW_MS();
+                if (remain <= 0) { read_err = 1; break; }
+                int slice = client->io_timeout_ms;
+                if (slice <= 0 || remain < (long long)slice) slice = (int)remain;
+                (void)NLH_HTTPS_SET_IO_TIMEOUT(client->sock, slice);
+            }
             int n = nlh_client_recv(client, out_buf + total,
                                     out_buf_size - 1 - total);
-            if (total == 0) first_rc = n;
-            if (n <= 0) break;
+            if (n < 0) { read_err = 1; break; }
+            if (n == 0) break;
             total += (size_t)n;
         }
         out_buf[total] = '\0';
         if (out_body_len) *out_body_len = total;
-        if (total == 0 && first_rc <= 0) {
-            /* 未读到任何响应字节（对端立即关闭/读超时）：不再返回 200 */
+        if (read_err) {
+            /* 读错误/超时（含已收到部分响应）：不得把截断响应当作完整 200 */
+            return NL_HTTP_TLS_UNAVAILABLE;
+        }
+        if (total == 0) {
+            /* 未读到任何响应字节（对端立即关闭）：不再返回 200 */
             return NL_HTTP_TLS_UNAVAILABLE;
         }
     }

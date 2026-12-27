@@ -21,6 +21,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <signal.h>
+#endif
 
 #include "netleaf.h"
 #include "optimize/netleaf_http.h"
@@ -34,6 +38,23 @@ static double test_now_ms(void) {
     gettimeofday(&tv, NULL);
     return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
 }
+
+#ifndef _WIN32
+/* 慢速滴流服务端：先回状态行/头，再每 100ms 发 1 字节，用于验证请求总时限 */
+static void* trickle_server_thread(void* arg) {
+    int lfd = *(int*)arg;
+    int cfd = accept(lfd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    const char* head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+    (void)send(cfd, head, strlen(head), 0);
+    for (int i = 0; i < 50; i++) {
+        usleep(100 * 1000);
+        if (send(cfd, "x", 1, 0) <= 0) break;
+    }
+    close(cfd);
+    return NULL;
+}
+#endif
 
 static void expect(const char* what, int ok) {
     g_total++;
@@ -136,6 +157,9 @@ static size_t build_client_text_frame(const char* text, size_t len, int first,
 
 int main(void) {
     printf("=== HTTP Event Server Test ===\n");
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
     nl_http_server_t* s = nlh_server_create(18997);
     nlh_server_enable_http2(s, 0);
     nlh_server_set_handler(s, echo_handler, NULL);
@@ -435,6 +459,52 @@ int main(void) {
                 unsetenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS");
             }
             if (slfd >= 0) close(slfd);
+        }
+
+        /* 慢速滴流服务端：单次读不超时（每 100ms 有数据 < 300ms 单次超时），
+         * 但请求总时限 600ms 应生效，且已收到的部分响应不得返回 200。 */
+        {
+            int tlfd = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in tla;
+            memset(&tla, 0, sizeof(tla));
+            tla.sin_family = AF_INET;
+            tla.sin_port = 0;
+            tla.sin_addr.s_addr = htonl(0x7F000001);
+            int tl_ok = (tlfd >= 0 &&
+                         bind(tlfd, (struct sockaddr*)&tla, sizeof(tla)) == 0 &&
+                         listen(tlfd, 4) == 0);
+            int tl_port = 0;
+            if (tl_ok) {
+                socklen_t tll = sizeof(tla);
+                getsockname(tlfd, (struct sockaddr*)&tla, &tll);
+                tl_port = (int)ntohs(tla.sin_port);
+            }
+            expect("滴流服务端端口准备", tl_ok && tl_port > 0);
+            if (tl_port > 0) {
+                setenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS", "300", 1);
+                setenv("NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS", "600", 1);
+                pthread_t tt;
+                int tstarted = (pthread_create(&tt, NULL, trickle_server_thread, &tlfd) == 0);
+                nl_http_client_t* tc = nlh_client_connect("127.0.0.1", tl_port, NULL);
+                expect("HTTP 客户端连接滴流服务端", tstarted && tc != NULL);
+                if (tc) {
+                    char tbuf[1024];
+                    size_t tbl = 0;
+                    double t0t = test_now_ms();
+                    int st = nlh_client_request(tc, "GET", "/", NULL, 0, tbuf, sizeof(tbuf), &tbl);
+                    double tms = test_now_ms() - t0t;
+                    expect("HTTP 客户端总时限把截断响应当作失败", st < 0);
+                    expect("HTTP 客户端总时限在限时内返回 (<3s)", tms < 3000.0);
+                    nlh_client_close(tc);
+                }
+                if (tstarted) {
+                    shutdown(tlfd, SHUT_RDWR);
+                    pthread_join(tt, NULL);
+                }
+                unsetenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS");
+                unsetenv("NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS");
+            }
+            if (tlfd >= 0) close(tlfd);
         }
 
         if (cs) { nlh_server_stop(cs); nlh_server_destroy(cs); }
