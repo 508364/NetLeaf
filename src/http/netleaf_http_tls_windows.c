@@ -65,6 +65,19 @@ static inline int nlh_https_wait_writable(SOCKET s, int timeout_ms) {
 #define NL_HTTPS_CONNECT_PENDING()    nlh_https_connect_pending()
 #define NL_HTTPS_NOW_MS()             nlh_https_now_ms()
 #define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
+static inline int nlh_https_wait_readable(SOCKET s, int timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(s, &rf);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int pr = select(0, &rf, NULL, NULL, &tv);
+    if (pr <= 0) return pr == 0 ? 0 : -1;
+    return 1;
+}
+#define NL_HTTPS_WAIT_READABLE(s, ms) nlh_https_wait_readable((s), (ms))
 static inline int nlh_https_set_io_timeout(SOCKET s, int timeout_ms) {
     DWORD tv = (DWORD)timeout_ms;
     int rcv = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));

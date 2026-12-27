@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3d（2026-12-27）
+
+### HTTPS 客户端非阻塞收发等待（单次读写超时与请求总时限对 TLS 生效）
+
+- `nlh_client_connect` 在 TLS 握手成功后调用 `NL_HTTPS_TLS_set_nonblocking(tls_ctx, 1)`；`nlh_client_send/recv` 改为带显式超时预算：TLS 使用非阻塞 TLS 会话循环 + `NL_HTTPS_WAIT_READABLE`/`NL_HTTPS_WAIT_WRITABLE` 等待（受单次超时与总预算约束），明文仍走阻塞 send/recv（`SO_SNDTIMEO`/`SO_RCVTIMEO`）；`nlh_client_read/write` 的等待上限为连接时设定的读写超时（默认 30 秒）。
+- 请求流程统一在发送与读取前按 `min(剩余总时限预算, 单次读写超时)` 切片（`nlh_client_slice_ms`）；请求总时限现在也约束发送请求体阶段。
+- 三平台 TLS 适配文件新增 `NL_HTTPS_WAIT_READABLE`（`select` 可读等待）；等待宏命名与既有 `NL_HTTPS_WAIT_WRITABLE` 对齐。
+- 测试：`HttpsWsTest` 新增 `/slow` 慢响应用例（服务端处理时 sleep 800ms，3 项断言）：`NETLEAF_HTTP_CLIENT_TIMEOUT_MS=200` 下 TLS 请求返回负值且耗时 <2 秒；断言 33→**36**；测试进程忽略 SIGPIPE 以免服务端向已关闭连接写响应时终止测试。
+- 版本号：`3.1.2-12/27-3d`。
+
 ## v3.1.2-12/27-3c（2026-12-27）
 
 ### HTTP 客户端请求总时限与截断响应失败语义

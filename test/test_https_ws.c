@@ -22,6 +22,8 @@
     #include <windows.h>
 #else
     #include <unistd.h>
+    #include <sys/time.h>
+    #include <signal.h>
 #endif
 
 #ifndef NL_HTTPS_ENABLE
@@ -77,12 +79,36 @@ static void msleep(int ms) { Sleep((DWORD)ms); }
 static void msleep(int ms) { usleep((useconds_t)ms * 1000u); }
 #endif
 
+static double https_test_now_ms(void) {
+#ifdef _WIN32
+    return (double)GetTickCount64();
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+#endif
+}
+
+/* 临时设置 HTTP 客户端读超时环境变量（传 NULL 清除） */
+static void set_client_timeout_env(const char* v) {
+#ifdef _WIN32
+    _putenv_s("NETLEAF_HTTP_CLIENT_TIMEOUT_MS", v ? v : "");
+#else
+    if (v) setenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS", v, 1);
+    else unsetenv("NETLEAF_HTTP_CLIENT_TIMEOUT_MS");
+#endif
+}
+
 /* ---------------- 服务端回调 ---------------- */
 
 /* 普通 HTTPS GET handler */
 static void tls_http_handler(const nl_http_request_t* req,
                              nl_http_response_t* resp, void* user_data) {
-    (void)req; (void)user_data;
+    (void)user_data;
+    const char* path = nlh_req_path(req);
+    if (path && strcmp(path, "/slow") == 0) {
+        msleep(800);   /* 慢响应：客户端读超时应在响应到达前触发 */
+    }
     nlh_resp_status(resp, 200);
     nlh_resp_header(resp, "Content-Type", "text/plain");
     nlh_resp_body(resp, "tls-hello", 9);
@@ -181,6 +207,9 @@ int main(void) {
     expect("TLS 服务端创建", srv != NULL);
     if (!srv) return 1;
     printf("=== WSS 同端口测试（HTTPS + WSS = %d）===\n", port);
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
     nl_https_server_set_handler(srv, tls_http_handler, NULL);
     nl_https_server_set_ws_handler(srv, ws_on_msg, ws_on_close, NULL);
     expect("TLS 服务端启动", nl_https_server_start(srv) == 0);
@@ -252,6 +281,25 @@ int main(void) {
                rc == 200 && blen > 0 && memcmp(resp + nlh_resp_body_offset(resp, strlen(resp)),
                                              "tls-hello", 9) == 0);
         nlh_client_close(c2);
+    }
+
+    /* c2. TLS 客户端读超时：服务端 /slow 等待 800ms，客户端单次读超时 200ms */
+    {
+        set_client_timeout_env("200");
+        nl_http_client_t* c6 = nlh_client_connect("127.0.0.1", port, &ccfg);
+        expect("TLS 慢响应连接成功", c6 != NULL);
+        if (c6) {
+            char resp6[2048];
+            size_t bl6 = 0;
+            double t0 = https_test_now_ms();
+            int rc6 = nlh_client_request(c6, "GET", "/slow", NULL, 0,
+                                         resp6, sizeof(resp6), &bl6);
+            double dms6 = https_test_now_ms() - t0;
+            expect("TLS 客户端读超时返回负值", rc6 < 0);
+            expect("TLS 客户端读超时在限时内返回 (<2s)", dms6 < 2000.0);
+            nlh_client_close(c6);
+        }
+        set_client_timeout_env(NULL);
     }
 
     nl_https_server_stop(srv);

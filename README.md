@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3d（2026-12-27）
+
+- **HTTPS 客户端超时生效**：TLS 握手后切非阻塞 TLS 会话，发送/读取走带时限的等待循环（明文仍阻塞 send/recv）；请求总时限也约束发送阶段；三平台新增 `NL_HTTPS_WAIT_READABLE`。
+- **验证**：`HttpsWsTest` 新增 `/slow` 慢响应用例（3 项断言），断言 33→36；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-3c（2026-12-27）
 
 - **HTTP 客户端请求总时限**：默认 60s（`NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS` 可覆盖），按剩余预算切片设置 SO_RCVTIMEO；读错误/超时（含已收部分字节）返回负值，不再把截断响应当 200。tls2/tls3 收到对端 close_notify 改返回 0（EOF），避免 HTTPS 正常关闭被误判。
@@ -547,6 +552,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3d | 2026-12-27 | HTTPS 客户端非阻塞 TLS 收发等待：单次读写超时与请求总时限对 TLS 生效，发送阶段计入总时限；HttpsWsTest 新增慢响应用例（断言 33→36） |
 | 3.1.2-12/27-3c | 2026-12-27 | HTTP 客户端请求总时限（默认 60s，环境变量可覆盖）+ 截断响应/读超时返回负值；HttpEventTest 断言 51→55 |
 | 3.1.2-12/27-3b | 2026-12-27 | HTTP 客户端读写超时（默认 30s，环境变量可覆盖）+ 空响应返回负值；HttpEventTest 断言 47→51 |
 | 3.1.2-12/27-3a | 2026-12-27 | 版本号序列切换至 3a（无功能改动） |

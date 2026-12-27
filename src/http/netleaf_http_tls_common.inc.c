@@ -45,27 +45,74 @@ struct nl_http_client {
     int io_timeout_ms;   /* 连接时确定的单次读写超时（毫秒），请求总时限按此切片 */
 };
 
-/* 客户端发送：TLS 时循环加密发送（mbedTLS 单次约 16KB 上限），
- * 明文时循环 send。返回 0 成功。 */
-static int nlh_client_send(nl_http_client_t* client, const char* data, size_t len) {
+/* 单次操作预算：总时限已设置时取 min(剩余预算, 单次读写超时)；返回 <=0 表示
+ * 总时限已到。timeout_ms 缺省（<=0）时用 30 秒兜底。 */
+static int nlh_client_slice_ms(nl_http_client_t* client, long long deadline) {
+    int base = client->io_timeout_ms > 0 ? client->io_timeout_ms : 30000;
+    if (deadline > 0) {
+        long long remain = deadline - NL_HTTPS_NOW_MS();
+        if (remain <= 0) return 0;
+        return remain < (long long)base ? (int)remain : base;
+    }
+    return base;
+}
+
+/* 客户端发送：TLS 用非阻塞会话 + 可读/可写等待（受 timeout_ms 约束），
+ * 明文仍为循环阻塞 send（socket 的 SO_SNDTIMEO 生效）。返回 0 成功。 */
+static int nlh_client_send(nl_http_client_t* client, const char* data, size_t len,
+                           int timeout_ms) {
     size_t off = 0;
-    while (off < len) {
-        int n;
-        if (client->tls_ctx) {
-            n = NL_HTTPS_TLS_send(client->tls_ctx, data + off, len - off);
-        } else {
-            n = NL_HTTPS_SEND(client->sock, data + off, len - off);
+    if (client->tls_ctx) {
+        long long deadline = NL_HTTPS_NOW_MS() +
+                             (timeout_ms > 0 ? timeout_ms : 30000);
+        while (off < len) {
+            int n = NL_HTTPS_TLS_send(client->tls_ctx, data + off, len - off);
+            if (n > 0) { off += (size_t)n; continue; }
+            if (n <= 0) {
+                int wait_ms = (int)(deadline - NL_HTTPS_NOW_MS());
+                if (wait_ms <= 0) return -1;
+                if (n == NL_HTTPS_TLS_WANT_WRITE) {
+                    if (NL_HTTPS_WAIT_WRITABLE(client->sock, wait_ms) <= 0) return -1;
+                } else if (n == NL_HTTPS_TLS_WANT_READ) {
+                    if (NL_HTTPS_WAIT_READABLE(client->sock, wait_ms) <= 0) return -1;
+                } else {
+                    return -1;
+                }
+                continue;
+            }
         }
+        return 0;
+    }
+    while (off < len) {
+        int n = NL_HTTPS_SEND(client->sock, data + off, len - off);
         if (n <= 0) return -1;
         off += (size_t)n;
     }
     return 0;
 }
 
-/* 客户端接收：同上分 TLS / 明文；返回读到的字节数，<=0 表示对端关闭/出错。 */
-static int nlh_client_recv(nl_http_client_t* client, char* buf, size_t len) {
-    if (client->tls_ctx)
-        return NL_HTTPS_TLS_recv(client->tls_ctx, buf, len);
+/* 客户端接收：TLS 用非阻塞会话 + 可读/可写等待（受 timeout_ms 约束），
+ * 明文仍为阻塞 recv（socket 的 SO_RCVTIMEO 生效）。返回读到的字节数，
+ * <=0 表示对端关闭/出错。 */
+static int nlh_client_recv(nl_http_client_t* client, char* buf, size_t len,
+                           int timeout_ms) {
+    if (client->tls_ctx) {
+        long long deadline = NL_HTTPS_NOW_MS() +
+                             (timeout_ms > 0 ? timeout_ms : 30000);
+        for (;;) {
+            int n = NL_HTTPS_TLS_recv(client->tls_ctx, buf, len);
+            if (n >= 0) return n;   /* >0 数据；0=EOF(close_notify/对端关闭) */
+            int wait_ms = (int)(deadline - NL_HTTPS_NOW_MS());
+            if (wait_ms <= 0) return -1;
+            if (n == NL_HTTPS_TLS_WANT_READ) {
+                if (NL_HTTPS_WAIT_READABLE(client->sock, wait_ms) <= 0) return -1;
+            } else if (n == NL_HTTPS_TLS_WANT_WRITE) {
+                if (NL_HTTPS_WAIT_WRITABLE(client->sock, wait_ms) <= 0) return -1;
+            } else {
+                return -1;
+            }
+        }
+    }
     return NL_HTTPS_RECV(client->sock, buf, len);
 }
 
@@ -75,11 +122,11 @@ int nlh_client_write(nl_http_client_t* client, const void* data, size_t len) {
     if (len == 0) return 0;
     /* nlh_client_send 内部已循环发完（返回 0 成功 / -1 失败），
      * 不可把返回值当字节数累加（否则 off 永远不前进）。 */
-    return nlh_client_send(client, (const char*)data, len);
+    return nlh_client_send(client, (const char*)data, len, client->io_timeout_ms);
 }
 int nlh_client_read(nl_http_client_t* client, void* buf, size_t len) {
     if (!client || !buf || len == 0) return -1;
-    return nlh_client_recv(client, (char*)buf, len);
+    return nlh_client_recv(client, (char*)buf, len, client->io_timeout_ms);
 }
 
 nl_http_client_t* nl_http_client_connect(const char* host, int port,
@@ -156,6 +203,9 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
             NL_HTTPS_CLOSOBJ(sock);
             return NULL;
         }
+        /* 握手完成后切非阻塞语义：客户端收发由带时限的等待循环驱动，
+         * 使单次读写超时与请求总时限在 TLS 上也生效。 */
+        (void)NL_HTTPS_TLS_set_nonblocking(tls_ctx, 1);
     }
 
     nl_http_client_t* client = calloc(1, sizeof(nl_http_client_t));
@@ -221,40 +271,43 @@ int nl_http_client_request(nl_http_client_t* client,
      * 垃圾字节发给上游。此处判为参数过长直接失败。 */
     if ((size_t)req_len >= sizeof(req_buf)) return NL_HTTP_TLS_UNAVAILABLE;
 
-    if (nlh_client_send(client, req_buf, (size_t)req_len) != 0) {
-        return NL_HTTP_TLS_UNAVAILABLE;
+    /* 请求总时限（毫秒）：默认 60 秒；NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS 覆盖，
+     * 值 <=0 表示不限制总时长（此时仅受单次读写超时约束）。发送与读取每轮都按
+     * min(剩余预算, 单次超时) 切片：明文设置 socket 超时，TLS 经等待循环限时。 */
+    int total_timeout_ms = 60000;
+    const char* total_env = getenv("NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS");
+    if (total_env && total_env[0]) {
+        int v = atoi(total_env);
+        total_timeout_ms = (v > 0) ? v : 0;
+    }
+    long long deadline = total_timeout_ms > 0
+                             ? NL_HTTPS_NOW_MS() + total_timeout_ms : 0;
+
+    {
+        int slice = nlh_client_slice_ms(client, deadline);
+        if (slice <= 0) return NL_HTTP_TLS_UNAVAILABLE;
+        (void)NLH_HTTPS_SET_IO_TIMEOUT(client->sock, slice);
+        if (nlh_client_send(client, req_buf, (size_t)req_len, slice) != 0)
+            return NL_HTTP_TLS_UNAVAILABLE;
     }
 
     if (body && body_len > 0) {
-        if (nlh_client_send(client, body, body_len) != 0)
+        int slice = nlh_client_slice_ms(client, deadline);
+        if (slice <= 0) return NL_HTTP_TLS_UNAVAILABLE;
+        (void)NLH_HTTPS_SET_IO_TIMEOUT(client->sock, slice);
+        if (nlh_client_send(client, body, body_len, slice) != 0)
             return NL_HTTP_TLS_UNAVAILABLE;
     }
 
     if (out_buf && out_buf_size > 0) {
-        /* 请求总时限（毫秒）：默认 60 秒；NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS 覆盖，
-         * 值 <=0 表示不限制总时长（此时仅受单次读写超时约束）。每轮 recv 前把
-         * socket 超时切成 min(剩余预算, 单次读写超时)，防止慢速滴流无限拖长请求。 */
-        int total_timeout_ms = 60000;
-        const char* total_env = getenv("NETLEAF_HTTP_CLIENT_TOTAL_TIMEOUT_MS");
-        if (total_env && total_env[0]) {
-            int v = atoi(total_env);
-            total_timeout_ms = (v > 0) ? v : 0;
-        }
-        long long deadline = total_timeout_ms > 0
-                                 ? NL_HTTPS_NOW_MS() + total_timeout_ms : 0;
-
         size_t total = 0;
         int read_err = 0;
         while (total < out_buf_size - 1) {
-            if (deadline > 0) {
-                long long remain = deadline - NL_HTTPS_NOW_MS();
-                if (remain <= 0) { read_err = 1; break; }
-                int slice = client->io_timeout_ms;
-                if (slice <= 0 || remain < (long long)slice) slice = (int)remain;
-                (void)NLH_HTTPS_SET_IO_TIMEOUT(client->sock, slice);
-            }
+            int slice = nlh_client_slice_ms(client, deadline);
+            if (slice <= 0) { read_err = 1; break; }
+            (void)NLH_HTTPS_SET_IO_TIMEOUT(client->sock, slice);
             int n = nlh_client_recv(client, out_buf + total,
-                                    out_buf_size - 1 - total);
+                                    out_buf_size - 1 - total, slice);
             if (n < 0) { read_err = 1; break; }
             if (n == 0) break;
             total += (size_t)n;

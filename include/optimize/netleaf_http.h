@@ -367,7 +367,8 @@ NL_API int nlh_client_request(nl_http_client_t* client,
  * 第206轮：流式裸收发（WebSocket / 自定义协议等非"请求-响应"场景；
  * nlh_client_request 一发一收的模型不适用，且 101 之后连接不再是 HTTP）。
  * write 循环发完全部字节（TLS 单次约 16KB 上限内部消化）；
- * read 最多读 len 字节（阻塞），>0 = 读到字节数，<=0 = 对端关闭/错误。
+ * read 最多读 len 字节，>0 = 读到字节数，<=0 = 对端关闭/错误；收发等待上限为
+ * 连接时设定的读写超时（默认 30 秒，环境变量可覆盖），TLS 经非阻塞等待循环实现。
  * 与 nlh_client_request 共用同一连接句柄，勿与之混用于同一请求周期。
  */
 NL_API int nlh_client_write(nl_http_client_t* client, const void* data, size_t len);
