@@ -65,9 +65,14 @@
 /* ============================================================
  * 全局状态
  * ============================================================ */
+/* 级别/调试开关原子读写（运行期可并发修改）。
+ * 回调配置用 seqlock 发布：g_callback/g_callback_ud 只在写者持 g_cb_writing
+ * 且写前后各递增一次 g_cb_seq 时修改；读者见偶数序号时读取并校验，不取锁。 */
 static nl_log_level_t g_level = NL_LOG_INFO;
 static nl_log_callback g_callback = NULL;
 static void* g_callback_ud = NULL;
+static int g_cb_writing = 0;     /* 写者互斥（回调设置串行化） */
+static unsigned g_cb_seq = 0;    /* seqlock 序号：偶数=稳定，奇数=写入中 */
 static int g_debug_mode = 0;
 
 /* 文件 sink 状态（第131轮：裸 fd 直写，写出路径不取锁）
@@ -258,6 +263,21 @@ static void nl__yield_now(void) {
 #else
     sched_yield();
 #endif
+}
+
+/* 回调配置无锁快照（见 g_cb_seq 注释）。返回 1 表示已设置回调；
+ * 并发 set_callback 时仅短暂让出重试，常见路径不取锁。 */
+static int nl__cb_snapshot(nl_log_callback* out_cb, void** out_ud) {
+    for (;;) {
+        unsigned s1 = __atomic_load_n(&g_cb_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) { nl__yield_now(); continue; }
+        nl_log_callback cb = g_callback;
+        void* ud = g_callback_ud;
+        if (s1 != __atomic_load_n(&g_cb_seq, __ATOMIC_ACQUIRE)) continue;
+        if (out_cb) *out_cb = cb;
+        if (out_ud) *out_ud = ud;
+        return cb != NULL;
+    }
 }
 
 /* 整块写出（0 成功 / -1 失败）。write 无用户态缓冲，保持原逐行 fflush 的
@@ -511,25 +531,25 @@ static int nl__format_acc(char* buf, size_t cap, const char* line,
 }
 
 static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
-    if (level < g_level) return;
+    if (level < __atomic_load_n(&g_level, __ATOMIC_RELAXED)) return;
 
     char msg[2048];
     vsnprintf(msg, sizeof(msg), fmt, ap);
 
-    nl_log_callback cb = g_callback;
-    if (cb) {
-        /* callback 路径：与旧实现一致，只分发不写 stderr（在锁外调用，
+    nl_log_callback cb = NULL;
+    void* cb_ud = NULL;
+    if (nl__cb_snapshot(&cb, &cb_ud)) {
+        /* callback 路径：与旧实现一致，只分发不写 stderr（在无锁快照外调用，
          * 允许用户回调内再次记录日志而不死锁） */
-        cb(level, msg, g_callback_ud);
+        cb(level, msg, cb_ud);
     } else {
         char line[2300];
         int n = nl__format_line(line, sizeof(line), level, msg, nl__color_enabled());
         if (n > 0) {
             if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
-            /* 第97轮：换行并入缓冲一次写出 —— 原为 fwrite + fputc 两次 write，
-             * 访问日志热路径下每行省一次系统调用（输出字节完全不变）。 */
+            /* 换行并入缓冲一次写出；直接写 stderr 的 fd，不经 stdio 锁。 */
             line[n++] = '\n';
-            fwrite(line, 1, (size_t)n, stderr);
+            (void)nl__fd_write(2, line, (size_t)n);
         }
     }
 
@@ -663,7 +683,7 @@ static void nl__file_sink_write(const char* b, size_t n) {
  * 可接受）。与单行路径同一 sink 语义，仅合并系统调用。 */
 static void nl__acc_write_batch(const char* b, size_t n) {
     if (n == 0) return;
-    if (!g_callback) fwrite(b, 1, n, stderr);
+    if (!nl__cb_snapshot(NULL, NULL)) (void)nl__fd_write(2, b, n);
     if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0)
         nl__file_sink_write(b, n);
 }
@@ -828,16 +848,22 @@ NL_API int nl_log_set_source_ext(const char* ext_id) {
  * 公共 API
  * ============================================================ */
 NL_API void nl_log_set_level(nl_log_level_t level) {
-    g_level = level;
+    __atomic_store_n(&g_level, level, __ATOMIC_RELEASE);
 }
 
 NL_API nl_log_level_t nl_log_get_level(void) {
-    return g_level;
+    return __atomic_load_n(&g_level, __ATOMIC_RELAXED);
 }
 
 NL_API void nl_log_set_callback(nl_log_callback callback, void* user_data) {
+    while (__atomic_exchange_n(&g_cb_writing, 1, __ATOMIC_ACQUIRE))
+        nl__yield_now();
+    unsigned s = __atomic_load_n(&g_cb_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cb_seq, s + 1, __ATOMIC_RELEASE);   /* 奇数：写入中 */
     g_callback = callback;
     g_callback_ud = user_data;
+    __atomic_store_n(&g_cb_seq, s + 2, __ATOMIC_RELEASE);   /* 偶数：稳定 */
+    __atomic_store_n(&g_cb_writing, 0, __ATOMIC_RELEASE);
 }
 
 NL_API void nl_log(nl_log_level_t level, const char* format, ...) {
@@ -925,8 +951,8 @@ static void nl__acc_enqueue(char* buf, int n) {
 }
 
 NL_API void nl_log_acc(const char* line, int status) {
-    if (!line || g_level != NL_LOG_INFO) return;
-    if (g_callback) { nl_log(NL_LOG_INFO, "%s %d", line, status); return; }  /* callback 保持同步分发 */
+    if (!line || __atomic_load_n(&g_level, __ATOMIC_RELAXED) != NL_LOG_INFO) return;
+    if (nl__cb_snapshot(NULL, NULL)) { nl_log(NL_LOG_INFO, "%s %d", line, status); return; }  /* callback 保持同步分发 */
 
     /* 生产侧格式化完整行：时间戳与线程 ID 必须是请求发生时刻的
      *（后台线程补格式会拿错 tid/时间）。无色走手工快路径（第109轮，
@@ -947,8 +973,8 @@ NL_API void nl_log_acc(const char* line, int status) {
 }
 
 NL_API void nl_log_acc_line(const char* line) {
-    if (!line || g_level > NL_LOG_INFO) return;
-    if (g_callback) { nl_log(NL_LOG_INFO, "%s", line); return; }  /* callback 保持同步分发 */
+    if (!line || __atomic_load_n(&g_level, __ATOMIC_RELAXED) > NL_LOG_INFO) return;
+    if (nl__cb_snapshot(NULL, NULL)) { nl_log(NL_LOG_INFO, "%s", line); return; }  /* callback 保持同步分发 */
 
     char buf[2300];
     int n;
@@ -1009,9 +1035,9 @@ NL_API void nl_log_localized(nl_log_level_t level, int code, const char* format,
 }
 
 NL_API void nl_debug_enable(int enable) {
-    g_debug_mode = enable;
+    __atomic_store_n(&g_debug_mode, enable ? 1 : 0, __ATOMIC_RELEASE);
     if (enable) {
-        g_level = NL_LOG_DEBUG;
+        __atomic_store_n(&g_level, NL_LOG_DEBUG, __ATOMIC_RELEASE);
         nl_log_info("Debug mode enabled");
     } else {
         nl_log_info("Debug mode disabled");
@@ -1019,5 +1045,5 @@ NL_API void nl_debug_enable(int enable) {
 }
 
 NL_API int nl_debug_is_enabled(void) {
-    return g_debug_mode;
+    return __atomic_load_n(&g_debug_mode, __ATOMIC_RELAXED);
 }

@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "netleaf.h"
 
@@ -38,6 +41,25 @@ static void test_cb(nl_log_level_t level, const char* message, void* userdata) {
     snprintf(g_cb_msg, sizeof(g_cb_msg), "%s", message);
     g_cb_count++;
 }
+
+#ifndef _WIN32
+/* 并发配置切换压力：回调只计数，避免共享测试状态 */
+static unsigned g_stress_a = 0;
+static unsigned g_stress_b = 0;
+static void stress_cb_a(nl_log_level_t level, const char* message, void* userdata) {
+    (void)level; (void)message; (void)userdata;
+    __atomic_add_fetch(&g_stress_a, 1, __ATOMIC_RELAXED);
+}
+static void stress_cb_b(nl_log_level_t level, const char* message, void* userdata) {
+    (void)level; (void)message; (void)userdata;
+    __atomic_add_fetch(&g_stress_b, 1, __ATOMIC_RELAXED);
+}
+static void* stress_worker(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 3000; i++) nl_log(NL_LOG_ERROR, "stress %d", i);
+    return NULL;
+}
+#endif
 
 /* ---- 文件内容读取 ---- */
 static char* read_file(const char* path) {
@@ -193,6 +215,34 @@ int main(void) {
     remove("test_log_out.log.1");
     remove("test_log_out.log.2");
     remove("test_log_out.log.3");
+
+#ifndef _WIN32
+    /* 8. 并发切换级别/回调：ERROR 日志不得丢失（seqlock 快照 + 原子级别） */
+    {
+        printf("\n-- concurrent config --\n");
+        g_stress_a = 0;
+        g_stress_b = 0;
+        /* 先装一个回调再启动工作线程：避免初始 NULL 回调把 ERROR 写向 stderr */
+        nl_log_set_callback(stress_cb_a, NULL);
+        nl_log_set_level(NL_LOG_ERROR);
+        pthread_t th[4];
+        int started = 0;
+        for (int i = 0; i < 4; i++) {
+            if (pthread_create(&th[i], NULL, stress_worker, NULL) == 0) started++;
+        }
+        for (int i = 0; i < 500; i++) {
+            nl_log_set_callback((i & 1) ? stress_cb_a : stress_cb_b, NULL);
+            nl_log_set_level((i & 1) ? NL_LOG_ERROR : NL_LOG_WARN);
+        }
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+        unsigned total = __atomic_load_n(&g_stress_a, __ATOMIC_RELAXED) +
+                         __atomic_load_n(&g_stress_b, __ATOMIC_RELAXED);
+        CHECK(started == 4, "workers started");
+        CHECK(total == 4u * 3000u, "all ERROR logs delivered while toggling config");
+        nl_log_set_callback(NULL, NULL);
+        nl_log_set_level(NL_LOG_INFO);
+    }
+#endif
 
     /* 恢复默认状态（进程退出前） */
     nl_log_set_level(NL_LOG_INFO);

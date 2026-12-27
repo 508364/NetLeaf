@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2k（2026-12-27）
+
+### 通用日志 nl_log 输出与配置读取无锁化
+
+- 输出路径：`nl__emit` 与访问日志异步批量写线程的 stderr 输出由 `fwrite(stderr)` 改为 `nl__fd_write(2, ...)`（直接 fd write，不再经过 stdio 锁；与文件 sink 共用写出原语，保持一次 write 语义与字节内容不变）；callback 仍在无锁快照之外调用，回调内再次记日志不会死锁。
+- 配置读取：`g_level`、`g_debug_mode` 改为 `__atomic_*` 读写（`nl_log_set_level/get_level`、`nl_debug_enable/is_enabled`、`nl_log_acc/acc_line` 与 `nl__emit` 判定）；回调配置 `g_callback/g_callback_ud` 通过 seqlock 发布（写者串行 + 奇偶序号，读者校验后使用快照，无需取锁，并发设置回调时仅短暂 yield 重试）。
+- 测试：`LogSystemTest` 新增 POSIX 并发用例：4 个工作线程各记录 3000 条 ERROR，主线程交替切换级别（WARN/ERROR）与两个回调 500 次，断言 12000 条全部送达且无丢失；全部通过。
+- 版本号：`3.1.2-12/27-2k`。
+
 ## v3.1.2-12/27-2j（2026-12-27）
 
 ### Windows 明文 HTTP 服务端接入公共事件实现（opt-in），公共事件 include 完成跨平台宏化
