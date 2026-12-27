@@ -88,28 +88,37 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
     if (cfg && !NL_HTTPS_TLS_is_available()) return NULL;
     if (!host) return NULL;
 
-    /* 统一顺序：先解析地址再建 socket（任一步失败都无资源泄漏）。 */
+    /* 地址解析（AF_UNSPEC，支持域名与 IPv4/IPv6）+ 逐候选限时（5 秒预算）
+     * 非阻塞连接：connect 后 select 可写并以 SO_ERROR 判定；全部候选失败才返回
+     * NULL（原实现仅 AF_INET 首个候选且阻塞 connect 无超时）。 */
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_INET;
+    hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = AI_NUMERICSERV;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return NULL;
 
-    NL_HTTPS_SOCK sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (!NL_HTTPS_SOCK_VALID(sock)) {
-        freeaddrinfo(res);
-        return NULL;
+    NL_HTTPS_SOCK sock = NL_HTTPS_INVALID;
+    long long deadline = NL_HTTPS_NOW_MS() + 5000;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        long long left = deadline - NL_HTTPS_NOW_MS();
+        if (left <= 0) break;
+        NL_HTTPS_SOCK s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (!NL_HTTPS_SOCK_VALID(s)) continue;
+        (void)NL_HTTPS_SET_NONBLOCK(s, 1);
+        int crc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        int ok = (crc == 0);
+        if (crc < 0 && NL_HTTPS_CONNECT_PENDING())
+            ok = (NL_HTTPS_WAIT_WRITABLE(s, (int)left) > 0);
+        if (ok) { sock = s; break; }
+        NL_HTTPS_CLOSOBJ(s);
     }
-
-    struct sockaddr_in* sa = (struct sockaddr_in*)res->ai_addr;
-    int crc = connect(sock, (struct sockaddr*)sa, sizeof(struct sockaddr_in));
     freeaddrinfo(res);
-    if (crc < 0) {
-        NL_HTTPS_CLOSOBJ(sock);
-        return NULL;
-    }
+    if (!NL_HTTPS_SOCK_VALID(sock)) return NULL;
+    /* 恢复阻塞态：后续 TLS 握手（10s 超时）与阻塞收发保持原语义 */
+    (void)NL_HTTPS_SET_NONBLOCK(sock, 0);
 
     NL_HTTPS_TLS_CTX* tls_ctx = NULL;
     if (cfg) {

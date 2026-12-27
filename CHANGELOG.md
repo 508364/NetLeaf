@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2g（2026-12-27）
+
+### HTTP 客户端 wrapper 限时非阻塞连接
+
+- `nl_http_client_connect`（`src/http/netleaf_http_tls_common.inc.c`，netleaf_https 扩展）改为限时（5 秒预算）非阻塞连接：`getaddrinfo` 改为 `AF_UNSPEC`（支持域名与 IPv4/IPv6，原仅 AF_INET 且只取首个候选）；逐候选 `socket` + 非阻塞 `connect`，`EINPROGRESS` 时以 `select` 等待可写并用 `SO_ERROR` 判定结果；成功后恢复阻塞态（后续 TLS 握手与阻塞收发语义不变）。
+- 平台适配：Linux/macOS/Windows 的 `netleaf_http_tls_*.c` 增加 `NL_HTTPS_SET_NONBLOCK`、`NL_HTTPS_CONNECT_PENDING`、`NL_HTTPS_NOW_MS`、`NL_HTTPS_WAIT_WRITABLE` 平台宏（POSIX `fcntl`+`select`+`getsockopt` / Windows `ioctlsocket`+`select`+`getsockopt`），公共 `.inc.c` 内不出现平台 `#ifdef`。
+- 测试：`HttpEventTest` 新增 HTTP 客户端用例（10 项断言）：另起明文 HTTP 服务验证 `127.0.0.1` 连接与 `GET /` 返回 200、`localhost` 域名连接成功、已关闭端口快速失败（<1s）、不可达地址限时返回（<7s）；断言 37→**47**，通过；`HttpsWsTest` 等既有 HTTP 客户端调用方全量回归通过。
+- 版本号：`3.1.2-12/27-2g`。
+
 ## v3.1.2-12/27-2f（2026-12-27）
 
 ### MQTT 服务端周期落盘后台化（事件循环不写文件）

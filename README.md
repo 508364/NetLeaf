@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2g（2026-12-27）
+
+- **HTTP 客户端 wrapper**：`nl_http_client_connect` 改限时（5s）非阻塞连接（`AF_UNSPEC` 支持域名/IPv6、多候选回退、`select`+`SO_ERROR` 判定；连接后恢复阻塞态）；Linux/macOS/Windows 平台适配文件新增相应连接宏。
+- **验证**：`HttpEventTest` 新增客户端连接用例，断言 37→47；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-2f（2026-12-27）
 
 - **MQTT 服务端周期落盘后台化**：启用落盘且配置间隔时创建后台落盘线程；事件循环只置请求标志（不写文件），后台线程 trylock 取 API 锁后落盘，拿不到锁则下轮重试；stop 先停线程再 compact（避免与回调内 stop 死锁），destroy 兜底停线程。
@@ -508,6 +513,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2g | 2026-12-27 | HTTP 客户端 wrapper 限时非阻塞连接（AF_UNSPEC 域名/IPv6、多候选回退、select+SO_ERROR；三平台平台宏适配）；HttpEventTest 断言 37→47 |
 | 3.1.2-12/27-2f | 2026-12-27 | MQTT 服务端周期落盘后台化：事件循环只置请求标志，后台落盘线程 trylock 取 API 锁写文件，stop 先停线程再 compact；MqttServerLoopbackTest 断言 145→151 |
 | 3.1.2-12/27-2e | 2026-12-27 | MQTT 客户端 wrapper 去阻塞：限时非阻塞连接（getaddrinfo 域名/IPv6、多候选回退、select+SO_ERROR），非阻塞发送 EAGAIN 保留余量、接收 EAGAIN 跨平台判定；MqttServerLoopbackTest 断言 133→145 |
 | 3.1.2-12/27-2d | 2026-12-27 | Web 引擎迁移队列无锁化（Linux/macOS，nl_mpmc_ring 批次环替代自旋锁链表）与懒加载状态表无锁化（三平台原子读写）；glibc/musl ctest 19/19，WebEngineTest 154、TlsMigrationTest 13 项通过 |

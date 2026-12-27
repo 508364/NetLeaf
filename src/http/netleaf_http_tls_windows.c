@@ -36,6 +36,36 @@
 #define NL_HTTPS_SEND(s, b, l)   send((s), (b), (int)(l), 0)
 #define NL_HTTPS_RECV(s, b, l)   recv((s), (b), (int)(l), 0)
 
+/* HTTP 客户端限时非阻塞连接所需平台原语（供 netleaf_http_tls_common.inc.c 使用） */
+static inline int nlh_https_set_nonblock(SOCKET s, int on) {
+    u_long v = on ? 1 : 0;
+    return ioctlsocket(s, FIONBIO, &v) == 0 ? 0 : -1;
+}
+static inline int nlh_https_connect_pending(void) {
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+static inline long long nlh_https_now_ms(void) { return (long long)GetTickCount64(); }
+static inline int nlh_https_wait_writable(SOCKET s, int timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    fd_set wf;
+    FD_ZERO(&wf);
+    FD_SET(s, &wf);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int pr = select(0, NULL, &wf, NULL, &tv);
+    if (pr <= 0) return pr == 0 ? 0 : -1;
+    int err = 0;
+    int el = sizeof(err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &el) != 0) return -1;
+    return err == 0 ? 1 : -1;
+}
+#define NL_HTTPS_SET_NONBLOCK(s, on)  nlh_https_set_nonblock((s), (on))
+#define NL_HTTPS_CONNECT_PENDING()    nlh_https_connect_pending()
+#define NL_HTTPS_NOW_MS()             nlh_https_now_ms()
+#define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
+
 /* 内部库源码构建：调用原长名实现体不产生 deprecated 告警 */
 #define NL_HTTP_INTERNAL_BUILD
 #include "netleaf_http.h"

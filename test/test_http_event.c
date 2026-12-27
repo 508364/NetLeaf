@@ -29,6 +29,12 @@
 static int g_total = 0;
 static int g_pass = 0;
 
+static double test_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+}
+
 static void expect(const char* what, int ok) {
     g_total++;
     if (ok) { g_pass++; printf("  PASS: %s\n", what); }
@@ -335,6 +341,67 @@ int main(void) {
             nlh_server_destroy(hs);
         }
     }
+
+#ifdef NL_HTTPS_ENABLE
+    /* g. HTTP 客户端 wrapper：限时非阻塞连接（明文 HTTP；域名 / 拒绝 / 不可达） */
+    {
+        /* 主服务 s 已在上方停止，另起一个明文服务验证客户端连接与请求 */
+        nl_http_server_t* cs = nlh_server_create(18996);
+        nlh_server_enable_http2(cs, 0);
+        nlh_server_set_handler(cs, echo_handler, NULL);
+        expect("客户端测试明文服务启动", cs != NULL && nl_http_server_start(cs) == 0);
+
+        double t0 = test_now_ms();
+        nl_http_client_t* hc = nlh_client_connect("127.0.0.1", 18996, NULL);
+        expect("HTTP 客户端连接明文服务", hc != NULL);
+        if (hc) {
+            char rbuf[4096];
+            size_t body_len = 0;
+            int st = nlh_client_request(hc, "GET", "/", NULL, 0, rbuf, sizeof(rbuf), &body_len);
+            expect("HTTP 客户端 GET 返回 200", st == 200);
+            nlh_client_close(hc);
+        }
+        expect("HTTP 客户端 IP 连接耗时合理 (<3s)", test_now_ms() - t0 < 3000.0);
+
+        nl_http_client_t* dc = nlh_client_connect("localhost", 18996, NULL);
+        expect("HTTP 客户端 localhost 域名连接成功", dc != NULL);
+        if (dc) nlh_client_close(dc);
+
+        int dead_port = 0;
+        int dl = socket(AF_INET, SOCK_STREAM, 0);
+        if (dl >= 0) {
+            struct sockaddr_in da;
+            memset(&da, 0, sizeof(da));
+            da.sin_family = AF_INET;
+            da.sin_port = 0;
+            da.sin_addr.s_addr = htonl(0x7F000001);
+            if (bind(dl, (struct sockaddr*)&da, sizeof(da)) == 0) {
+                socklen_t dlen = sizeof(da);
+                getsockname(dl, (struct sockaddr*)&da, &dlen);
+                dead_port = (int)ntohs(da.sin_port);
+            }
+            close(dl);
+        }
+        expect("取得已关闭端口", dead_port > 0);
+        if (dead_port > 0) {
+            double t1 = test_now_ms();
+            nl_http_client_t* fc = nlh_client_connect("127.0.0.1", dead_port, NULL);
+            double dms = test_now_ms() - t1;
+            expect("HTTP 客户端关闭端口连接失败", fc == NULL);
+            expect("HTTP 客户端关闭端口快速失败 (<1s)", dms < 1000.0);
+            if (fc) nlh_client_close(fc);
+        }
+
+        double t2 = test_now_ms();
+        nl_http_client_t* uc = nlh_client_connect("192.0.2.1", 18999, NULL);
+        double ums = test_now_ms() - t2;
+        expect("HTTP 客户端不可达地址连接失败", uc == NULL);
+        expect("HTTP 客户端不可达地址限时返回 (<7s)", ums < 7000.0);
+        if (uc) nlh_client_close(uc);
+
+        if (cs) { nlh_server_stop(cs); nlh_server_destroy(cs); }
+    }
+#endif /* NL_HTTPS_ENABLE */
 
     printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
            g_pass == g_total ? "汇总: PASS" : "汇总: FAIL",
