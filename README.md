@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3f（2026-12-27）
+
+- **WebSocket 升级握手分片修复**：三平台 `websocket_handshake` 循环读取拼接到 `\r\n\r\n`，不再假设一次 recv 拿到完整请求；`HttpsWsTest` 的 WSS 升级分两段写入验证。
+- **验证**：glibc/musl `ctest` 19/19；TLS2 临时构建（补桩未提交）`ctest` 19/19、`HttpsWsTest` 36/36、MQTT over TLS 164/164。
+
 ### v3.1.2-12/27-3e（2026-12-27）
 
 - **MQTT 服务端 TLS 收发非阻塞**：握手后保持非阻塞 TLS 会话，事件循环读 `WANT` 视为暂无数据、出站缓冲经 TLS `flush_out` 续发；同步 `handle_connection` 路径仍切回阻塞。TLS2 本地构建验证：新增 MQTT over TLS 回环用例（13 项断言，断言 151→164）。
@@ -557,6 +562,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3f | 2026-12-27 | WebSocket 升级握手支持分片请求（三平台循环拼接到 \r\n\r\n）；修复 TLS2 构建 WSS 升级失败；HttpsWsTest WSS 升级分两段写入验证 |
 | 3.1.2-12/27-3e | 2026-12-27 | MQTT 服务端 TLS 数据收发非阻塞化（握手后保持非阻塞、flush_out TLS 续发、同步注入 API 切回阻塞）；TLS2 本地补桩构建新增 MQTT over TLS 回环用例（断言 151→164） |
 | 3.1.2-12/27-3d | 2026-12-27 | HTTPS 客户端非阻塞 TLS 收发等待：单次读写超时与请求总时限对 TLS 生效，发送阶段计入总时限；HttpsWsTest 新增慢响应用例（断言 33→36） |
 | 3.1.2-12/27-3c | 2026-12-27 | HTTP 客户端请求总时限（默认 60s，环境变量可覆盖）+ 截断响应/读超时返回负值；HttpEventTest 断言 51→55 |

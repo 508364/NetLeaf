@@ -56,7 +56,17 @@ struct nl_websocket_server {
  * 响应构造走公共层 nl_ws_frame.c（纯内存，行为与原实现字节级一致）。 */
 static int websocket_handshake(int client_fd, nl_ws_tls_conn_t* tls) {
     char buffer[BUFFER_SIZE];
-    int bytes = nl_ws_io_recv(tls, (uintptr_t)client_fd, buffer, BUFFER_SIZE - 1);
+    /* 升级请求可能被 TCP/TLS 分片（一次 recv 只拿到部分字节）：
+     * 循环拼接到空行结束或缓冲上限，再做 101 响应解析。 */
+    int bytes = 0;
+    while (bytes < BUFFER_SIZE - 1) {
+        int n = nl_ws_io_recv(tls, (uintptr_t)client_fd, buffer + bytes,
+                              BUFFER_SIZE - 1 - bytes);
+        if (n <= 0) break;
+        bytes += n;
+        buffer[bytes] = '\0';
+        if (strstr(buffer, "\r\n\r\n") != NULL) break;
+    }
     if (bytes <= 0) return -1;
     buffer[bytes] = '\0';
 

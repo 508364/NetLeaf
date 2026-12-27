@@ -351,8 +351,14 @@ int main(void) {
                                  "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
                                  "Sec-WebSocket-Version: 13\r\n\r\n";
-                expect("WSS 升级请求发送",
-                       nlh_client_write(c4, up, strlen(up)) == 0);
+                /* 分两段发送升级请求：验证服务端按 \r\n\r\n 拼接收到的分片，
+                 * 而不是假设一次 recv 就能拿到完整请求头（TLS 记录可能分片）。 */
+                size_t uplen = strlen(up);
+                size_t split = uplen / 2;
+                int w1 = nlh_client_write(c4, up, split);
+                msleep(50);
+                int w2 = nlh_client_write(c4, up + split, uplen - split);
+                expect("WSS 升级请求分两段发送", w1 == 0 && w2 == 0);
                 char buf[4096];
                 int n = read_until(c4, buf, sizeof(buf), "\r\n\r\n");
                 expect("WSS 101 Switching Protocols",

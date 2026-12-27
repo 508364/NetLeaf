@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3f（2026-12-27）
+
+### WebSocket 升级握手支持分片请求（修复 TLS2 构建下 WSS 101 失败）
+
+- 三平台 WebSocket 服务端 `websocket_handshake`（`src/linux/optimize/netleaf_websocket_linux.c`、`src/macos/optimize/netleaf_websocket_macos.c`、`src/windows/optimize/netleaf_websocket_windows.c`）原实现假设一次 `recv` 即可拿到完整 HTTP 升级请求；现改为循环读取拼接到空行结束（`\r\n\r\n`，受 `BUFFER_SIZE-1` 上限约束）后再解析，修复 TCP/TLS 分片请求导致升级失败的问题（TLS2 本地构建下 mbedtls 将升级请求分片，core WS 的 WSS 升级用例此前失败）。
+- 测试：`HttpsWsTest` 的 core WS WSS 升级改为分两段写入（间隔 50ms）验证服务端拼接分片，断言数保持 36；TLS2 本地构建 `HttpsWsTest` 由 35/36 变为 36/36。
+- 本地 TLS2 构建说明：以临时 `pkgconfig/JoinPaths.cmake` 补桩（未提交）配置；修复后 TLS2 全量 `ctest` 19/19、MQTT over TLS 用例 164/164。
+- 版本号：`3.1.2-12/27-3f`。
+
 ## v3.1.2-12/27-3e（2026-12-27）
 
 ### MQTT 服务端 TLS 数据收发非阻塞化（TLS2 构建本地验证）
