@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-3g（2026-12-27）
+
+### Web 引擎 TLS/H2C 隧道线程并发上限（可选资源保护）
+
+- 三平台 Web 引擎（`src/linux/netleaf_linux.c`、`src/macos/netleaf_macos.c`、`src/windows/netleaf_windows.c`）在 TLS 上游隧道与 h2c 桥接线程创建前检查可选上限：环境变量 `NETLEAF_ENGINE_TLS_THREADS`（正整数；未设置或 `<=0` 表示不限）设置后，存活隧道线程数（TLS/H2C 共用计数）达到上限时新请求立即返回 `503 Service Unavailable`，不创建新线程。名额以 CAS 预留（Linux/macOS `__atomic_compare_exchange_n`，Windows `InterlockedCompareExchange`），避免并发检查-自增竞态；跨引擎迁移仍沿用既有计数转移。
+- 默认不设上限、保持原行为；该上限是 TLS/H2C 隧道状态机事件化之前的资源保护，避免高并发 HTTPS 上游连接创建过多线程。
+- 测试：`TlsMigrationTest` 新增“隧道线程上限”用例（7 项断言）：`nl_web_set_engine_threads(...,1)` 单引擎 + `NETLEAF_ENGINE_TLS_THREADS=1`，两个并发 `/slow` 请求中一个成功、另一个被 503 拒绝，且上游 handler 只被访问 1 次；断言 13→**20**，全部通过。
+- 版本号：`3.1.2-12/27-3g`。
+
 ## v3.1.2-12/27-3f（2026-12-27）
 
 ### WebSocket 升级握手支持分片请求（修复 TLS2 构建下 WSS 101 失败）

@@ -5469,6 +5469,24 @@ static DWORD WINAPI pr_tls_tunnel_thread(LPVOID param) {
 }
 
 /* 移交失败（契约缺失/线程创建失败）统一回 502 并回收槽位；返回 0。 */
+/* 隧道线程并发上限（可选保护；未设置/<=0 表示不限）：设置
+ * NETLEAF_ENGINE_TLS_THREADS 后，TLS/H2C 隧道线程数达到上限时新请求立即 503。
+ * 计数与迁移共用 s->pr_tls_threads，以 InterlockedCompareExchange 预留名额。 */
+static int pr_tunnel_thread_try_acquire(nl_web_server_t* s) {
+    const char* v = getenv("NETLEAF_ENGINE_TLS_THREADS");
+    int cap = (v && v[0]) ? atoi(v) : 0;
+    if (cap <= 0) {
+        InterlockedIncrement(&s->pr_tls_threads);
+        return 1;
+    }
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&s->pr_tls_threads, 0, 0);
+        if (cur >= (LONG)cap) return 0;
+        if (InterlockedCompareExchange(&s->pr_tls_threads, cur + 1, cur) == cur)
+            return 1;
+    }
+}
+
 static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
                                const char* host, const char* init, int init_len) {
     int bad_slot = (!s || idx < 0 || idx >= s->pr_cap) ? 1 : 0;
@@ -5515,7 +5533,17 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
      * PR_ST_TLS 后引擎不会对它投递/关闭任何 I/O（fd 由隧道线程最终关闭）。 */
     s->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
 
-    InterlockedIncrement(&s->pr_tls_threads);
+    if (!pr_tunnel_thread_try_acquire(s)) {
+        static const char err503[] =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)send(cfd, err503, (int)(sizeof(err503) - 1), 0);
+        closesocket(cfd);
+        closesocket(ufd);
+        free(a->init);
+        free(a);
+        pr_free_slot(s, idx);
+        return 0;
+    }
     HANDLE th = nl_win_thread_create(pr_tls_tunnel_thread, a);
     if (!th) {
         InterlockedDecrement(&s->pr_tls_threads);
@@ -5596,7 +5624,17 @@ static int pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
     a->is_upgrade = is_upgrade;
 
     s->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
-    InterlockedIncrement(&s->pr_tls_threads);
+    if (!pr_tunnel_thread_try_acquire(s)) {
+        static const char err503[] =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)send(cfd, err503, (int)(sizeof(err503) - 1), 0);
+        closesocket(cfd);
+        s->pr_fd_client[idx] = INVALID_SOCKET;
+        free(a->init);
+        free(a);
+        pr_free_slot(s, idx);
+        return 0;
+    }
     HANDLE th = nl_win_thread_create(pr_h2_thread, a);
     if (!th) {
         InterlockedDecrement(&s->pr_tls_threads);

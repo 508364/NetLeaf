@@ -270,6 +270,67 @@ int main(void) {
     nl_https_server_stop(srv);
     nl_https_server_destroy(srv);
 
+    /* g. 隧道线程并发上限（可选保护）：上限=1 时第 2 个并发 HTTPS 请求快速 503 */
+    {
+        nl_https_server_t* srv2 = NULL;
+        int up2 = 0;
+        for (int i = 0; i < 5 && !srv2; i++) {
+            up2 = 18945 + i;
+            srv2 = nl_https_server_create(up2, &scfg);
+        }
+        expect("上限测试上游服务端创建", srv2 != NULL);
+        if (srv2) {
+            nl_https_server_set_handler(srv2, slow_handler, NULL);
+            expect("上限测试上游服务端启动", nl_https_server_start(srv2) == 0);
+
+            setenv("NETLEAF_ENGINE_TLS_THREADS", "1", 1);
+            nl_web_server_t* w2 = NULL;
+            int web2 = 0;
+            for (int i = 0; i < 5 && !w2; i++) {
+                web2 = 18935 + i;
+                nl_web_server_t* cand = nl_web_create(web2);
+                if (!cand) continue;
+                nl_web_set_engine_threads(cand, 1);   /* 固定单引擎，便于上限=1 验证 */
+                char target2[64];
+                snprintf(target2, sizeof(target2), "https://127.0.0.1:%d", up2);
+                nl_web_add_proxy(cand, "/slow", target2);
+                if (nl_web_start(cand) != 0) { nl_web_destroy(cand); continue; }
+                w2 = cand;
+            }
+            expect("上限测试 Web 服务启动", w2 != NULL);
+            if (w2) {
+                msleep(150);
+                int hits_before = __atomic_load_n(&g_upstream_hits, __ATOMIC_RELAXED);
+                int q1 = open_client(web2);
+                int q2 = open_client(web2);
+                expect("上限测试两客户端建连", q1 >= 0 && q2 >= 0);
+                if (q1 >= 0 && q2 >= 0) {
+                    (void)send_get(q1, "/slow");
+                    (void)send_get(q2, "/slow");
+                    char r1[4096], r2[4096];
+                    int m1 = recv_all(q1, r1, sizeof(r1));
+                    int m2 = recv_all(q2, r2, sizeof(r2));
+                    int ok1 = (m1 > 0 && strstr(r1, "slow-upstream-ok") != NULL);
+                    int ok2 = (m2 > 0 && strstr(r2, "slow-upstream-ok") != NULL);
+                    int lim1 = (m1 > 0 && strstr(r1, "503") != NULL);
+                    int lim2 = (m2 > 0 && strstr(r2, "503") != NULL);
+                    expect("上限测试：一个请求成功", ok1 != ok2);
+                    expect("上限测试：另一个请求被 503 拒绝",
+                           (ok1 && lim2) || (ok2 && lim1));
+                    int hits = __atomic_load_n(&g_upstream_hits, __ATOMIC_RELAXED) - hits_before;
+                    expect("上限测试：上游只被访问 1 次", hits == 1);
+                }
+                if (q1 >= 0) close(q1);
+                if (q2 >= 0) close(q2);
+                nl_web_stop(w2);
+                nl_web_destroy(w2);
+            }
+            unsetenv("NETLEAF_ENGINE_TLS_THREADS");
+            nl_https_server_stop(srv2);
+            nl_https_server_destroy(srv2);
+        }
+    }
+
     if (g_pass != g_total) {
         printf("---- captured logs ----\n%s---- end logs ----\n", g_logs);
     }

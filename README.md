@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-3g（2026-12-27）
+
+- **Web 引擎隧道线程上限**：`NETLEAF_ENGINE_TLS_THREADS` 可选设置 TLS/H2C 隧道线程并发上限，超限新请求立即 503（CAS 预留名额，默认不限）；作为事件化前的资源保护。
+- **验证**：`TlsMigrationTest` 新增加上限并发用例（断言 13→20）；glibc/musl `ctest` 19/19；Windows/macOS 语法检查通过。
+
 ### v3.1.2-12/27-3f（2026-12-27）
 
 - **WebSocket 升级握手分片修复**：三平台 `websocket_handshake` 循环读取拼接到 `\r\n\r\n`，不再假设一次 recv 拿到完整请求；`HttpsWsTest` 的 WSS 升级分两段写入验证。
@@ -562,6 +567,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-3g | 2026-12-27 | Web 引擎 TLS/H2C 隧道线程可选并发上限（NETLEAF_ENGINE_TLS_THREADS，超限 503，CAS 预留）；TlsMigrationTest 断言 13→20 |
 | 3.1.2-12/27-3f | 2026-12-27 | WebSocket 升级握手支持分片请求（三平台循环拼接到 \r\n\r\n）；修复 TLS2 构建 WSS 升级失败；HttpsWsTest WSS 升级分两段写入验证 |
 | 3.1.2-12/27-3e | 2026-12-27 | MQTT 服务端 TLS 数据收发非阻塞化（握手后保持非阻塞、flush_out TLS 续发、同步注入 API 切回阻塞）；TLS2 本地补桩构建新增 MQTT over TLS 回环用例（断言 151→164） |
 | 3.1.2-12/27-3d | 2026-12-27 | HTTPS 客户端非阻塞 TLS 收发等待：单次读写超时与请求总时限对 TLS 生效，发送阶段计入总时限；HttpsWsTest 新增慢响应用例（断言 33→36） |

@@ -2215,6 +2215,23 @@ static const nl_px_tls_host_ops_t g_pr_tls_ops = {
     pr_tls_ops_mark_done, pr_tls_ops_wake_fd, pr_tls_ops_threads_add
 };
 
+/* 隧道线程并发上限（可选保护；未设置/<=0 表示不限）：NETLEAF_ENGINE_TLS_THREADS */
+static int pr_tunnel_thread_try_acquire(nl_web_macos_engine_t* eng) {
+    const char* v = getenv("NETLEAF_ENGINE_TLS_THREADS");
+    int cap = (v && v[0]) ? atoi(v) : 0;
+    if (cap <= 0) {
+        __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        return 1;
+    }
+    for (;;) {
+        int cur = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);
+        if (cur >= cap) return 0;
+        if (__atomic_compare_exchange_n(&eng->pr_tls_threads, &cur, cur + 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+}
+
 // 上游响应 framing / chunked 状态与公共层（src/common/nl_proxy_core.h）共用同一套取值；
 // 槽位数组按平台生命周期存储，解析逻辑只此一份（三平台不再各写一遍）。
 #define PR_UP_HDR     NL_PX_UP_HDR
@@ -2615,7 +2632,18 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
     eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
 
-    __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    if (!pr_tunnel_thread_try_acquire(eng)) {
+        nl_log(NL_LOG_WARN, "proxy: TLS tunnel thread limit reached (slot %d)", idx);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        nl_px_tls_owner_destroy(owner);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 503, "Service Unavailable");
+        close(cfd);
+        close(ufd);
+        pr_free_slot(eng, idx);
+        return 0;
+    }
     pthread_t th;
     if (nl_thread_create(&th, pr_tls_tunnel_thread_macos, a) != 0) {
         nl_log(NL_LOG_ERROR, "proxy: TLS tunnel thread creation failed (slot %d)", idx);
@@ -2844,7 +2872,17 @@ static int pr_h2_start_bridge_macos(nl_web_macos_engine_t* eng, int idx, int cfd
     kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
     eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
 
-    __atomic_add_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+    if (!pr_tunnel_thread_try_acquire(eng)) {
+        nl_log(NL_LOG_WARN, "proxy: h2c bridge thread limit reached (slot %d)", idx);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        nl_px_tls_owner_destroy(owner);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 503, "Service Unavailable");
+        close(cfd);
+        pr_free_slot(eng, idx);
+        return 0;
+    }
     pthread_t th;
     if (nl_thread_create(&th, pr_h2_thread_macos, a) != 0) {
         nl_log(NL_LOG_ERROR, "proxy: h2c bridge thread creation failed (slot %d)", idx);
