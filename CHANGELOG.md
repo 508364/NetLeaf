@@ -1,5 +1,18 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2b（2026-12-27）
+
+### MQTT 服务端事件循环去阻塞（poll 等待不持锁 + 非阻塞写队列）
+
+- **poll 等待移出全局 API 锁**（`src/mqtt/netleaf_mqtt_server.c`）：`nl_mqtt_server_poll` 先在锁内复制本轮关注的 (fd, 客户端 id, 写关注) 快照，锁外执行 `poll`/`select` 等待，返回后再加锁处理事件；等待期间其它线程的 `nl_mqtt_server_publish` / `nl_mqtt_server_stop` / `disconnect_client` 不再被等待阻塞（原实现整轮持锁，外部调用最坏等待 timeout 加事件处理时间）。等待返回后按快照的 (客户端 id, fd) 匹配当前连接表，已断开/复用的连接不会误处理；`nl_mqtt_server_run` 被其它线程 stop 时返回 0 而不是错误码。poll 工作区由 `server->pollfds` 缓存改为本轮局部快照（栈上 64 项，超出堆分配）。
+- **非阻塞客户端与每连接写队列**：裸 TCP 客户端 accept 后设非阻塞；`send_all` 优先直接写出，遇 `EAGAIN` 或已有排队时把剩余报文按序追加到该连接的 `out_buf`（上限 4MB，超限断开），`poll` 对有待发数据的连接监听 `POLLOUT` 并在就绪时续发；慢客户端不再阻塞事件循环中的其它连接。`recv` 遇 `EAGAIN` 返回“暂无数据”（不再误判断开）。TLS 客户端保持原有阻塞会话语义（`tls2` 非阻塞握手与发送未纳入本轮）。
+- **回归测试**：`test_mqtt_server_loopback.c` 新增两组用例：
+  1. 事件循环线程 `nl_mqtt_server_poll(1200ms)` 等待期间，另一线程 `publish` 与 `stop` 均在 400ms 内返回（修复前会被等待阻塞）；
+  2. 慢客户端（4KB 接收缓冲、订阅后不读）在线时发布 256KB 负载不阻塞（<1s），正常订阅客户端仍收到完整消息（服务端写队列 + POLLOUT 续发）。
+  断言总数 113→**133**，全部通过；glibc 与 musl `ctest` **19/19**。
+- **未覆盖 / 遗留**：MQTT 服务端 TLS 握手仍为阻塞握手；会话周期落盘仍在事件循环锁内同步写；`nl_mqtt_server_destroy` 与并发 `poll` 的并发调用要求先停止事件循环（原有约束）；LinkAgg / IPC / 懒加载后续阶段处理。
+- **版本号**：`3.1.2-12/27-2b`。
+
 ## v3.1.2-12/26-2a（2026-12-26）
 
 ### 公共限时建连与 H2 桥接建连超时（POSIX）

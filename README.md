@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2b（2026-12-27）
+
+- **MQTT 服务端事件循环去阻塞**：`nl_mqtt_server_poll` 的 poll/select 等待移出全局 API 锁（外部 publish/stop/disconnect 不再被等待阻塞，等待返回后按 (客户端 id, fd) 快照匹配）；裸 TCP 客户端改非阻塞，慢客户端数据进入每连接写队列（上限 4MB）并由 `POLLOUT` 续发。
+- **验证**：`MqttServerLoopbackTest` 新增并发与慢客户端用例，断言 113→133；glibc 与 musl `ctest` 19/19。
+
 ### v3.1.2-12/26-2a（2026-12-26）
 
 - **公共限时建连**：`nl_px_connect_timeout` 改非阻塞 connect + poll 限时；Linux H2 桥接本地连接回调改用该接口。
@@ -482,6 +487,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2b | 2026-12-27 | MQTT 服务端事件循环去阻塞：poll/select 等待移出全局锁（外部 publish/stop 不被阻塞），裸 TCP 客户端非阻塞 + 每连接写队列（4MB 上限 + POLLOUT 续发，慢客户端不阻塞事件循环）；新增并发/慢客户端用例（断言 133）；glibc/musl ctest 19/19 |
 | 3.1.2-12/26-2a | 2026-12-26 | 公共层限时建连（非阻塞 connect + poll）与 H2 桥接限时；macOS 引擎域名异步解析和非阻塞建连；Windows IOCP 引擎 DNS 解析线程 + ConnectEx CONNECT；修复多候选快速失败与解析直连时上游 fd 注册；`WebEngineTest` 154 项断言 |
 | 3.1.2-12/26-1f | 2026-12-26 | Linux 引擎域名异步解析：数字地址 `inet_pton` 快路径 + 每引擎解析线程（解析与非阻塞 connect 移出事件循环，结果经 wake_pipe 回投）；RESOLVING 阶段挂起槽位、5s 预算超时回 502、过期结果丢弃；`WebEngineTest` 154 项断言 |
 | 3.1.2-12/25-1e | 2026-12-25 | Linux 引擎上游连接非阻塞化：`O_NONBLOCK` 发起 connect、CONNECTING 阶段挂 EPOLLOUT 并以 SO_ERROR 收口，覆盖反代 / HTTPS 隧道 / CONNECT；5s 建连超时与拒绝连接回 502；`WebEngineTest` 138 项断言 |

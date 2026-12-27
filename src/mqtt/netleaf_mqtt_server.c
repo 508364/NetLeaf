@@ -225,6 +225,12 @@ typedef struct nl_mqtt_server_client {
     size_t                    recv_cap;
     char*                     out_scratch;     // 发包编码复用缓冲(消除每包 malloc/free)
     size_t                    out_scratch_cap;
+    // 非阻塞写队列（慢客户端不阻塞事件循环；裸 TCP 客户端启用）
+    char*                     out_buf;         // 待发字节（out_off..out_len）
+    size_t                    out_len;
+    size_t                    out_cap;
+    size_t                    out_off;
+    int                       nonblocking;     // 1=该连接 socket 已设非阻塞
     uint16_t                  next_packet_id;   // 出站报文标识符分配器
     nl_mqtt_server_session_t* session;          // 关联会话(订阅/未确认消息/入站 QoS2)
     struct nl_mqtt_server_client* next;
@@ -354,6 +360,58 @@ static void nl_mqtt_server_init_sock(void) {
 #endif
 }
 
+/* ============================================================
+ * 非阻塞收发辅助（慢客户端不阻塞事件循环）
+ *
+ * 裸 TCP 客户端 accept 后设非阻塞：发送缓冲满时由每客户端写队列
+ * (out_buf/out_len/out_off) 暂存，事件循环以 POLLOUT 续发；TLS 客户端
+ * 保持阻塞语义（握手/收发仍在 tls2 内部等待，未纳入本次非阻塞队列）。
+ * ============================================================ */
+#define NL_MQTT_OUT_MAX (4u * 1024u * 1024u)   /* 每连接待发上限，超限断开慢客户端 */
+
+#ifdef _WIN32
+static int nl_mqtt_set_nonblocking(fd_t sock, int on) {
+    u_long v = on ? 1 : 0;
+    return ioctlsocket((SOCKET)sock, FIONBIO, &v) == 0 ? 0 : -1;
+}
+#define NL_MQTT_WOULDBLOCK() (WSAGetLastError() == WSAEWOULDBLOCK)
+#else
+static int nl_mqtt_set_nonblocking(fd_t sock, int on) {
+    int fl = fcntl((int)sock, F_GETFL, 0);
+    if (fl < 0) return -1;
+    if (on) fl |= O_NONBLOCK;
+    else    fl &= ~O_NONBLOCK;
+    return fcntl((int)sock, F_SETFL, fl) == 0 ? 0 : -1;
+}
+#define NL_MQTT_WOULDBLOCK() (errno == EAGAIN || errno == EWOULDBLOCK)
+#endif
+
+/* 待发队列追加：把 data 追加到 out_buf 尾部（必要时前移/扩容）。
+ * 超过每连接上限返回 -1（调用方断开该客户端）。 */
+static int nl_mqtt_out_append(nl_mqtt_server_client_t* client,
+                              const char* data, size_t len) {
+    if (!client || !data || len == 0) return 0;
+    if (client->out_off > 0) {
+        size_t remain = client->out_len - client->out_off;
+        if (remain > 0) memmove(client->out_buf, client->out_buf + client->out_off, remain);
+        client->out_len = remain;
+        client->out_off = 0;
+    }
+    if (client->out_len + len > NL_MQTT_OUT_MAX) return -1;
+    if (client->out_len + len > client->out_cap) {
+        size_t cap = client->out_cap ? client->out_cap : 256;
+        while (cap < client->out_len + len) cap *= 2;
+        if (cap > NL_MQTT_OUT_MAX) cap = NL_MQTT_OUT_MAX;
+        char* nb = (char*)realloc(client->out_buf, cap);
+        if (!nb) return -1;
+        client->out_buf = nb;
+        client->out_cap = cap;
+    }
+    memcpy(client->out_buf + client->out_len, data, len);
+    client->out_len += len;
+    return 0;
+}
+
 static nl_mqtt_server_client_t* nl_mqtt_server_find_client(nl_mqtt_server_t* srv,
                                                             uint32_t client_id) {
     nl_mqtt_server_client_t* c = srv->clients;
@@ -373,6 +431,9 @@ static nl_mqtt_server_client_t* nl_mqtt_server_create_client(nl_mqtt_server_t* s
     client->sock = sock;
     client->connected = 1;
     client->server = srv;
+    /* 裸 TCP 客户端设非阻塞（TLS 客户端由 tls2 阻塞会话管理，保持原语义） */
+    if (!srv->tls_enabled && nl_mqtt_set_nonblocking(sock, 1) == 0)
+        client->nonblocking = 1;
     client->next = srv->clients;
     srv->clients = client;
     srv->stats.total_connections++;
@@ -1400,33 +1461,76 @@ static int nl_mqtt_server_tls_accept(nl_mqtt_server_t* srv,
 }
 
 // 从客户端读取数据：启用 TLS 时走 TLS，否则走裸 socket。
-// 返回值语义与 recv 一致(>0 字节数；<=0 断开/无数据)。
+// 返回值：>0 字节数；0 对端关闭(EOF)；-1 错误/断开；-2 暂无数据(非阻塞 EAGAIN)。
 static int nl_mqtt_server_client_recv(nl_mqtt_server_client_t* client,
                                       char* buf, size_t len) {
 #ifdef NL_MQTT_SERVER_TLS_ENABLE
     if (client->tls_ctx) {
-        return nl_tls2_recv((nl_tls2_ctx_t*)client->tls_ctx, buf, len);
+        int r = nl_tls2_recv((nl_tls2_ctx_t*)client->tls_ctx, buf, len);
+        if (r == NL_TLS2_WANT_READ || r == NL_TLS2_WANT_WRITE) return -2;
+        return r;
     }
 #endif
-    return (int)recv(client->sock, buf, len, 0);
+    ssize_t n = recv(client->sock, buf, len, 0);
+    if (n >= 0) return (int)n;
+    if (client->nonblocking && NL_MQTT_WOULDBLOCK()) return -2;
+    return -1;
 }
 
-// 循环发送直到写完全部字节(处理部分发送)；成功返回 0
+// 把写队列余量尽量发出（裸 TCP 非阻塞）；全部发完清空队列并返回 0，
+// 遇 EAGAIN 返回 0（保留余量，等待下一次 POLLOUT），发送错误返回 -1。
+static int nl_mqtt_server_flush_out(nl_mqtt_server_client_t* client) {
+    if (!client || !client->out_buf) return 0;
+    while (client->out_off < client->out_len) {
+        ssize_t n = send(client->sock, client->out_buf + client->out_off,
+                         client->out_len - client->out_off, 0);
+        if (n > 0) {
+            client->out_off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && NL_MQTT_WOULDBLOCK()) return 0;
+        return -1;
+    }
+    client->out_off = 0;
+    client->out_len = 0;
+    return 0;
+}
+
+// 发送数据：优先非阻塞直接写出；遇 EAGAIN 或已有排队时把剩余字节追加到
+// 每连接写队列（慢客户端不再阻塞事件循环）。成功返回 0（写出或已入队），
+// 失败返回 -1（调用方断开该连接）。
 static int nl_mqtt_server_send_all(nl_mqtt_server_client_t* client,
                                    const char* buf, size_t len) {
+    if (!client || !buf || len == 0) return 0;
+    /* 已有排队：按序追加，保持报文顺序 */
+    if (client->out_buf && client->out_off < client->out_len) {
+        if (nl_mqtt_out_append(client, buf, len) != 0) return -1;
+        if (client->server) client->server->stats.bytes_sent += (uint32_t)len;
+        return 0;
+    }
     size_t sent = 0;
     while (sent < len) {
 #ifdef NL_MQTT_SERVER_TLS_ENABLE
         if (client->tls_ctx) {
             int n = nl_tls2_send((nl_tls2_ctx_t*)client->tls_ctx, buf + sent, len - sent);
+            if (n == NL_TLS2_WANT_READ || n == NL_TLS2_WANT_WRITE) {
+                /* TLS 非阻塞会话（当前未启用）：剩余入队待事件循环续发 */
+                if (nl_mqtt_out_append(client, buf + sent, len - sent) != 0) return -1;
+                sent = len;
+                break;
+            }
             if (n <= 0) return -1;
             sent += (size_t)n;
             continue;
         }
 #endif
         ssize_t n = send(client->sock, buf + sent, len - sent, 0);
-        if (n <= 0) return -1;
-        sent += (size_t)n;
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && client->nonblocking && NL_MQTT_WOULDBLOCK()) break;
+        return -1;
+    }
+    if (sent < len) {
+        if (nl_mqtt_out_append(client, buf + sent, len - sent) != 0) return -1;
     }
     if (client->server) client->server->stats.bytes_sent += (uint32_t)len;
     return 0;
@@ -2990,6 +3094,7 @@ static void nl_mqtt_server_disconnect_client_internal(nl_mqtt_server_t* srv,
 
     free(client->recv_buf);
     free(client->out_scratch);
+    free(client->out_buf);
     free(client);
 }
 
@@ -3118,6 +3223,7 @@ static void nl_mqtt_server_handle_client(nl_mqtt_server_t* srv,
     char tmp[4096];
     int received = nl_mqtt_server_client_recv(client, tmp, sizeof(tmp));
 
+    if (received == -2) return;   // 非阻塞：暂无数据（连接保持）
     if (received <= 0) {
         // Client disconnected
         if (client->connected) {
@@ -3230,6 +3336,7 @@ void nl_mqtt_server_destroy(nl_mqtt_server_t* server) {
 #endif
         free(client->recv_buf);
         free(client->out_scratch);
+        free(client->out_buf);
         free(client);
         client = next;
     }
@@ -4420,40 +4527,75 @@ done:
 // Event Loop API
 // ============================================================
 
-#ifndef _WIN32
-// 在 poll() 结果数组中查询某 fd 是否可读/异常
-static int nl_poll_ready(struct pollfd* pfds, size_t nf, int fd) {
-    for (size_t i = 0; i < nf; i++) {
-        if (pfds[i].fd == fd) {
-            return (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
-        }
-    }
-    return 0;
-}
-#endif
-
-// 单步事件循环：接受新连接 + 处理可读客户端 + 保活超时清理。
-// timeout_ms < 0 表示无限阻塞；返回本次处理的事件数，负值为错误码。
-// POSIX 使用 poll()(无 FD_SETSIZE 上限)；Windows 使用 select()。
+/* 单步事件循环：接受新连接 + 处理可读/可写客户端 + 保活超时清理。
+ * timeout_ms < 0 表示无限阻塞；返回本次处理的事件数，负值为错误码。
+ * POSIX 使用 poll()（无 FD_SETSIZE 上限）；Windows 使用 select()。
+ *
+ * 等待（poll/select）在全局 API 递归锁之外进行：其它线程的 publish /
+ * disconnect / stop 调用不再被事件循环的等待阻塞（原实现整轮持锁，
+ * 外部调用最坏要等 timeout_ms 加事件处理时间）。等待前在锁内复制本轮
+ * 关注的 (fd, client id) 与写关注；等待返回后重新加锁，按快照中的
+ * (id, fd) 匹配当前连接表处理，已断开或被复用的连接不会被误处理。 */
 int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     if (!server) return -1;
+
+    typedef struct nl_mqtt_poll_ent {
+        int      fd;
+        uint32_t id;          /* 客户端 id；监听项为 0 */
+        int      is_listen;
+        int      want_write;
+        int      r;           /* 读就绪 */
+        int      w;           /* 写就绪 */
+    } nl_mqtt_poll_ent_t;
+
     NL_SRV_LOCK(server);
+    if (!server->running) { NL_SRV_UNLOCK(server); return NL_MQTT_SERVER_ERR_NOT_RUNNING; }
 
-    int result;
-    if (!server->running) { result = NL_MQTT_SERVER_ERR_NOT_RUNNING; goto done; }
+    int listen_fd = (server->listen_sock >= 0) ? (int)server->listen_sock : -1;
+    size_t en = 0;
+    for (nl_mqtt_server_client_t* c = server->clients; c; c = c->next) en++;
+    if (listen_fd >= 0) en++;
 
-    int events = 0;
-
-#if defined(_WIN32)
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    if (server->listen_sock >= 0) {
-        FD_SET((SOCKET)server->listen_sock, &readfds);   /* fd_t→SOCKET 显式转换消 -Wsign-compare */
+    nl_mqtt_poll_ent_t stack_ent[64];
+    nl_mqtt_poll_ent_t* ent = (en <= 64) ? stack_ent
+                                          : (nl_mqtt_poll_ent_t*)malloc(en * sizeof(*ent));
+    if (en > 64 && !ent) { NL_SRV_UNLOCK(server); return -1; }
+    size_t ei = 0;
+    if (listen_fd >= 0) {
+        ent[ei].fd = listen_fd; ent[ei].id = 0; ent[ei].is_listen = 1;
+        ent[ei].want_write = 0; ent[ei].r = 0; ent[ei].w = 0; ei++;
     }
     for (nl_mqtt_server_client_t* c = server->clients; c; c = c->next) {
-        if (c->sock >= 0) {
-            FD_SET((SOCKET)c->sock, &readfds);
+        if (c->sock < 0) continue;
+        ent[ei].fd = (int)c->sock;
+        ent[ei].id = c->id;
+        ent[ei].is_listen = 0;
+        ent[ei].want_write = (c->out_buf && c->out_off < c->out_len) ? 1 : 0;
+        ent[ei].r = 0; ent[ei].w = 0;
+        ei++;
+    }
+    nl_mqtt_poll_ent_t* ent_p = ent;
+    size_t nent = ei;
+    NL_SRV_UNLOCK(server);
+
+    /* ---- 锁外等待：只读快照中的 fd 与本线程私有数组，不触碰共享链表 ---- */
+#if defined(_WIN32)
+    fd_set readfds, writefds;
+    FD_ZERO(&readfds);
+    FD_ZERO(&writefds);
+    if (nent == 0) {
+        struct timeval tv0;
+        struct timeval* ptv0 = NULL;
+        if (timeout_ms >= 0) {
+            tv0.tv_sec = timeout_ms / 1000;
+            tv0.tv_usec = (timeout_ms % 1000) * 1000;
+            ptv0 = &tv0;
         }
+        (void)select(0, NULL, NULL, NULL, ptv0);
+    }
+    for (size_t i = 0; i < nent; i++) {
+        FD_SET((SOCKET)ent_p[i].fd, &readfds);
+        if (ent_p[i].want_write) FD_SET((SOCKET)ent_p[i].fd, &writefds);
     }
     struct timeval tv;
     struct timeval* ptv = NULL;
@@ -4462,68 +4604,117 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
         tv.tv_usec = (timeout_ms % 1000) * 1000;
         ptv = &tv;
     }
-    int nready = select(0, &readfds, NULL, NULL, ptv);
-    if (nready < 0) { result = -2; goto done; }
-#define NL_READY(fd) FD_ISSET((fd), &readfds)
+    int nready = (nent == 0) ? 0 : select(0, &readfds, &writefds, NULL, ptv);
+    if (nready < 0) {
+        if (ent_p != stack_ent) free(ent_p);
+        return -2;
+    }
+    if (nent > 0) {
+        for (size_t i = 0; i < nent; i++) {
+            ent_p[i].r = FD_ISSET((SOCKET)ent_p[i].fd, &readfds) ? 1 : 0;
+            ent_p[i].w = ent_p[i].want_write && FD_ISSET((SOCKET)ent_p[i].fd, &writefds) ? 1 : 0;
+        }
+    }
 #else
-    size_t cap = 1;
-    for (nl_mqtt_server_client_t* c = server->clients; c; c = c->next) cap++;
-    if (cap > server->pollfds_cap) {
-        // 仅增长不收缩：复用工作区，避免每轮 poll 的 malloc/free
-        struct pollfd* np = (struct pollfd*)realloc(server->pollfds,
-                                                    cap * sizeof(struct pollfd));
-        if (!np) { result = -1; goto done; }
-        server->pollfds = np;
-        server->pollfds_cap = cap;
+    struct pollfd stack_pfds[64];
+    struct pollfd* pfds = (nent <= 64) ? stack_pfds
+                                       : (struct pollfd*)malloc(nent * sizeof(*pfds));
+    if (nent > 64 && !pfds) {
+        if (ent_p != stack_ent) free(ent_p);
+        return -1;
     }
-    struct pollfd* pfds = (struct pollfd*)server->pollfds;
-    size_t nf = 0;
-    if (server->listen_sock >= 0) {
-        pfds[nf].fd = server->listen_sock; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++;
+    for (size_t i = 0; i < nent; i++) {
+        pfds[i].fd = ent_p[i].fd;
+        pfds[i].events = (short)(POLLIN | (ent_p[i].want_write ? POLLOUT : 0));
+        pfds[i].revents = 0;
     }
-    for (nl_mqtt_server_client_t* c = server->clients; c; c = c->next) {
-        if (c->sock >= 0) { pfds[nf].fd = c->sock; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+    int nready = poll(pfds, (nfds_t)nent, timeout_ms);
+    if (nready < 0) {
+        if (pfds != stack_pfds) free(pfds);
+        if (ent_p != stack_ent) free(ent_p);
+        return -2;
     }
-    int nready = poll(pfds, (nfds_t)nf, timeout_ms);
-    if (nready < 0) { result = -2; goto done; }
-#define NL_READY(fd) nl_poll_ready(pfds, nf, (fd))
+    for (size_t i = 0; i < nent; i++) {
+        ent_p[i].r = (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
+        ent_p[i].w = ent_p[i].want_write &&
+                     (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP)) ? 1 : 0;
+    }
+    if (pfds != stack_pfds) free(pfds);
 #endif
 
-    // 1) 接受新连接
-    if (server->listen_sock >= 0 && NL_READY(server->listen_sock)) {
-        struct sockaddr_in peer;
-        memset(&peer, 0, sizeof(peer));
+    /* ---- 等待结束回到锁内：状态可能已由其它线程改变 ---- */
+    NL_SRV_LOCK(server);
+    if (!server->running) {
+        NL_SRV_UNLOCK(server);
+        if (ent_p != stack_ent) free(ent_p);
+        return NL_MQTT_SERVER_ERR_NOT_RUNNING;
+    }
+
+    int result = 0;
+    int events = 0;
+
+    // 1) 接受新连接（监听 fd 与快照一致且读就绪）
+    if (listen_fd >= 0 && server->listen_sock >= 0 &&
+        listen_fd == (int)server->listen_sock) {
+        int ready = 0;
+        for (size_t i = 0; i < nent; i++) {
+            if (ent_p[i].is_listen && ent_p[i].fd == listen_fd && ent_p[i].r) { ready = 1; break; }
+        }
+        if (ready) {
+            struct sockaddr_in peer;
+            memset(&peer, 0, sizeof(peer));
 #ifdef _WIN32
-        int plen = (int)sizeof(peer);
+            int plen = (int)sizeof(peer);
 #else
-        socklen_t plen = sizeof(peer);
+            socklen_t plen = sizeof(peer);
 #endif
-        fd_t sock = (fd_t)accept(server->listen_sock, (struct sockaddr*)&peer, &plen);
-        if (sock >= 0) {
-            if (server->active_clients >= server->max_clients) {
-                closesocket_close(sock);   // 修复 A3：超出并发上限（按在线数）直接拒绝
-            } else {
-                nl_mqtt_server_client_t* nc = nl_mqtt_server_create_client(server, sock);
-                if (!nc) {
-                    closesocket_close(sock);
-                } else if (server->tls_enabled &&
-                           nl_mqtt_server_tls_accept(server, nc) != 0) {
-                    nl_mqtt_server_disconnect_client_internal(server, nc, 0);   // TLS 握手失败
+            fd_t sock = (fd_t)accept(server->listen_sock, (struct sockaddr*)&peer, &plen);
+            if (sock >= 0) {
+                if (server->active_clients >= server->max_clients) {
+                    closesocket_close(sock);   // 超出并发上限（按在线数）直接拒绝
+                } else {
+                    nl_mqtt_server_client_t* nc = nl_mqtt_server_create_client(server, sock);
+                    if (!nc) {
+                        closesocket_close(sock);
+                    } else if (server->tls_enabled &&
+                               nl_mqtt_server_tls_accept(server, nc) != 0) {
+                        nl_mqtt_server_disconnect_client_internal(server, nc, 0);   // TLS 握手失败
+                    }
                 }
+                events++;
             }
-            events++;
         }
     }
 
-    // 2) 处理已连接客户端：handle_client 可能释放当前节点，故先保存 next
+    // 2) 处理已连接客户端：读就绪 → handle_client（可能释放当前节点，先存 next）；
+    //    写就绪且有待发队列 → flush_out；其余情况按原语义检查保活超时。
     nl_mqtt_server_client_t* c = server->clients;
     while (c) {
         nl_mqtt_server_client_t* next = c->next;
-
-        if (c->sock >= 0 && NL_READY(c->sock)) {
+        int r = 0, w = 0;
+        for (size_t i = 0; i < nent; i++) {
+            if (!ent_p[i].is_listen && ent_p[i].id == c->id &&
+                ent_p[i].fd == (int)c->sock) {
+                r = ent_p[i].r; w = ent_p[i].w;
+                break;
+            }
+        }
+        if (r) {
             nl_mqtt_server_handle_client(server, c);   // 注意：可能 free(c)
             events++;
-        } else if (c->connected && c->keep_alive > 0) {
+            c = next;
+            continue;
+        }
+        if (w && c->out_buf && c->out_off < c->out_len) {
+            if (nl_mqtt_server_flush_out(c) != 0) {
+                nl_mqtt_server_disconnect_client_internal(server, c, 1);
+                events++;
+                c = next;
+                continue;
+            }
+            events++;
+        }
+        if (c->connected && c->keep_alive > 0) {
             time_t now = time(NULL);
             time_t limit = (time_t)((c->keep_alive * 3) / 2);   // 1.5 倍保活窗口
             if (limit > 0 && now - c->last_activity > limit) {
@@ -4553,12 +4744,10 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     }
 
     result = events;
-
-done:
     NL_SRV_UNLOCK(server);
+    if (ent_p != stack_ent) free(ent_p);
     return result;
 }
-#undef NL_READY
 
 // 阻塞式事件循环：重复 poll 直到 nl_mqtt_server_stop() 将 running 置 0。
 int nl_mqtt_server_run(nl_mqtt_server_t* server) {
@@ -4567,7 +4756,11 @@ int nl_mqtt_server_run(nl_mqtt_server_t* server) {
 
     while (server->running) {
         int rc = nl_mqtt_server_poll(server, 100);
-        if (rc < 0) return rc;
+        if (rc < 0) {
+            /* 被其它线程 stop() 时 poll 返回未运行错误：视为正常结束 */
+            if (!server->running) return 0;
+            return rc;
+        }
     }
     return 0;
 }

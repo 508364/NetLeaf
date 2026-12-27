@@ -22,6 +22,7 @@
 #include "netleaf_mqtt.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -29,7 +30,25 @@
     static void nl_sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
     #include <sys/select.h>
+    #include <pthread.h>
+    #include <sys/time.h>
     static void nl_sleep_ms(int ms) { usleep((unsigned int)(ms) * 1000u); }
+#endif
+
+/* 并发用例（POSIX）：在独立线程里跑一次 nl_mqtt_server_poll(大超时)，
+ * 主线程测外部 API（publish/stop）是否被等待阻塞。 */
+#ifndef _WIN32
+static double nb_monotonic_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+}
+struct poll_wait_arg { nl_mqtt_server_t* srv; int timeout_ms; int rc; };
+static void* poll_wait_thread(void* p) {
+    struct poll_wait_arg* a = (struct poll_wait_arg*)p;
+    a->rc = nl_mqtt_server_poll(a->srv, a->timeout_ms);
+    return NULL;
+}
 #endif
 
 #define TEST_PORT 18831
@@ -45,6 +64,8 @@
 #define TEST_PORT11 18841  /* MQTT 5.0 主题别名 */
 #define TEST_PORT12 18842  /* 增量落盘(快照 + 变更追加) */
 #define TEST_PORT13 18843  /* MQTT 5.0 增补(能力/共享/NoLocal/原因码/QoS3/AUTH) */
+#define TEST_PORT14 18844  /* 并发：poll 等待不持锁（外部 publish/stop 不被阻塞） */
+#define TEST_PORT15 18845  /* 慢客户端写队列：不读数据的客户端不阻塞事件循环 */
 
 #ifdef _WIN32
     #define RAW_CLOSE closesocket
@@ -1421,6 +1442,127 @@ int main(void) {
 
         RAW_CLOSE(rc);
         nl_mqtt_server_destroy(srv11);
+    }
+
+    /* 14) 并发：事件循环 poll 等待不持有全局 API 锁
+     *     （修复前 poll 整轮持锁：外部 publish/stop 会被等待阻塞到 timeout） */
+#ifndef _WIN32
+    {
+        printf("\n[用例] 并发：poll 等待期间外部 publish/stop 不被阻塞\n");
+        nl_mqtt_server_t* srv12 = nl_mqtt_server_create();
+        nl_mqtt_server_config_t cfg12;
+        memset(&cfg12, 0, sizeof(cfg12));
+        cfg12.port = TEST_PORT14;
+        cfg12.max_clients = 8;
+        expect_int("并发测试服务端启动", nl_mqtt_server_start(srv12, &cfg12), 0);
+
+        pthread_t th;
+        struct poll_wait_arg wa;
+        wa.srv = srv12; wa.timeout_ms = 1200; wa.rc = -999;
+        expect_true("创建 poll 等待线程", pthread_create(&th, NULL, poll_wait_thread, &wa) == 0);
+        nl_sleep_ms(150);   /* 让 poll 线程进入等待 */
+
+        double t0 = nb_monotonic_ms();
+        int prc = nl_mqtt_server_publish(srv12, "lockfree/t", "x", 1, 0, 0);
+        double pub_ms = nb_monotonic_ms() - t0;
+        expect_int("poll 等待期间 publish 返回成功", prc, 0);
+        expect_true("publish 未被 poll 等待阻塞 (<400ms)", pub_ms < 400.0);
+
+        t0 = nb_monotonic_ms();
+        int stc = nl_mqtt_server_stop(srv12);
+        double stop_ms = nb_monotonic_ms() - t0;
+        expect_int("poll 等待期间 stop 返回成功", stc, 0);
+        expect_true("stop 未被 poll 等待阻塞 (<400ms)", stop_ms < 400.0);
+
+        pthread_join(th, NULL);
+        expect_true("poll 等待线程在停止后返回错误码", wa.rc <= 0);
+        nl_mqtt_server_destroy(srv12);
+    }
+#endif
+
+    /* 15) 慢客户端写队列：不读数据的客户端不阻塞服务端事件循环，
+     *     正常订阅者仍能收到 256KB 大负载（服务端写队列 + POLLOUT 续发） */
+    {
+        printf("\n[用例] 慢客户端写队列：不读数据的连接不阻塞事件循环\n");
+        nl_mqtt_server_t* srv13 = nl_mqtt_server_create();
+        nl_mqtt_server_config_t cfg13;
+        memset(&cfg13, 0, sizeof(cfg13));
+        cfg13.port = TEST_PORT15;
+        cfg13.max_clients = 8;
+        expect_int("慢客户端测试服务端启动", nl_mqtt_server_start(srv13, &cfg13), 0);
+
+        /* 慢客户端：小接收缓冲；订阅后不再读取任何数据 */
+        rsock_t slow = socket(AF_INET, SOCK_STREAM, 0);
+        expect_true("慢客户端 socket 创建", slow >= 0);
+        int rcvbuf = 4096;
+        if (slow >= 0)
+            setsockopt(slow, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvbuf, sizeof(rcvbuf));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(TEST_PORT15);
+        sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+        int slow_ok = (slow >= 0 && connect(slow, (struct sockaddr*)&sa, sizeof(sa)) == 0);
+        expect_true("慢客户端连接服务端", slow_ok);
+
+        unsigned char cbuf[256];
+        unsigned char sacc[1024];
+        size_t sl_acc = 0;
+        int spubs = 0, sdups = 0, spresent = -1;
+        if (slow_ok) {
+            send(slow, (char*)cbuf, raw_build_connect(cbuf, "SLOW", 1), 0);
+            expect_true("慢客户端 CONNACK",
+                        raw_wait_connack(srv13, slow, sacc, &sl_acc, 300, &spresent));
+            sl_acc = 0;
+            send(slow, (char*)cbuf, raw_build_subscribe(cbuf, "slow/t", 0, 1), 0);
+            raw_pump(srv13, slow, sacc, &sl_acc, 200, &spubs, &sdups);
+            /* 此后不再读取慢客户端：其接收缓冲保持满/不消费 */
+        }
+
+        nl_mqtt_client_t* nc = nl_mqtt_create();
+        expect_true("正常客户端创建", nc != NULL);
+        if (nc) {
+            nl_mqtt_set_protocol_version(nc, NL_MQTT_PROTOCOL_V3_1_1);
+            nl_mqtt_connect_opts_t co;
+            memset(&co, 0, sizeof(co));
+            co.client_id = "FAST";
+            co.keep_alive = 60;
+            co.clean_session = 1;
+            expect_int("正常客户端发起连接",
+                       nl_mqtt_connect(nc, "127.0.0.1", TEST_PORT15, &co, on_connect_cb), 0);
+            pump_until_connected(srv13, nc, 200);
+            expect_int("正常客户端已连接", (long)nl_mqtt_get_status(nc), (long)NL_MQTT_CONNECTED);
+            nl_mqtt_sub_opts_t so;
+            memset(&so, 0, sizeof(so));
+            so.qos = 0;
+            expect_true("正常客户端订阅",
+                        nl_mqtt_subscribe(nc, "slow/t", &so, on_message, NULL) >= 0);
+            pump(srv13, nc, 20);
+
+            size_t big_len = 256u * 1024u;
+            char* big = (char*)malloc(big_len);
+            expect_true("大负载分配", big != NULL);
+            if (big) {
+                memset(big, 'B', big_len);
+                big[0] = 'B'; big[1] = 'I'; big[2] = 'G';
+                g_msg_count = 0;
+                g_msg_payload[0] = '\0';
+                double t0 = nb_monotonic_ms();
+                int prc = nl_mqtt_server_publish(srv13, "slow/t", big, big_len, 0, 0);
+                double pub_ms = nb_monotonic_ms() - t0;
+                expect_int("慢客户端在线时大负载发布返回 0", prc, 0);
+                expect_true("大负载发布未被慢客户端阻塞 (<1000ms)", pub_ms < 1000.0);
+                pump(srv13, nc, 400);   /* 驱动正常客户端收完 256KB（服务端 POLLOUT 续发） */
+                expect_true("正常客户端收到大负载消息", g_msg_count >= 1);
+                expect_true("大负载内容以 BIG 开头", strncmp(g_msg_payload, "BIG", 3) == 0);
+                free(big);
+            }
+            nl_mqtt_destroy(nc);
+        }
+        if (slow_ok) RAW_CLOSE(slow);
+        pump(srv13, NULL, 20);
+        nl_mqtt_server_stop(srv13);
+        nl_mqtt_server_destroy(srv13);
     }
 
     printf("\n=== 结果：%d/%d 通过，%d 失败 ===\n",
