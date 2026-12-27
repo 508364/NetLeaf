@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/27-2d（2026-12-27）
+
+### Web 引擎迁移队列无锁化（nl_mpmc_ring 批次环）
+
+- Linux/macOS 引擎的线程内连接迁移队列由自旋锁保护的 `mig_head` 单链表改为无锁批次环 `mig_ring`（`nl_mpmc_ring`，容量 512）：源引擎在安全点把一批导出项封成 `pr_mig_batch_t`（项链表 + pending/skipped/src_failed/t0_ms 账目）一次 `nl_ring_push` 入目标环；目标引擎在安全点与启动自检以 `nl_ring_pop` 消费整批导入并打迁移完成日志，账目语义保持不变。
+- 环满/批次分配失败（源侧已摘槽、摘事件）：按导入失败处理，关闭 fd、释放随项转移的缓冲与 TLS 句柄，记 ERROR 并打迁移完成日志（moved=0）；引擎退出时先弹出清空所有批次再销毁环。
+- 回归：`WebEngineTest` 154 项、`TlsMigrationTest` 13 项（含 TLS 隧道槽迁移日志断言）通过；glibc 与 musl `ctest` **19/19**。
+
+### 懒加载模块状态表无锁化（Linux/macOS/Windows）
+
+- `netleaf_lazy_*` 三平台实现的 `g_lazy_enabled`、`g_loaded_modules`、`g_enabled_modules`、`g_module_status[]`、`g_thread_count` 改为 `__atomic_*` 读写：`nl_lazy_is_enabled`、`nl_lazy_is_module_loaded`、`nl_lazy_get_module_status`、`nl_lazy_get_thread_count`、`preload` 首查与 `load_*_module` 快路径均无锁；`g_lazy_mutex` 仅保留给加载/卸载状态转换与 `clear_all_cache` 慢路径。
+- 验证：`test_all`（含懒加载断言）ALL TESTS PASSED；glibc 与 musl 构建通过；Windows mingw 语法检查与 macOS clang 语法检查通过。
+- 版本号：`3.1.2-12/27-2d`。
+
 ## v3.1.2-12/27-2c（2026-12-27）
 
 ### MQTT 服务端 TLS 握手非阻塞化

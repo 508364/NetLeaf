@@ -408,6 +408,12 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/27-2d（2026-12-27）
+
+- **Web 引擎迁移队列无锁化**：Linux/macOS 引擎迁移队列由自旋锁单链表改为 `nl_mpmc_ring` 批次环（源入批、目标整批导入；环满按导入失败回收；退出清空后销毁）。
+- **懒加载状态表无锁化**：Linux/macOS/Windows 懒加载模块的启用/加载/状态/线程数字段改原子读写，查询与加载快路径无锁。
+- **验证**：glibc/musl `ctest` 19/19；`WebEngineTest` 154 项、`TlsMigrationTest` 13 项、`test_all` 通过；macOS/Windows 语法检查通过。
+
 ### v3.1.2-12/27-2c（2026-12-27）
 
 - **MQTT 服务端 TLS 握手非阻塞化**：`nl_mqtt_server_tls_accept` 改为非阻塞推进（WANT_READ/WANT_WRITE 挂起、事件循环按读写关注推进、完成后恢复阻塞会话），`handle_connection` 用同步等待兼容；修正 `tls_handshake_timeout_sec<=0` 语义与旧常量名 `nl_tls2_OK`→`NL_TLS2_OK`。
@@ -492,6 +498,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/27-2d | 2026-12-27 | Web 引擎迁移队列无锁化（Linux/macOS，nl_mpmc_ring 批次环替代自旋锁链表）与懒加载状态表无锁化（三平台原子读写）；glibc/musl ctest 19/19，WebEngineTest 154、TlsMigrationTest 13 项通过 |
 | 3.1.2-12/27-2c | 2026-12-27 | MQTT 服务端 TLS 握手非阻塞化（WANT_READ/WANT_WRITE 挂起、事件循环推进、超时语义修正、handle_connection 同步兼容）；修正旧常量名 nl_tls2_OK；TLS 分支 Linux/Windows 语法检查通过（本机无法构建 tls2） |
 | 3.1.2-12/27-2b | 2026-12-27 | MQTT 服务端事件循环去阻塞：poll/select 等待移出全局锁（外部 publish/stop 不被阻塞），裸 TCP 客户端非阻塞 + 每连接写队列（4MB 上限 + POLLOUT 续发，慢客户端不阻塞事件循环）；新增并发/慢客户端用例（断言 133）；glibc/musl ctest 19/19 |
 | 3.1.2-12/26-2a | 2026-12-26 | 公共层限时建连（非阻塞 connect + poll）与 H2 桥接限时；macOS 引擎域名异步解析和非阻塞建连；Windows IOCP 引擎 DNS 解析线程 + ConnectEx CONNECT；修复多候选快速失败与解析直连时上游 fd 注册；`WebEngineTest` 154 项断言 |

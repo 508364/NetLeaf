@@ -36,6 +36,7 @@
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
 #include "../common/nl_px_tls_owner.h"
+#include "../common/nl_mpmc_ring.h"   /* 无锁迁移批次环 */
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
 #include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 #include "nl_rest.h"                  /* REST 路由（nl_server / web 引擎共用） */
@@ -1970,11 +1971,12 @@ typedef struct {
     unsigned long accept_total;  // 累计 accept 数（scaler 新连接速率信号；仅监听线程写）
     /* ---- 第104轮阶段二：线程内连接迁移（fd 转移，TODO 阶段二）----
      * scaler 扩容后通知连接最多的实例（mig_to）把空闲连接导出到新实例；
-     * 目标实例经 mig_head 队列消费导入。队列：单生产者（源/目标引擎在
-     * 各自安全点）目标引擎消费，自旋锁保护（memset 0 = 释放态，免 init）。 */
+     * 目标实例经无锁批次环 mig_ring 消费导入：源引擎（可多个）在各自安全点
+     * 把一批导出项封成一个 pr_mig_batch 入环，目标引擎在安全点/唤醒自检时
+     * 出环导入（nl_mpmc_ring，无自旋锁；每批账目随 batch 携带）。 */
     volatile int mig_to;         // scaler→源引擎：迁移目标实例槽号（-1=无；原子）
-    int mig_lock;                // 交接队列自旋锁（0=空闲）
-    struct pr_mig_item* mig_head; // 待导入队列头（持锁访问；非空=有待消费）
+    nl_mpmc_ring_t mig_ring;     // 待导入批次环（元素 pr_mig_batch_t*）
+    int mig_ring_inited;         // 1=环已初始化（初始化失败时迁移禁用）
     // 回指针
     nl_web_server_t* server;
 } nl_web_macos_engine_t;
@@ -1998,7 +2000,7 @@ typedef struct pr_mig_item {
     int  skipped;              // 本批导出被拒数（首项有效，源侧循环后定稿再入队）
     int  src_failed;           // 源侧内部失败数（首项有效，同上——账目组成部分）
     int64_t t0_ms;             // 迁移开始时刻（首项有效，单调钟）
-    int  meta;                 // 1=首项（携带元数据）
+    int  meta;                 // 历史字段（批次元数据已迁至 pr_mig_batch_t，保留占位）
     /* ---- 槽位状态（与 accept 初始化同源）---- */
     char     peer_ip[48];
     uint8_t  state;            // PR_ST_* 位（完整拷贝，空闲态=PR_ST_ACTIVE）
@@ -2020,6 +2022,15 @@ typedef struct pr_mig_item {
     int      acc_st;
     struct pr_mig_item* next;
 } pr_mig_item_t;
+
+/* 迁移批次：把一批导出项作为一个无锁环元素入目标引擎。
+ * 元数据与批次绑定（不依赖链表首项），目标侧一轮消费整批再打迁移完成日志
+ * （账目：pending == moved + skipped + failed，与旧实现一致）。 */
+typedef struct pr_mig_batch {
+    struct pr_mig_item* head;   // 本批导出项链表
+    int  pending, skipped, src_failed;
+    int64_t t0_ms;
+} pr_mig_batch_t;
 
 struct nl_web_server {
     int port;
@@ -2942,6 +2953,23 @@ static int pr_mig_export(nl_web_macos_engine_t* eng, int idx, pr_mig_item_t* it,
     return 0;
 }
 
+/* 丢弃一个未能导入目标的迁移项：关闭 fd、释放随项转移的缓冲与 TLS 句柄。 */
+static void pr_mig_item_drop(pr_mig_item_t* it) {
+    if (!it) return;
+    if (it->is_tls) {
+        if (it->cfd >= 0) close(it->cfd);
+        if (it->ufd > 0) close(it->ufd);
+        free(it->hbuf); free(it->hbuf_out); free(it->up_buf);
+        free(it->up_key); free(it->acc);
+        if (it->tls_owner && nl_px_tls_owner_orphan(it->tls_owner, &g_pr_tls_ops))
+            nl_px_tls_owner_destroy(it->tls_owner);
+    } else {
+        if (it->cfd >= 0) close(it->cfd);
+        free(it->hbuf);
+    }
+    free(it);
+}
+
 /* 源侧安全点：按 TODO 步骤4/6 扫描空闲槽、限量导出、入目标队列。 */
 static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
     nl_web_server_t* s = eng->server;
@@ -2951,6 +2979,7 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
     if (__atomic_load_n(&dst->scale_state, __ATOMIC_ACQUIRE) != 1) return;
     int dst_cap = __atomic_load_n(&dst->cap, __ATOMIC_ACQUIRE);
     if (dst_cap <= 0) return;      /* 目标引擎尚未完成 init：保留 mig_to 稍后重试 */
+    if (!dst->mig_ring_inited) return;  /* 目标迁移环未初始化：保留 mig_to 稍后重试 */
     if (!__atomic_compare_exchange_n(&eng->mig_to, &dst_idx, -1, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
@@ -3019,18 +3048,24 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
         pr_free_slot(eng, cand[i]);
         arr[n_ok++] = it;
     }
-    for (int i = 0; i < n_ok; i++) {   /* 第二遍：元数据定稿后才挂进目标队列 */
+    pr_mig_item_t* head = NULL;
+    pr_mig_item_t** tail_pp = &head;
+    for (int i = 0; i < n_ok; i++) {   /* 第二遍：元数据定稿后链成批次 */
         pr_mig_item_t* it = arr[i];
-        it->pending = m;
         it->src_eng = eng->idx;
-        it->skipped = skipped;
-        it->src_failed = src_failed;
-        it->t0_ms = t0;
-        it->meta = (i == 0) ? 1 : 0;
-        while (__sync_lock_test_and_set(&dst->mig_lock, 1)) { }
-        it->next = dst->mig_head;
-        dst->mig_head = it;
-        __sync_lock_release(&dst->mig_lock);
+        it->next = NULL;
+        *tail_pp = it;
+        tail_pp = &it->next;
+    }
+    pr_mig_batch_t* batch = (pr_mig_batch_t*)calloc(1, sizeof(*batch));
+    int queued = 0;
+    if (batch) {
+        batch->head = head;
+        batch->pending = m;
+        batch->skipped = skipped;
+        batch->src_failed = src_failed;
+        batch->t0_ms = t0;
+        queued = (nl_ring_push(&dst->mig_ring, batch) == NL_RING_OK);
     }
     free(arr);
     free(cand);
@@ -3041,27 +3076,44 @@ static void pr_mig_src_flush(nl_web_macos_engine_t* eng) {
                          0, skipped, src_failed, (long long)(pr_pool_now_ms() - t0));
         return;
     }
+    if (!queued) {
+        /* 环满/批次分配失败：本批无法入目标（源侧已摘槽/摘事件），
+         * 按导入失败处理：关闭 fd、释放随项资源，账目 moved=0。 */
+        nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_MIGRATE_FAIL,
+                         "Web: migration failed: target queue unavailable (engine %d -> %d, %d item(s) dropped)",
+                         eng->idx, dst_idx, n_ok);
+        pr_mig_item_t* mi = head;
+        while (mi) {
+            pr_mig_item_t* nx = mi->next;
+            pr_mig_item_drop(mi);
+            mi = nx;
+        }
+        free(batch);
+        nl_log_localized(NL_LOG_INFO, NL_LOGMSG_MIGRATE_DONE,
+                         "Web: migration done (moved %d, skipped %d, failed %d, %lldms)",
+                         0, skipped, n_ok + src_failed, (long long)(pr_pool_now_ms() - t0));
+        return;
+    }
     int dst_wp = __atomic_load_n(&dst->wake_pipe[1], __ATOMIC_ACQUIRE);
     if (dst_wp > 0) {              /* 唤醒目标引擎（安全点消费）；-1/0=目标线程
-                                     * 尚未建 pipe，靠其安全点自检 mig_head 兜底 */
+                                     * 尚未建 pipe，靠其安全点自检迁移环兜底 */
         char b = 1;
         ssize_t wn = write(dst_wp, &b, 1);
-        (void)wn;                   /* 失败则目标下轮自检 mig_head 兜底 */
+        (void)wn;                   /* 失败则目标下轮自检环兜底 */
     }
 }
 
 /* 目标侧安全点：消费交接项、分配槽、导入状态、挂 kqueue；打 done/ERROR 日志。 */
 static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
-    while (__sync_lock_test_and_set(&eng->mig_lock, 1)) { }
-    pr_mig_item_t* it = eng->mig_head;
-    eng->mig_head = NULL;
-    __sync_lock_release(&eng->mig_lock);
-    if (!it) return;
-
-    /* 本批元数据在首项（源侧定稿后入队，meta 恰为首项） */
-    int pending = it->pending, skipped = it->skipped;
-    int src_failed = it->src_failed;
-    int64_t t0 = it->t0_ms;
+    if (!eng->mig_ring_inited) return;
+    void* p = NULL;
+    while (nl_ring_pop(&eng->mig_ring, &p) == NL_RING_OK) {
+    pr_mig_batch_t* batch = (pr_mig_batch_t*)p;
+    if (!batch) continue;
+    pr_mig_item_t* it = batch->head;
+    int pending = batch->pending, skipped = batch->skipped;
+    int src_failed = batch->src_failed;
+    int64_t t0 = batch->t0_ms;
     int moved = 0, failed = 0;
     while (it) {
         pr_mig_item_t* nx = it->next;
@@ -3170,6 +3222,8 @@ static void pr_mig_dst_drain(nl_web_macos_engine_t* eng) {
                      moved, skipped, failed + src_failed,
                      (long long)(pr_pool_now_ms() - t0));
     (void)pending;   /* 账目：pending == moved + skipped + failed（验收断言，done 三字段直读） */
+    free(batch);
+    }
 }
 
 // 非阻塞泵：先补发上次未发完的余量（pr_remain），再读新数据转发。
@@ -4108,6 +4162,16 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->kqfd = kqueue();
     if (eng->kqfd < 0) return;
 
+    /* 无锁迁移批次环（源引擎入队、本引擎消费；初始化失败仅禁用迁移） */
+    if (nl_ring_init(&eng->mig_ring, 512) == NL_RING_OK) {
+        eng->mig_ring_inited = 1;
+    } else {
+        eng->mig_ring_inited = 0;
+        nl_log(NL_LOG_WARN,
+               "Web: migration queue init failed (engine %d); connection migration disabled",
+               eng->idx);
+    }
+
     // 初始化 ring 容量（P6: 多实例时按 ring_cap_override 指定，否则 ncpu*64 自动）
     int cap = (ring_cap_override > 0) ? ring_cap_override : nl_web_proxy_ring_capacity();
     __atomic_store_n(&eng->cap, cap, __ATOMIC_RELEASE);
@@ -4217,7 +4281,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
      * dst_wp=0）期间被连接事件唤醒并抢先完成导出入队，此后无人再通知
      * 本线程（scaler 迟到的 write 只唤醒源二次 flush，n_ok=0 早退），
      * 本线程首次 kevent(1s) 超时才自检导入。与 Linux 同构。 */
-    if (__atomic_load_n(&eng->mig_head, __ATOMIC_ACQUIRE))
+    if (eng->mig_ring_inited && nl_ring_size(&eng->mig_ring) > 0)
         pr_mig_dst_drain(eng);
 
     struct kevent events[256];
@@ -5078,29 +5142,27 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
          * 目标实例持有，不存在误关窗口（对应 Linux 版 ENOENT 兜底）。 */
         if (__atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE) >= 0)
             pr_mig_src_flush(eng);
-        if (__atomic_load_n(&eng->mig_head, __ATOMIC_ACQUIRE))
+        if (eng->mig_ring_inited && nl_ring_size(&eng->mig_ring) > 0)
             pr_mig_dst_drain(eng);
     }
 
-    /* 第104轮阶段二：退出时清空待导入队列（项未导入，关闭 fd 防泄漏） */
-    while (1) {
-        while (__sync_lock_test_and_set(&eng->mig_lock, 1)) { }
-        pr_mig_item_t* mi = eng->mig_head;
-        eng->mig_head = mi ? mi->next : NULL;
-        __sync_lock_release(&eng->mig_lock);
-        if (!mi) break;
-        if (mi->is_tls) {
-            if (mi->cfd >= 0) close(mi->cfd);
-            if (mi->ufd > 0) close(mi->ufd);
-            free(mi->hbuf); free(mi->hbuf_out); free(mi->up_buf);
-            free(mi->up_key); free(mi->acc);
-            if (nl_px_tls_owner_orphan(mi->tls_owner, &g_pr_tls_ops))
-                nl_px_tls_owner_destroy(mi->tls_owner);
-        } else {
-            if (mi->cfd >= 0) close(mi->cfd);
-            free(mi->hbuf);
+    /* 第104轮阶段二：退出时清空待导入批次（项未导入，关闭 fd 防泄漏），
+     * 再销毁无锁批次环。 */
+    if (eng->mig_ring_inited) {
+        void* mp = NULL;
+        while (nl_ring_pop(&eng->mig_ring, &mp) == NL_RING_OK) {
+            pr_mig_batch_t* b = (pr_mig_batch_t*)mp;
+            if (!b) continue;
+            pr_mig_item_t* mi = b->head;
+            while (mi) {
+                pr_mig_item_t* nx = mi->next;
+                pr_mig_item_drop(mi);
+                mi = nx;
+            }
+            free(b);
         }
-        free(mi);
+        nl_ring_destroy(&eng->mig_ring);
+        eng->mig_ring_inited = 0;
     }
 
     // 第188轮：退出兜底 —— 引擎异常退出时若本实例 listen fd 仍开着，先关闭（防 fd 泄漏）
