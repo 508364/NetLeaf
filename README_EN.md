@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4g | 2026-12-29 | LinkAgg host reader uses `nl_ipc_recv_timeout` (500ms) and checks running on timeout; LinkAggPullTest passes |
 | 3.1.2-12/29-4f | 2026-12-29 | Added `nl_ipc_send_timeout` / `nl_ipc_recv_timeout` (POSIX timed wait; Windows fallback); LinkAggPullTest updated |
 | 3.1.2-12/29-4e | 2026-12-29 | LinkAgg stop no longer uses self-connect wake on POSIX (pool accept already times out at 500ms; Windows keeps it); LinkAggPullTest passes |
 | 3.1.2-12/29-4d | 2026-12-29 | Added `nl_ipc_connect_timeout` (POSIX non-blocking connect + wait + SO_ERROR; Windows fallback); LinkAggPullTest updated |

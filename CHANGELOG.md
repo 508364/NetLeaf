@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4g（2026-12-29）
+
+### LinkAgg 池宿主读线程可在等待时响应停止
+
+- `src/linkagg/netleaf_linkagg_core.c` 的 `nl_lagg_reader_t` 增加 `server` 指针；`nl_lagg_reader_fill` 从阻塞 `nl_ipc_recv` 改为 `nl_ipc_recv_timeout(..., 500)`：超时且 `server->running` 仍为真时继续等待，服务停止（running=0）时返回 -1 退出循环。
+- 效果：宿主连接线程在等待宿主发送 FETCH/响应期间，最多 500ms 即可感知 `nl_lagg_stop`，不再依赖无超时阻塞读；`nl_lagg_pool_conn_handle` 循环继续以 `server->running` 为条件。
+- 测试：`LinkAggPullTest` 通过（EXIT=0）。
+- 版本号：`3.1.2-12/29-4g`。
+
 ## v3.1.2-12/29-4f（2026-12-29）
 
 ### IPC 限时收发接口

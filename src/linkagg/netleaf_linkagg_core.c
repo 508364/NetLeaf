@@ -1028,6 +1028,7 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_accept_entry) {
 // ------------------------------------------------------------------
 typedef struct {
     void* conn;
+    nl_lagg_server_t* server;
     char buf[NL_LAGG_IO_CHUNK];
     size_t len;
     size_t pos;
@@ -1039,11 +1040,16 @@ static int nl_lagg_reader_fill(nl_lagg_reader_t* r) {
         r->pos = 0;
     }
     if (r->len >= sizeof(r->buf)) return -1;
-    size_t got = 0;
-    if (nl_ipc_recv(r->conn, r->buf + r->len, sizeof(r->buf) - r->len, &got) != 0) return -1;
-    if (got == 0) return -1;
-    r->len += got;
-    return 0;
+    for (;;) {
+        size_t got = 0;
+        if (nl_ipc_recv_timeout(r->conn, r->buf + r->len, sizeof(r->buf) - r->len, &got, 500) != 0) {
+            if (r->server && r->server->running) continue;
+            return -1;
+        }
+        if (got == 0) return -1;
+        r->len += got;
+        return 0;
+    }
 }
 
 static int nl_lagg_reader_line(nl_lagg_reader_t* r, char* out, size_t cap) {
@@ -1087,6 +1093,7 @@ static void nl_lagg_pool_conn_handle(nl_lagg_server_t* server, void* conn) {
     nl_lagg_reader_t* r = (nl_lagg_reader_t*)calloc(1, sizeof(nl_lagg_reader_t));
     if (!r) return;
     r->conn = conn;
+    r->server = server;
 
     char line[NL_LAGG_IPC_LINE_MAX];
     while (server->running) {
