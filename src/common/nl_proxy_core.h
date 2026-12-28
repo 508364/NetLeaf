@@ -326,6 +326,12 @@ typedef struct nl_px_tls_api {
     int   (*conn_write)(void* conn, const void* buf, int len);
     void  (*conn_free)(void* conn);
     int   (*handshake)(int sock, const char* host);                  /* 可选 */
+    /* 可选（非阻塞握手，事件循环驱动）：
+     *   conn_wrap_nb 创建会话但不等待握手；conn_handshake 推进一小步
+     *   (1=完成 / 0=需等待，direction=1读2写 / <0 错)。 */
+    void* (*conn_wrap_nb)(int sock, const char* host, const char** out_alpn);
+    int   (*conn_handshake)(void* conn, int sock, int* want);
+    const char* (*conn_alpn)(void* conn);
     int   client_impl;              /* 1 = 平台已实现 TLS 流式收发 */
 } nl_px_tls_api;
 

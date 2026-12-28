@@ -109,6 +109,87 @@ static long long nlh_now_ms(void) {
  *   out_alpn 可选，返回协商出的 ALPN（指向会话内部存储，随会话释放失效）
  * 返回会话句柄；失败返回 NULL（绝不降级明文）。
  */
+/* 非阻塞创建：只建会话并切非阻塞，不推进握手；由调用方用
+ * nlh_tls_conn_handshake() 在事件循环中逐步推进。失败返回 NULL。 */
+void* nlh_tls_conn_wrap_nb(int sock, const char* host, const char** out_alpn) {
+    if (out_alpn) *out_alpn = NULL;
+    if (sock <= 0 || !NL_HTTPS_TLS_is_available()) return NULL;
+
+    int timeout_ms = nlh_env_int("NETLEAF_TLS_HANDSHAKE_TIMEOUT_MS", 10000, 100);
+    NL_HTTPS_TLS_CTX* tls = NL_HTTPS_TLS_create();
+    if (!tls) return NULL;
+
+    NL_HTTPS_TLS_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.is_server = 0;
+    cfg.handshake_timeout_ms = timeout_ms;
+    cfg.alpn = nlh_env_on("NETLEAF_DISABLE_UPSTREAM_H2") ? nlh_alpn_http11 : nlh_alpn_both;
+    cfg.verify_peer = nlh_env_on("NETLEAF_TLS_VERIFY") ? 1 : 0;
+    cfg.ca_file = getenv("NETLEAF_TLS_CA_FILE");
+
+    if (NL_HTTPS_TLS_configure(tls, &cfg) != NL_HTTPS_TLS_OK) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    if (host && *host && NL_HTTPS_TLS_set_hostname(tls, host) != NL_HTTPS_TLS_OK) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    if (nlh_set_nonblocking(sock) != 0) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    if (NL_HTTPS_TLS_set_nonblocking(tls, 1) != NL_HTTPS_TLS_OK) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+
+    nlh_tls_conn* conn = (nlh_tls_conn*)calloc(1, sizeof(*conn));
+    if (!conn) {
+        NL_HTTPS_TLS_destroy(tls);
+        return NULL;
+    }
+    conn->tls = tls;
+    conn->sock = sock;
+    return conn;
+}
+
+/* 增量推进握手（事件循环调用）：
+ * 返回 1=完成；0=需更多数据（*want: 1=可读 2=可写）；-1=失败。 */
+int nlh_tls_conn_handshake(void* handle, int sock, int* want) {
+    if (want) *want = 0;
+    nlh_tls_conn* conn = (nlh_tls_conn*)handle;
+    if (!conn || !conn->tls) return -1;
+    int r = NL_HTTPS_TLS_handshake_ex(conn->tls, sock, 0);
+    if (r == NL_HTTPS_TLS_OK) {
+        const char* proto = NL_HTTPS_TLS_get_alpn(conn->tls);
+        if (proto && *proto) {
+            size_t n = strlen(proto);
+            if (n >= sizeof(conn->alpn)) n = sizeof(conn->alpn) - 1;
+            memcpy(conn->alpn, proto, n);
+            conn->alpn[n] = '\0';
+        }
+        conn->sock = sock;
+        if (want) *want = 0;
+        return 1;
+    }
+    if (r == NL_HTTPS_TLS_WANT_READ) {
+        if (want) *want = 1;
+        return 0;
+    }
+    if (r == NL_HTTPS_TLS_WANT_WRITE) {
+        if (want) *want = 2;
+        return 0;
+    }
+    return -1;
+}
+
+const char* nlh_tls_conn_alpn(void* handle) {
+    nlh_tls_conn* conn = (nlh_tls_conn*)handle;
+    if (!conn || !conn->alpn[0]) return NULL;
+    return conn->alpn;
+}
+
 void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn) {
     if (out_alpn) *out_alpn = NULL;
     if (sock <= 0 || !NL_HTTPS_TLS_is_available()) return NULL;

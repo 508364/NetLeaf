@@ -1,5 +1,18 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-3k（2026-12-29）
+
+### TLS 客户端会话非阻塞握手接口（隧道事件化前置契约）
+
+- `src/http/netleaf_https_session.{c,h}` 新增：
+  - `nlh_tls_conn_wrap_nb(sock, host, out_alpn)`：创建客户端 TLS 会话并切非阻塞，但不推进握手；
+  - `nlh_tls_conn_handshake(conn, sock, &want)`：事件循环驱动的增量握手，返回 1=完成、0=需等待（`want=1` 读 / `2` 写）、-1=失败；
+  - `nlh_tls_conn_alpn(conn)`：握手完成后取协商 ALPN。
+- 公共层 TLS 契约 `nl_px_tls_api`（`src/common/nl_proxy_core.{h,c}`）扩展可选成员 `conn_wrap_nb` / `conn_handshake` / `conn_alpn` 并在 `nl_px_tls_contract_get()` 中探测绑定；旧版 https 扩展缺这些成员时仍满足原契约（`conn_wrap` 等必选成员不变）。
+- 测试：`HttpsWsTest` 新增 `c3` 段（6 项断言）：TCP 连接后 `wrap_nb` → 按 `want` 方向等待并推进握手 → 发 HTTP/1.1 请求 → 读完整 HTTPS 响应；断言由 37→**43**，全部通过。
+- 背景：`nlh_tls_conn_wrap` 在握手阶段内部 `poll` 等待会阻塞调用线程；新增非阻塞接口后，Web 引擎 TLS 上游隧道可在事件循环中推进握手（下一阶段接入）。
+- 版本号：`3.1.2-12/29-3k`。
+
 ## v3.1.2-12/28-3j（2026-12-28）
 
 ### 统一 fd 等待接口（消除 select FD_SETSIZE 越界风险）

@@ -14,15 +14,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "netleaf.h"
 #include "optimize/netleaf_http.h"
 #include "optimize/netleaf_websocket.h"
+#include "common/nl_px_io.h"
 
 #ifdef _WIN32
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
     #include <windows.h>
 #else
     #include <unistd.h>
     #include <sys/time.h>
+    #include <sys/socket.h>
+    #include <netinet/in.h>
+    #include <arpa/inet.h>
     #include <signal.h>
 #endif
 
@@ -42,6 +49,9 @@ extern void* nlh_tls_conn_accept(int sock, const char* cert_file,
 extern int nlh_tls_conn_read(void* conn, void* buf, int len);
 extern int nlh_tls_conn_write(void* conn, const void* buf, int len);
 extern void nlh_tls_conn_free(void* conn);
+extern void* nlh_tls_conn_wrap_nb(int sock, const char* host, const char** out_alpn);
+extern int nlh_tls_conn_handshake(void* conn, int sock, int* want);
+extern const char* nlh_tls_conn_alpn(void* conn);
 
 static void* test_https_resolver(const char* id, const char* name) {
     (void)id;
@@ -51,6 +61,9 @@ static void* test_https_resolver(const char* id, const char* name) {
     if (strcmp(name, "nlh_tls_conn_read") == 0)   return (void*)nlh_tls_conn_read;
     if (strcmp(name, "nlh_tls_conn_write") == 0)  return (void*)nlh_tls_conn_write;
     if (strcmp(name, "nlh_tls_conn_free") == 0)   return (void*)nlh_tls_conn_free;
+    if (strcmp(name, "nlh_tls_conn_wrap_nb") == 0) return (void*)nlh_tls_conn_wrap_nb;
+    if (strcmp(name, "nlh_tls_conn_handshake") == 0) return (void*)nlh_tls_conn_handshake;
+    if (strcmp(name, "nlh_tls_conn_alpn") == 0) return (void*)nlh_tls_conn_alpn;
     return NULL;
 }
 
@@ -310,6 +323,69 @@ int main(void) {
         set_client_timeout_env(NULL);
     }
 
+#ifndef _WIN32
+    /* 上游 H2 由独立帧层处理；本用例只验证 TLS 握手非阻塞 + H1 收发，
+     * 故关闭 ALPN h2，避免服务端按 h2 期待帧却收到 HTTP/1.1 文本。 */
+    setenv("NETLEAF_DISABLE_UPSTREAM_H2", "1", 1);
+    /* c3. 非阻塞 TLS 握手接口（事件循环驱动）：建立 TCP 后由调用方
+     * 按 want 方向等待并逐步推进握手，握手完成后可正常收发。 */
+    {
+        int sfd = (int)socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((uint16_t)port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int conn_ok = (sfd >= 0 && connect(sfd, (struct sockaddr*)&sa, sizeof(sa)) == 0);
+        expect("非阻塞握手测试 TCP 连接", conn_ok);
+        if (conn_ok) {
+            const char* alpn = NULL;
+            void* tconn = nlh_tls_conn_wrap_nb(sfd, "127.0.0.1", &alpn);
+            expect("nlh_tls_conn_wrap_nb 创建会话", tconn != NULL);
+            if (tconn) {
+                int done = 0, fail = 0, steps = 0;
+                while (!done && !fail && steps++ < 200) {
+                    int want = 0;
+                    int r = nlh_tls_conn_handshake(tconn, sfd, &want);
+                    if (r == 1) { done = 1; break; }
+                    if (r < 0) { fail = 1; break; }
+                    int ev = (want == 2) ? NL_PX_WANT_WRITE : NL_PX_WANT_READ;
+                    (void)nl_px_wait_fd(sfd, ev, 5000);
+                }
+                expect("非阻塞握手完成未失败", done && !fail);
+                expect("握手后 ALPN 可取（可空）", done == 1);
+                if (done) {
+                    const char* req = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+                    int off = 0, rl = (int)strlen(req);
+                    int wdone = 0;
+                    for (int g = 0; g < 200 && !wdone; g++) {
+                        int w = nlh_tls_conn_write(tconn, req + off, rl - off);
+                        if (w > 0) { off += w; if (off >= rl) { wdone = 1; break; } }
+                        else if (w == 0) (void)nl_px_wait_fd(sfd, NL_PX_WANT_READ|NL_PX_WANT_WRITE, 5000);
+                        else break;
+                    }
+                    expect("非阻塞会话请求发送", wdone);
+                    char rb[2048];
+                    int rn = 0, got = 0;
+                    for (int g = 0; g < 200 && !got; g++) {
+                        int n = nlh_tls_conn_read(tconn, rb + rn, (int)sizeof(rb) - 1 - rn);
+                        if (n > 0) {
+                            rn += n;
+                            rb[rn] = '\0';
+                            if (strstr(rb, "tls-hello")) got = 1;
+                        } else if (n == 0) {
+                            (void)nl_px_wait_fd(sfd, NL_PX_WANT_READ, 5000);
+                        } else break;
+                    }
+                    expect("非阻塞会话读到完整 HTTPS 响应", got && strstr(rb, "200") != NULL);
+                }
+                nlh_tls_conn_free(tconn);
+            }
+            close(sfd);
+        }
+    }
+
+#endif
     nl_https_server_stop(srv);
     nl_https_server_destroy(srv);
 

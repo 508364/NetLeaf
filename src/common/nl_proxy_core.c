@@ -1239,6 +1239,9 @@ int nl_px_tls_contract_get(nl_px_tls_api* api) {
             union { void* v; __typeof__(g_tls_api.slot) f; } u; \
             u.v = px_ext_fn(name); g_tls_api.slot = u.f; } while (0)
         PX_TLS_BIND(conn_wrap, "nlh_tls_conn_wrap");
+        PX_TLS_BIND(conn_wrap_nb, "nlh_tls_conn_wrap_nb");
+        PX_TLS_BIND(conn_handshake, "nlh_tls_conn_handshake");
+        PX_TLS_BIND(conn_alpn, "nlh_tls_conn_alpn");
         PX_TLS_BIND(conn_read,  "nlh_tls_conn_read");
         PX_TLS_BIND(conn_write, "nlh_tls_conn_write");
         PX_TLS_BIND(conn_free,  "nlh_tls_conn_free");

@@ -17,6 +17,14 @@ extern "C" {
  * 成功后底层 socket 被置为非阻塞，并返回会话句柄。 */
 NL_API void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn);
 
+/* 非阻塞握手接口（事件循环驱动）：
+ * wrap_nb 只创建会话并置非阻塞；handshake 每次推进一小步，
+ * 返回 1=完成，0=需等待（*want: 1=可读 2=可写），-1=失败。
+ * 完成后 nlh_tls_conn_alpn() 取出协商结果。 */
+NL_API void* nlh_tls_conn_wrap_nb(int sock, const char* host, const char** out_alpn);
+NL_API int nlh_tls_conn_handshake(void* conn, int sock, int* want);
+NL_API const char* nlh_tls_conn_alpn(void* conn);
+
 /* 在已 accept 的 TCP 连接上完成服务端 TLS 握手；失败返回 NULL（不关闭 socket）。
  * 供 core 的 WS 等协议经 https 扩展契约把明文连接升级为 TLS（WSS）。 */
 NL_API void* nlh_tls_conn_accept(int sock, const char* cert_file,
