@@ -400,13 +400,19 @@ nl_extension_shutdown_all();
 ctest --test-dir build --output-on-failure
 ```
 
-注册测试：`ModulesTest` / `FullTest` / `VariableSubstitutionTest` / `AllModulesTest` / `MqttFramesTest` / `HttpFramesTest` / `MqttServerLoopbackTest` / `WebEngineTest` / `LogSystemTest` / `QuicTlsTest`（BUILD_QUIC 时，QUIC 已停止支持）。压测工具 `test/bench_web.c` 覆盖 CONTENT/FILE/PROXY/慢客户端场景。
+注册测试：`ModulesTest` / `FullTest` / `VariableSubstitutionTest` / `AllModulesTest` / `MqttFramesTest` / `HttpFramesTest` / `MqttServerLoopbackTest` / `WebEngineTest` / `LogSystemTest` / `PxWaitTest` / `PipelineTest` / `QuicTlsTest`（BUILD_QUIC 时，QUIC 已停止支持）。压测工具 `test/bench_web.c` 覆盖 CONTENT/FILE/PROXY/慢客户端场景。
 
 ## 文档
 
 完整文档见 [wiki/](wiki/Home.md)：快速入门、安装指南、功能特性、API 参考、示例代码、问题排查，以及 TLS、MQTT、Vue、IPC、Lang、LinkAgg、扩展开发等专题页。变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 更新日志
+
+### v3.1.2-12/28-3j（2026-12-28）
+
+- **统一 fd 等待接口**：新增 `nl_px_wait_fd/two/many`（POSIX `poll`、Windows `WSAPoll`），替换全项目 `select()/FD_SET` 等待，消除 fd ≥ FD_SETSIZE(1024) 越界写风险；`PxWaitTest` 用 fd 1100+ 验证（17 项断言）。
+- **管道化请求崩溃修复**：Linux 引擎 `pr_parse_dispatch` 递归改固定栈帧迭代（100 个连续管道请求不再耗尽 512KB 线程栈），增加迭代上限与更多错误日志（超长请求行/头、写失败、各类缓冲分配失败）；`PipelineTest` 验证 100 个管道请求全部 200。
+- **验证**：glibc/musl `ctest` **21/21**；`bench_web auto A 4 3` glibc QPS 2535 / musl 851（0 错误）；Windows mingw 语法检查通过。
 
 ### v3.1.2-12/27-3i（2026-12-27）
 
@@ -577,6 +583,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/28-3j | 2026-12-28 | 统一 fd 等待接口（poll/WSAPoll 替代 select，消除 FD_SETSIZE 越界）；Linux 引擎管道化请求递归改迭代（修复 100 管道请求崩溃）并补充错误日志；glibc/musl ctest 21/21 |
 | 3.1.2-12/27-3i | 2026-12-27 | POSIX 服务端入口忽略 SIGPIPE（HTTP/HTTP2/WS/LinkAgg/IPC），防对端断开写回杀进程；新增 SIGPIPE 忽略断言 |
 | 3.1.2-12/27-3h | 2026-12-27 | LinkAgg 前端连接可选上限 NETLEAF_LINKAGG_MAX_CONNS（超限 503、不建线程/不入池）；LinkAggPullTest 新增上限用例 |
 | 3.1.2-12/27-3g | 2026-12-27 | Web 引擎 TLS/H2C 隧道线程可选并发上限（NETLEAF_ENGINE_TLS_THREADS，超限 503，CAS 预留）；TlsMigrationTest 断言 13→20 |

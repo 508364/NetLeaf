@@ -16,6 +16,7 @@
 
 #include "netleaf_linkagg.h"
 #include "netleaf_linkagg_internal.h"
+#include "common/nl_px_io.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -223,14 +224,7 @@ static intptr_t nl_lagg_listen_socket(int port) {
 // 带 1 秒超时的 accept；返回 -1 表示无连接/停止中
 static intptr_t nl_lagg_accept_socket(intptr_t listen_fd, volatile int* running) {
     nl_lagg_sock_t ls = (nl_lagg_sock_t)listen_fd;
-    fd_set rs;
-    FD_ZERO(&rs);
-    FD_SET(ls, &rs);
-    struct timeval tv;
-    tv.tv_sec = 1;
-    tv.tv_usec = 0;
-    int rc = select((int)ls + 1, &rs, NULL, NULL, &tv);
-    if (rc <= 0) {
+    if (nl_px_wait_fd((intptr_t)ls, NL_PX_WANT_READ, 1000) <= 0) {
         (void)running;
         return -1;
     }
@@ -267,13 +261,7 @@ static intptr_t nl_lagg_connect_to(const char* host, int port, int timeout_ms) {
             NL_LAGG_SOCK_CLOSE(s);
             return -1;
         }
-        fd_set ws;
-        FD_ZERO(&ws);
-        FD_SET(s, &ws);
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (select((int)s + 1, NULL, &ws, NULL, &tv) <= 0) {
+        if (nl_px_wait_fd((intptr_t)s, NL_PX_WANT_WRITE, timeout_ms) <= 0) {
             NL_LAGG_SOCK_CLOSE(s);
             return -1;
         }

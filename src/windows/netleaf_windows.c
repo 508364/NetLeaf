@@ -18,6 +18,7 @@
 #include "../common/nl_px_pool.h"
 #include "../common/nl_px_h2.h"
 #include "../common/nl_px_local.h"
+#include "../common/nl_px_io.h"
 #include "../common/nl_ws_frame.h"   /* 第206轮：WS 进引擎（101 构造 / 帧解析构造） */
 #include "../common/nl_log_lang.h"    /* NL_LOGMSG_*：本地化日志词条 code */
 #include "nl_rest.h"                  /* REST 路由（nl_server / web 引擎共用） */
@@ -1138,13 +1139,7 @@ int nl_client_connect(nl_client_t* client, const char* host, int port) {
     } else {
         int err = WSAGetLastError();
         if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-            fd_set wf;
-            FD_ZERO(&wf);
-            FD_SET(client->fd, &wf);
-            struct timeval tv;
-            tv.tv_sec = 5;
-            tv.tv_usec = 0;
-            int pr = select(0, NULL, &wf, NULL, &tv);
+            int pr = nl_px_wait_fd((intptr_t)client->fd, NL_PX_WANT_WRITE, 5000);
             if (pr > 0) {
                 int soerr = 0;
                 int el = sizeof(soerr);

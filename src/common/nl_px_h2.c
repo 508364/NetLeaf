@@ -19,6 +19,7 @@
 #endif
 
 #include "nl_px_h2.h"
+#include "nl_px_io.h"
 #include "../include/netleaf.h"
 
 #include <stdio.h>
@@ -189,26 +190,9 @@ static int nl_h2_thread_start(nl_h2_thread_fn fn, void* arg) {
 
 /* 等待 fd 就绪：1 = 就绪，0 = 超时/错误 */
 static int nl_h2_wait_fd(intptr_t fd, int want_read, int want_write, int timeout_ms) {
-#if defined(_WIN32)
-    nl_h2fd f = (nl_h2fd)fd;
-    fd_set rs, ws;
-    FD_ZERO(&rs);
-    FD_ZERO(&ws);
-    if (want_read)  FD_SET(f, &rs);
-    if (want_write) FD_SET(f, &ws);
-    struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int r = select(0, want_read ? &rs : NULL, want_write ? &ws : NULL, NULL, &tv);
-    return r > 0 ? 1 : 0;
-#else
-    struct pollfd p;
-    p.fd = (int)fd;
-    p.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
-    p.revents = 0;
-    int r = poll(&p, 1, timeout_ms);
-    return r > 0 ? 1 : 0;
-#endif
+    int want = (want_read  ? NL_PX_WANT_READ  : 0) |
+               (want_write ? NL_PX_WANT_WRITE : 0);
+    return nl_px_wait_fd(fd, want, timeout_ms) > 0 ? 1 : 0;
 }
 
 /* 完整写出（阻塞语义，写慢时等可写） */

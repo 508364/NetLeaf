@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include "netleaf_tls3.h"
 #include "netleaf_tls3_lang.h"
+#include "common/nl_px_io.h"
 
 #ifdef NL_TLS3_ENABLE
 
@@ -88,19 +89,9 @@ static int nl_tls3_timer_get(void* ctx) {
 
 // 等待套接字可读/可写；timeout_ms < 0 表示无限等待。返回 >0 就绪，0 超时，<0 错误。
 static int nl_tls3_sock_wait(NL_TLS3_SOCK sock, int for_write, int timeout_ms) {
-    fd_set fs;
-    FD_ZERO(&fs);
-    FD_SET(sock, &fs);
-    struct timeval tv;
-    struct timeval* ptv = NULL;
-    if (timeout_ms >= 0) {
-        tv.tv_sec  = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        ptv = &tv;
-    }
-    int rc = select((int)sock + 1, for_write ? NULL : &fs, for_write ? &fs : NULL,
-                    NULL, ptv);
-    return rc;
+    return nl_px_wait_fd((intptr_t)sock,
+                         for_write ? NL_PX_WANT_WRITE : NL_PX_WANT_READ,
+                         timeout_ms);
 }
 
 // 单张已注册证书(用于多域名 / SNI 选择)

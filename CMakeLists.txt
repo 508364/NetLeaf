@@ -17,7 +17,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/27-3i")
+set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/28-3j")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -151,6 +151,7 @@ endif()
 if(WIN32)
     set(NETLEAF_PLATFORM_SOURCES
         src/windows/netleaf_windows.c
+        src/windows/nl_px_wait_windows.c
         src/windows/netleaf_encoding_windows.c
         src/windows/netleaf_lazy_windows.c
         src/windows/netleaf_sysinfo_windows.c
@@ -174,6 +175,7 @@ if(WIN32)
 elseif(APPLE)
     set(NETLEAF_PLATFORM_SOURCES
         src/macos/netleaf_macos.c
+        src/macos/nl_px_wait_macos.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
         src/macos/netleaf_lazy_macos.c
@@ -199,6 +201,7 @@ elseif(ANDROID)
     #   - netleaf_sysinfo_version_bionic.c  运行库版本串（Bionic）
     set(NETLEAF_PLATFORM_SOURCES
         src/linux/netleaf_linux.c
+        src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
         src/android/netleaf_encoding_bionic.c
         src/linux/netleaf_lazy_linux.c
@@ -222,6 +225,7 @@ elseif(UNIX)
     # （安卓专属版本在 src/android/，见上方 ANDROID 分支）
     set(NETLEAF_PLATFORM_SOURCES
         src/linux/netleaf_linux.c
+        src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
         src/linux/netleaf_lazy_linux.c

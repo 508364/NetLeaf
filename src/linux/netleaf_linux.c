@@ -5277,11 +5277,11 @@ static void pr_dns_process_done(nl_web_engine_t* eng) {
  * 残留管道化下一请求，也会主动调入处理（无需等待新事件，否则水平触发
  * 在 socket 无新数据时不会再唤醒，残留请求会饿死）。
  * ============================================================ */
-static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
+static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
     nl_web_server_t* s = eng->server;
     char*  hbuf = eng->pr_hbuf[idx];
     int*   hlen = &eng->pr_hdr_len[idx];
-    if (!hbuf || !hlen) return;
+    if (!hbuf || !hlen) return 0;
 
     /* HTTP/2 明文（h2c prior-knowledge）：首包即连接预流，必须在
      * 请求行解析之前判定，否则 "PRI * HTTP/2.0" 会被当成 HTTP/1。 */
@@ -5290,9 +5290,9 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         if (h2 == 2) {
             (void)pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
                                            hbuf, *hlen, 0);
-            return;
+            return 0;
         }
-        if (h2 == 1) return;   /* 预流未收满 24 字节，继续收 */
+        if (h2 == 1) return 0;   /* 预流未收满 24 字节，继续收 */
     }
 
     if (eng->pr_fd_upstream[idx] == 0) {
@@ -5300,12 +5300,15 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         char* line_end = memchr(hbuf, '\n', (size_t)*hlen);
         if (!line_end) {
             // 首行未收齐：缓冲未满则等下次 EPOLLIN，满则 400
-            if (*hlen < 8192) return;
+            if (*hlen < 8192) return 0;
+            nl_log(NL_LOG_WARN,
+                   "Linux: request line exceeded 8192 bytes without newline (slot %d, fd %d)",
+                   idx, eng->pr_fd_client[idx]);
             send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
             nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
             pr_free_slot(eng, idx);
-            return;
+            return 0;
         }
         // 解析 method / path / protocol（公共层统一实现；按长度解析，
         // 不修改首行字节，保证后续反代透传逐字节原样）
@@ -5314,25 +5317,28 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                                      method, sizeof(method),
                                      path, sizeof(path),
                                      proto, sizeof(proto)) != 0) {
+            nl_log(NL_LOG_WARN,
+                   "Linux: malformed request line (slot %d, fd %d, bytes=%d)",
+                   idx, eng->pr_fd_client[idx], *hlen);
             send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
             if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
             nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
             pr_free_slot(eng, idx);
-            return;
+            return 0;
         }
         /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
          * 输出时机见 nl_filesrv.h —— 非 INFO 级此处零开销跳过）。 */
         pr_acc_begin(eng, idx, method, path);
 
         int upload = nl_px_prepare_upload(hbuf, hlen);
-        if (upload > 0) return;
+        if (upload > 0) return 0;
         if (upload < 0) {
             send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
             nl_filesrv_close_graceful(eng->pr_fd_client[idx]);
             pr_free_slot(eng, idx);
-            return;
+            return 0;
         }
 
         /* ---- 第205轮 CONNECT：HTTP CONNECT 真隧道 + 目标白名单 ----
@@ -5357,7 +5363,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 403 */
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
             /* 请求头必须收齐（\r\n\r\n）：否则等更多字节，满 8KB 则 400
              * 第211轮：memchr 定位替代逐字节 4 次比较（libc SIMD 加速） */
@@ -5365,12 +5371,12 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 hbuf + (line_end - hbuf) + 1,
                 (size_t)(*hlen - ((int)(line_end - hbuf) + 1)));
             if (!che) {
-                if (*hlen < 8192) return;
+                if (*hlen < 8192) return 0;
                 send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
             /* b. 建连：非阻塞 connect（5 秒超时由每秒扫描判定），不走 route/up_pool。
              * 第133轮：数字地址直接连；域名交给解析线程，槽位挂起等待唤醒。 */
@@ -5378,14 +5384,14 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             int nb = pr_nb_connect_fast(thost, tport, &ufd);
             if (nb == 2) {
                 if (pr_dns_start(eng, idx, 1, thost, tport, 0) == 0)
-                    return;
+                    return 0;
                 nb = pr_nb_connect(thost, tport, 0, &ufd);   /* 线程未就绪：回退同步 */
             }
             if (nb < 0) {
                 send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
                 close(eng->pr_fd_client[idx]);
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
             if (nb == 1) {
                 /* EINPROGRESS：保存上游 fd，暂停客户端读，注册上游 EPOLLOUT 等完成 */
@@ -5404,11 +5410,11 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 uev.events = EPOLLOUT;
                 uev.data.u64 = pr_ev_pack(idx, 1, ufd);
                 epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
-                return;
+                return 0;
             }
             /* 立即连上：回 200 并进入隧道泵（统一收口在 pr_connect_tunnel_connected） */
             pr_connect_tunnel_connected(eng, idx, ufd, 0);
-            return;
+            return 0;
         }
 
         /* ---- REST 动态路由（静态表未命中前，数据驱动引擎路径）----
@@ -5431,7 +5437,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                                                    (size_t)(*hlen - r_hstart));
             }
             if (!r_hend) {
-                if (*hlen < 8192) return;            /* 头未齐：等追加 */
+                if (*hlen < 8192) return 0;            /* 头未齐：等追加 */
                 /* 8KB 仍无头终止符：回退原流程判定（TCP 透传/超大头 400 各归各） */
             } else {
             char* r_hdrs = hbuf + r_hstart;
@@ -5472,18 +5478,21 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 int fr = pr_flush_local_out(eng, idx);
                 if (fr > 0) {
                     if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
-                        pr_parse_dispatch(eng, idx);
-                    return;
+                        return 1;  /* 管道化残留立即续处理（迭代，非递归） */
+                    return 0;
                 }
-                if (fr == 0) return;          /* EAGAIN：已注册 EPOLLOUT 补发 */
+                if (fr == 0) return 0;          /* EAGAIN：已注册 EPOLLOUT 补发 */
+                nl_log(NL_LOG_WARN,
+                       "Linux: REST response send failed (slot %d, fd %d): %s",
+                       idx, eng->pr_fd_client[idx], strerror(errno));
                 pr_conn_close(eng, idx);      /* 写错误：关闭 */
-                return;
+                return 0;
             }
             if (r_rrc == NL_REST_BAD) {
                 /* 非 HTTP 字节流（如 TCP 透传首包）：回退原流程按路由类型处理 */
             }
             } else {
-                return;   /* body 未齐：保留缓冲等 EPOLLIN 追加，勿落静态 404 */
+                return 0;   /* body 未齐：保留缓冲等 EPOLLIN 追加，勿落静态 404 */
             }   /* body 齐 */
             }   /* CL 合法 */
             }   /* 头齐 */
@@ -5500,7 +5509,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
             close(eng->pr_fd_client[idx]);
             pr_free_slot(eng, idx);
-            return;
+            return 0;
         }
         /* 缺陷4：本请求路由已查到，缓存给 plan_build 内部 lookup 免二次拿
          * s->mutex（一次请求两次全局锁是引擎线程数↑吞吐↓的主因之一）。 */
@@ -5523,12 +5532,15 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                                                 (size_t)(*hlen - hstart));
             if (!hdr_end) {
                 // 头未收齐：缓冲未满则等下次 EPOLLIN，满则 400
-                if (*hlen < 8192) return;
+                if (*hlen < 8192) return 0;
+                nl_log(NL_LOG_WARN,
+                       "Linux: request header exceeded 8192 bytes without terminator (slot %d, fd %d)",
+                       idx, eng->pr_fd_client[idx]);
                 send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：超长头主路径，防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
             /* keep-alive / Content-Length 判定（公共层统一规则：HTTP/1.1
              * 默认持久、1.0 默认关闭；chunked 或非法 CL 一律关闭）。
@@ -5548,7 +5560,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：body 残留防 RST 冲掉 400 */
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
 
             /* HTTP/1.1 Upgrade: h2c —— 头收齐后任何路由（含本地静态/反代）
@@ -5560,7 +5572,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 int h2_ok = pr_h2_start_bridge_linux(eng, idx, eng->pr_fd_client[idx],
                                                      hbuf, *hlen, 1);
                 if (h2_ok) pr_acc_status(eng, idx,101);   /* h2c 升级成功 */
-                return;
+                return 0;
             }
 
             /* 第206轮：WS 路由 + 合法升级头 → 101 切换进帧阶段（HTTP/WS 同端口）；
@@ -5569,7 +5581,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (r->type == NL_ROUTE_TYPE_WS &&
                 pr_ws_try_upgrade(eng, idx, hbuf, hdr_end, line_end)) {
                 pr_acc_status(eng, idx,101);   /* WS 升级成功：INFO 档结果码 */
-                return;
+                return 0;
             }
 
             /* 第205轮：TRACE 回显（RFC 9110 §9.3.1）—— 200 + Content-Type:
@@ -5603,7 +5615,7 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                     epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                     close(eng->pr_fd_client[idx]);
                     pr_free_slot(eng, idx);
-                    return;
+                    return 0;
                 }
             }
 
@@ -5647,11 +5659,14 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             if (!eng->pr_outbuf[idx])
                 eng->pr_outbuf[idx] = (char*)malloc(8192);
             if (!eng->pr_outbuf[idx]) {
+                nl_log(NL_LOG_ERROR,
+                       "Linux: local response outbuf allocation failed (slot %d, fd %d)",
+                       idx, eng->pr_fd_client[idx]);
                 send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 close(eng->pr_fd_client[idx]);
                 pr_free_slot(eng, idx);
-                return;
+                return 0;
             }
             int built = trace_built ? 1
                                     : pr_build_local_response(eng, idx, r, method, path,
@@ -5671,24 +5686,27 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                         ouv.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
                         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ouv);
                         eng->pr_state[idx] |= PR_ST_EPOUT;   /* 第211轮：keep 据此按需摘除 */
-                        return;
+                        return 0;
                     }
                     // 无 body 或已读完：按状态机复用/排空/关闭（残留立即处理）
                     if (pr_conn_finish(eng, idx) && eng->pr_hdr_len[idx] > 0)
-                        pr_parse_dispatch(eng, idx);
-                    return;
+                        return 1;  /* 管道化残留立即续处理（迭代，非递归） */
+                    return 0;
                 }
                 if (fr == 0) {
                     // EAGAIN：已注册 EPOLLOUT，等事件补发（不继续读请求）
-                    return;
+                    return 0;
                 }
                 // fr == -1：写错误，关闭
+                nl_log(NL_LOG_WARN,
+                       "Linux: local response send failed (slot %d, fd %d): %s",
+                       idx, eng->pr_fd_client[idx], strerror(errno));
                 pr_conn_close(eng, idx);
-                return;
+                return 0;
             }
             // built == 0：pr_build_local_response 已直接写错误响应（固定 close），关闭
             pr_conn_close(eng, idx);
-            return;
+            return 0;
         }
 
         // ---------- 反代分发（非 TCP：头已在上方收齐并判定 keep-alive） ----------
@@ -5719,11 +5737,15 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
         // 第205轮内存优化：64KB pr_up_buf 不在此分配，推迟到首次收到上游数据
         //（pr_pump_once 前）才 malloc —— HTTPS 隧道等从不读上游响应的连接不白背
         if (!eng->pr_hbuf_out[idx] || !eng->pr_up_key[idx]) {
+            nl_log(NL_LOG_ERROR,
+                   "Linux: proxy buffer allocation failed (slot %d, fd %d, hbuf_out=%d, up_key=%d)",
+                   idx, eng->pr_fd_client[idx],
+                   eng->pr_hbuf_out[idx] != NULL, eng->pr_up_key[idx] != NULL);
             send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
             epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
             close(eng->pr_fd_client[idx]);
             pr_free_slot(eng, idx);
-            return;
+            return 0;
         }
         eng->pr_up[idx].req_is_head = (strcmp(method, "HEAD") == 0) ? 1 : 0;
         char up_host[512];
@@ -5742,10 +5764,10 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
             int nb = pr_nb_connect_fast(up_host, up_port, &ufd);
             if (nb == 2) {
                 if (pr_dns_start(eng, idx, 0, up_host, up_port, 1) == 0)
-                    return;
+                    return 0;
                 nb = pr_nb_connect(up_host, up_port, 1, &ufd);   /* 线程未就绪：回退同步 */
             }
-            if (nb < 0) { pr_proxy_fail(eng, idx, 1); return; }
+            if (nb < 0) { pr_proxy_fail(eng, idx, 1); return 0; }
             if (nb == 1) {
                 /* 非阻塞 connect 进行中：保存上游 fd、暂停客户端读、注册上游 EPOLLOUT */
                 eng->pr_fd_upstream[idx] = ufd;
@@ -5762,15 +5784,34 @@ static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
                 uev.events = EPOLLOUT;
                 uev.data.u64 = pr_ev_pack(idx, 1, ufd);
                 epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
-                return;
+                return 0;
             }
         }
         /* 池命中或立即连上：统一走建连后续（构造请求/HTTPS 移交/首包发送/注册上游） */
         pr_proxy_connected(eng, idx, ufd, from_pool, 0, (int)r->protocol,
                            up_host, up_port, method, path, proto,
                            raw, raw_len, hbuf + body_off, body_len);
-        return;
+        return 0;
     }
+}
+
+/* 第240轮：管道化请求迭代处理。原实现由 pr_parse_dispatch 在响应写完后
+ * 递归调用自身处理 hbuf 中残留的下一请求；每个栈帧带有 method/path/proto
+ * 等约 4KB 局部数组，100 个连续管道请求会耗尽 512KB 线程栈而静默 SIGSEGV。
+ * 改为固定栈帧的迭代循环：单次分发返回 1 表示 hbuf 仍有可处理残留，
+ * 循环立即续处理；同时设置迭代上限避免异常输入长期占用事件循环。 */
+#define PR_PARSE_DISPATCH_MAX_ITERS 4096
+static void pr_parse_dispatch(nl_web_engine_t* eng, int idx) {
+    int iters = 0;
+    while (iters < PR_PARSE_DISPATCH_MAX_ITERS) {
+        int more = pr_parse_dispatch_once(eng, idx);
+        if (!more) return;
+        iters++;
+    }
+    nl_log(NL_LOG_WARN,
+           "Linux: pipelined dispatch iteration limit %d reached (slot %d, pending=%d bytes); "
+           "remaining request left buffered until next event",
+           iters, idx, eng->pr_hdr_len[idx]);
 }
 
 void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_override) {
@@ -6291,7 +6332,13 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 if (!hbuf) {
                     /* 首次收到数据才分配 8KB 首包缓冲（懒分配） */
                     hbuf = (char*)malloc(8193);
-                    if (!hbuf) { pr_conn_close(eng, idx); continue; }
+                    if (!hbuf) {
+                        nl_log(NL_LOG_ERROR,
+                               "Linux: request buffer allocation failed (slot %d, fd %d)",
+                               idx, eng->pr_fd_client[idx]);
+                        pr_conn_close(eng, idx);
+                        continue;
+                    }
                     eng->pr_hbuf[idx] = hbuf;
                     *hlen = 0;
                 }
@@ -6328,6 +6375,9 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             if (!eng->pr_up_buf[idx])
                 eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
             if (!eng->pr_up_buf[idx]) {   // 分配失败：直接关闭回收
+                nl_log(NL_LOG_ERROR,
+                       "Linux: upstream buffer allocation failed (slot %d, fd %d)",
+                       idx, eng->pr_fd_upstream[idx]);
                 if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
                 close(eng->pr_fd_client[idx]);

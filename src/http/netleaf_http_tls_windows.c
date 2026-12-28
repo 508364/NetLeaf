@@ -17,6 +17,7 @@
 
 /* TLS 后端别名（NL_HTTPS_USE_TLS3 切换 tls3 / tls2） */
 #include "http/nl_http_tls_backend.h"
+#include "common/nl_px_io.h"
 
 /* 平台宏：须在 include internal.h 前定义（与 core HTTP 平台文件一致） */
 #define NL_HTTPS_SOCK     SOCKET
@@ -48,13 +49,7 @@ static inline int nlh_https_connect_pending(void) {
 static inline long long nlh_https_now_ms(void) { return (long long)GetTickCount64(); }
 static inline int nlh_https_wait_writable(SOCKET s, int timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
-    fd_set wf;
-    FD_ZERO(&wf);
-    FD_SET(s, &wf);
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int pr = select(0, NULL, &wf, NULL, &tv);
+    int pr = nl_px_wait_fd((intptr_t)s, NL_PX_WANT_WRITE, timeout_ms);
     if (pr <= 0) return pr == 0 ? 0 : -1;
     int err = 0;
     int el = sizeof(err);
@@ -67,13 +62,7 @@ static inline int nlh_https_wait_writable(SOCKET s, int timeout_ms) {
 #define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
 static inline int nlh_https_wait_readable(SOCKET s, int timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
-    fd_set rf;
-    FD_ZERO(&rf);
-    FD_SET(s, &rf);
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int pr = select(0, &rf, NULL, NULL, &tv);
+    int pr = nl_px_wait_fd((intptr_t)s, NL_PX_WANT_READ, timeout_ms);
     if (pr <= 0) return pr == 0 ? 0 : -1;
     return 1;
 }

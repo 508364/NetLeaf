@@ -26,6 +26,7 @@
 #include "netleaf_module.h"
 #include "netleaf_https_session.h"
 #include "netleaf_https_backend.h"
+#include "common/nl_px_io.h"
 
 /* 日志接口：与 netleaf_http_tls_common.inc.c 同款无属性声明（本目标定义
  * NL_EXPORTS，不直接 include netleaf.h 以免 NL_API 展开为 dllexport）。 */
@@ -85,20 +86,9 @@ static int nlh_set_nonblocking(int sock) {
 
 /* 等待 fd 可读/可写，返回 1=就绪 0=超时/错误 */
 static int nlh_wait_io(int sock, int for_write, int timeout_ms) {
-    NLH_FD fd = (NLH_FD)sock;
-    fd_set rs, ws;
-    FD_ZERO(&rs);
-    FD_ZERO(&ws);
-    if (for_write) FD_SET(fd, &ws);
-    else           FD_SET(fd, &rs);
-    struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-#if defined(_WIN32)
-    int r = select(0, for_write ? NULL : &rs, for_write ? &ws : NULL, NULL, &tv);
-#else
-    int r = select(sock + 1, for_write ? NULL : &rs, for_write ? &ws : NULL, NULL, &tv);
-#endif
+    int r = nl_px_wait_fd((intptr_t)sock,
+                          for_write ? NL_PX_WANT_WRITE : NL_PX_WANT_READ,
+                          timeout_ms);
     return r > 0 ? 1 : 0;
 }
 

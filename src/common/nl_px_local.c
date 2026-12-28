@@ -14,6 +14,7 @@
 
 #include "nl_px_local.h"
 #include "nl_proxy_core.h"
+#include "nl_px_io.h"
 #include "nl_uri.h"
 #include "nl_filesrv.h"        /* 第203轮：DIR 端点按扩展名猜 MIME */
 
@@ -69,25 +70,9 @@
  * ============================================================ */
 static int pl_wait_fd(pl_fd fd, int want_read, int want_write, int timeout_ms) {
     if (timeout_ms <= 0) timeout_ms = PL_DEFAULT_IDLE;
-#if defined(_WIN32)
-    fd_set rs, ws;
-    FD_ZERO(&rs);
-    FD_ZERO(&ws);
-    if (want_read)  FD_SET(fd, &rs);
-    if (want_write) FD_SET(fd, &ws);
-    struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int r = select(0, want_read ? &rs : NULL, want_write ? &ws : NULL, NULL, &tv);
-    return r > 0 ? 1 : 0;
-#else
-    struct pollfd p;
-    p.fd = fd;
-    p.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
-    p.revents = 0;
-    int r = poll(&p, 1, timeout_ms);
-    return r > 0 ? 1 : 0;
-#endif
+    int want = (want_read  ? NL_PX_WANT_READ  : 0) |
+               (want_write ? NL_PX_WANT_WRITE : 0);
+    return nl_px_wait_fd((intptr_t)fd, want, timeout_ms) > 0 ? 1 : 0;
 }
 
 static int pl_send_all(pl_fd fd, const char* data, size_t len) {

@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #define NL_MQTT_TLS_STATIC
 #include "netleaf_mqtt_tls.h"
+#include "common/nl_px_io.h"
 
 #ifdef NL_MQTT_TLS_ENABLE
 
@@ -284,25 +285,13 @@ int nl_mqtt_tls_handshake_ex(nl_mqtt_tls_ctx_t* ctx, int sock, int timeout_ms) {
                 return NL_MQTT_TLS_HANDSHAKE;
             }
             /* 等待套接字就绪，避免忙等 */
-            int wait_r = -1, wait_w = -1;
             {
-                fd_set rfds, wfds;
-                FD_ZERO(&rfds); FD_ZERO(&wfds);
                 int is_read = (ret == MBEDTLS_ERR_SSL_WANT_READ);
-                if (is_read) FD_SET((int)sock, &rfds);
-                else          FD_SET((int)sock, &wfds);
-                struct timeval tv;
-                if (timeout_ms > 0) {
-                    tv.tv_sec  = remain / 1000;
-                    tv.tv_usec = (remain % 1000) * 1000;
-                }
-                int sel = select((int)sock + 1,
-                                 is_read ? &rfds : NULL,
-                                 is_read ? NULL : &wfds,
-                                 NULL,
-                                 timeout_ms > 0 ? &tv : NULL);
+                int sel = nl_px_wait_fd((intptr_t)sock,
+                                        is_read ? NL_PX_WANT_READ : NL_PX_WANT_WRITE,
+                                        timeout_ms > 0 ? remain : -1);
                 if (sel < 0) {
-                    /* select 出错视为连接错误 */
+                    /* 等待出错视为连接错误 */
                     return NL_MQTT_TLS_HANDSHAKE;
                 }
             }

@@ -12,6 +12,7 @@
 #endif
 
 #include "nl_proxy_core.h"
+#include "nl_px_io.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -41,21 +42,9 @@
 
 /* 等待 fd 可读和/或可写，返回 1=就绪 0=超时/错误 */
 static int nl_tun_wait(intptr_t fd, int want_read, int want_write, int timeout_ms) {
-    NL_TUN_FD f = (NL_TUN_FD)fd;
-    fd_set rs, ws;
-    FD_ZERO(&rs);
-    FD_ZERO(&ws);
-    if (want_read)  FD_SET(f, &rs);
-    if (want_write) FD_SET(f, &ws);
-    struct timeval tv;
-    tv.tv_sec  = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-#if defined(_WIN32)
-    int r = select(0, want_read ? &rs : NULL, want_write ? &ws : NULL, NULL, &tv);
-#else
-    int r = select((int)f + 1, want_read ? &rs : NULL, want_write ? &ws : NULL, NULL, &tv);
-#endif
-    return r > 0 ? 1 : 0;
+    int want = (want_read  ? NL_PX_WANT_READ  : 0) |
+               (want_write ? NL_PX_WANT_WRITE : 0);
+    return nl_px_wait_fd(fd, want, timeout_ms) > 0 ? 1 : 0;
 }
 
 /* 客户端侧：确保阻塞（隧道线程独占该 fd） */
@@ -159,28 +148,16 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
 
         /* 2) 等待任一侧可读（空闲超时即关闭，防止槽位泄漏） */
         {
-            NL_TUN_FD cf = (NL_TUN_FD)client_fd;
-            NL_TUN_FD uf = (NL_TUN_FD)upstream_fd;
-            fd_set rs;
-            FD_ZERO(&rs);
-            FD_SET(cf, &rs);
-            FD_SET(uf, &rs);
-            struct timeval tv;
-            tv.tv_sec  = idle_timeout_ms / 1000;
-            tv.tv_usec = (idle_timeout_ms % 1000) * 1000;
-#if defined(_WIN32)
-            int r = select(0, &rs, NULL, NULL, &tv);
-#else
-            int maxfd = (int)(client_fd > upstream_fd ? client_fd : upstream_fd);
-            int r = select(maxfd + 1, &rs, NULL, NULL, &tv);
-#endif
+            int c_ready = 0;
+            int r = nl_px_wait_two(client_fd, NL_PX_WANT_READ,
+                                   upstream_fd, NL_PX_WANT_READ,
+                                   idle_timeout_ms, &c_ready, NULL);
             if (r == 0) {                                /* 空闲超时 */
                 nl_log(NL_LOG_DEBUG, "proxy: TLS tunnel idle timeout (%dms)",
                        idle_timeout_ms);
                 goto done;
             }
             if (r < 0) {
-                if (NL_TUN_WOULDBLOCK(nl_tun_errno())) continue;
                 nl_log(NL_LOG_WARN, "proxy: TLS tunnel select failed (errno=%d)",
                        nl_tun_errno());
                 status = -1;
@@ -188,8 +165,8 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
             }
 
             /* 客户端 → 上游 */
-            if (FD_ISSET(cf, &rs)) {
-                int n = (int)recv(cf, buf, NL_TUN_BUF, 0);
+            if (c_ready & NL_PX_WANT_READ) {
+                int n = (int)recv((NL_TUN_FD)client_fd, buf, NL_TUN_BUF, 0);
                 if (n > 0) {
                     if (nl_tun_tls_write(upstream_fd, api, tls_conn, buf, n) != 0) {
                         nl_log(NL_LOG_WARN,

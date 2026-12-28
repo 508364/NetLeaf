@@ -6,6 +6,7 @@
 #include "netleaf_mqtt_tls.h"
 #include "netleaf_mqtt_lang.h"
 #include "nl_util.h"
+#include "common/nl_px_io.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1235,21 +1236,7 @@ static int nl_mqtt_client_dial(const char* host, uint16_t port, int timeout_ms) 
         if (rc == 0) {
             ok = 1;
         } else if (nl_mqtt_client_wouldblock() || errno == EINPROGRESS) {
-            fd_set wf;
-            FD_ZERO(&wf);
-#ifdef _WIN32
-            FD_SET((SOCKET)s, &wf);
-#else
-            FD_SET(s, &wf);
-#endif
-            struct timeval tv;
-            tv.tv_sec = (long)(left / 1000);
-            tv.tv_usec = (long)((left % 1000) * 1000);
-#ifdef _WIN32
-            int pr = select(0, NULL, &wf, NULL, &tv);
-#else
-            int pr = select(s + 1, NULL, &wf, NULL, &tv);
-#endif
+            int pr = nl_px_wait_fd((intptr_t)s, NL_PX_WANT_WRITE, (int)left);
             if (pr > 0) {
                 int err = 0;
 #ifdef _WIN32
@@ -1857,14 +1844,8 @@ int nl_mqtt_maintain(nl_mqtt_client_t* client, long timeout_ms) {
 
     // Handle incoming data
     if (client->sock >= 0) {
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET((fd_t)client->sock, &readfds);
-        select(client->sock + 1, &readfds, NULL, NULL, &tv);
-        if (FD_ISSET((fd_t)client->sock, &readfds)) {
+        if (nl_px_wait_fd((intptr_t)client->sock, NL_PX_WANT_READ,
+                          (int)timeout_ms) > 0) {
             nl_mqtt_handle_incoming(client);
         }
     }

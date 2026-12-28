@@ -3,6 +3,10 @@
  *
  * 与旧三平台实现逐位对齐（含半包余量 memmove 前移），保证字节级不发重、
  * 不发丢；差量只来自平台 ops 的 EAGAIN 判定。
+ *
+ * 注：fd 等待（nl_px_wait_fd / nl_px_wait_two）依赖平台原语，
+ * 实现位于各平台源码目录（src/linux、src/macos、src/windows 下的
+ * netleaf_px_wait_*.c），本文件不做任何平台分支。
  */
 #include "nl_px_io.h"
 

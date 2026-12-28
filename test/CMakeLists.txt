@@ -348,3 +348,23 @@ if(NOT WIN32)
     add_test(NAME HttpEventTest COMMAND test_http_event)
     set_tests_properties(HttpEventTest PROPERTIES TIMEOUT 30)
 endif()
+
+# ----------------------------------------------------------------
+# 16. test_px_wait — 统一 fd 等待（高 fd 回归，防 FD_SETSIZE 越界）
+# ----------------------------------------------------------------
+if(NOT WIN32)
+    add_executable(test_px_wait test_px_wait.c)
+    target_link_libraries(test_px_wait PRIVATE netleaf_core Threads::Threads)
+    add_test(NAME PxWaitTest COMMAND test_px_wait)
+    set_tests_properties(PxWaitTest PROPERTIES TIMEOUT 30)
+endif()
+
+# ----------------------------------------------------------------
+# 17. test_pipeline — 单连接 100 管道请求（auto 引擎递归栈溢出回归）
+# ----------------------------------------------------------------
+if(NOT WIN32)
+    add_executable(test_pipeline test_pipeline.c)
+    target_link_libraries(test_pipeline PRIVATE netleaf_core Threads::Threads)
+    add_test(NAME PipelineTest COMMAND test_pipeline)
+    set_tests_properties(PipelineTest PROPERTIES TIMEOUT 30)
+endif()

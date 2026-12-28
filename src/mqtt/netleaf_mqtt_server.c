@@ -1,13 +1,11 @@
 #define _GNU_SOURCE
-#ifndef FD_SETSIZE
-#define FD_SETSIZE 4096       /* 提高 select() 并发上限(默认 POSIX 1024 / Windows 64) */
-#endif
 #include "netleaf.h"                 /* nl_log/NL_LOG_WARN（落盘线程启动失败告警） */
 #include "netleaf_mqtt_server.h"
 #include "netleaf_mqtt.h"
 #include "netleaf_mqtt_lang.h"
 #include "netleaf_mqtt_server_lang.h"
 #include "nl_util.h"
+#include "common/nl_px_io.h"
 #include "netleaf_module.h"
 #ifdef NL_MQTT_SERVER_TLS_ENABLE
 #include "netleaf_tls2.h"
@@ -328,10 +326,6 @@ struct nl_mqtt_server {
     char**   deleted_retained_topics;         // 待落盘的“已清除保留消息”主题
     size_t   deleted_retained_count;
     size_t   deleted_retained_cap;
-    // poll() 工作区缓存：随并发数增长复用(POSIX，实为 struct pollfd*)，
-    // 消除事件循环每轮 poll 前的 malloc/free
-    void*         pollfds;
-    size_t        pollfds_cap;
     nl_mqtt_server_stats_t    stats;
 };
 
@@ -1531,27 +1525,10 @@ static int nl_mqtt_server_tls_wait_handshake(nl_mqtt_server_t* srv,
         int fd = (int)client->sock;
         int wr = client->tls_want_write;
         if (fd < 0) return -1;
-#ifdef _WIN32
-        fd_set rf, wf;
-        FD_ZERO(&rf);
-        FD_ZERO(&wf);
-        if (wr) FD_SET((SOCKET)fd, &wf);
-        else FD_SET((SOCKET)fd, &rf);
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 100 * 1000;   /* 100ms 轮询以便检查停止/超时 */
-        int pr = select(0, wr ? NULL : &rf, wr ? &wf : NULL, NULL, &tv);
-#else
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = wr ? POLLOUT : POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 100);
-#endif
+        /* 100ms 轮询以便检查停止/超时；EINTR 由 nl_px_wait_fd 内部重试 */
+        int pr = nl_px_wait_fd((intptr_t)fd,
+                               wr ? NL_PX_WANT_WRITE : NL_PX_WANT_READ, 100);
         if (pr < 0) {
-#ifndef _WIN32
-            if (errno == EINTR) continue;
-#endif
             return -1;
         }
         if (pr == 0) continue;   /* 超时轮询：回到循环检查 deadline */
@@ -3503,7 +3480,6 @@ void nl_mqtt_server_destroy(nl_mqtt_server_t* server) {
     free(server->tls_key_file);
     free(server->server_reference);
     free(server->session_store_path);
-    free(server->pollfds);
     free(server);
 }
 
@@ -4724,7 +4700,8 @@ done:
 
 /* 单步事件循环：接受新连接 + 处理可读/可写客户端 + 保活超时清理。
  * timeout_ms < 0 表示无限阻塞；返回本次处理的事件数，负值为错误码。
- * POSIX 使用 poll()（无 FD_SETSIZE 上限）；Windows 使用 select()。
+ * 等待统一走公共层 nl_px_wait_many（POSIX poll / Windows WSAPoll），
+ * 不再受 FD_SETSIZE 位图大小限制。
  *
  * 等待（poll/select）在全局 API 递归锁之外进行：其它线程的 publish /
  * disconnect / stop 调用不再被事件循环的等待阻塞（原实现整轮持锁，
@@ -4735,7 +4712,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     if (!server) return -1;
 
     typedef struct nl_mqtt_poll_ent {
-        int      fd;
+        intptr_t fd;
         uint32_t id;          /* 客户端 id；监听项为 0 */
         int      is_listen;
         int      want_write;
@@ -4762,7 +4739,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     }
     for (nl_mqtt_server_client_t* c = server->clients; c; c = c->next) {
         if (c->sock < 0) continue;
-        ent[ei].fd = (int)c->sock;
+        ent[ei].fd = (intptr_t)c->sock;
         ent[ei].id = c->id;
         ent[ei].is_listen = 0;
         ent[ei].want_write = ((c->out_buf && c->out_off < c->out_len) ||
@@ -4775,68 +4752,29 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     NL_SRV_UNLOCK(server);
 
     /* ---- 锁外等待：只读快照中的 fd 与本线程私有数组，不触碰共享链表 ---- */
-#if defined(_WIN32)
-    fd_set readfds, writefds;
-    FD_ZERO(&readfds);
-    FD_ZERO(&writefds);
-    if (nent == 0) {
-        struct timeval tv0;
-        struct timeval* ptv0 = NULL;
-        if (timeout_ms >= 0) {
-            tv0.tv_sec = timeout_ms / 1000;
-            tv0.tv_usec = (timeout_ms % 1000) * 1000;
-            ptv0 = &tv0;
-        }
-        (void)select(0, NULL, NULL, NULL, ptv0);
-    }
-    for (size_t i = 0; i < nent; i++) {
-        FD_SET((SOCKET)ent_p[i].fd, &readfds);
-        if (ent_p[i].want_write) FD_SET((SOCKET)ent_p[i].fd, &writefds);
-    }
-    struct timeval tv;
-    struct timeval* ptv = NULL;
-    if (timeout_ms >= 0) {
-        tv.tv_sec  = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        ptv = &tv;
-    }
-    int nready = (nent == 0) ? 0 : select(0, &readfds, &writefds, NULL, ptv);
-    if (nready < 0) {
-        if (ent_p != stack_ent) free(ent_p);
-        return -2;
-    }
-    if (nent > 0) {
-        for (size_t i = 0; i < nent; i++) {
-            ent_p[i].r = FD_ISSET((SOCKET)ent_p[i].fd, &readfds) ? 1 : 0;
-            ent_p[i].w = ent_p[i].want_write && FD_ISSET((SOCKET)ent_p[i].fd, &writefds) ? 1 : 0;
-        }
-    }
-#else
-    struct pollfd stack_pfds[64];
-    struct pollfd* pfds = (nent <= 64) ? stack_pfds
-                                       : (struct pollfd*)malloc(nent * sizeof(*pfds));
-    if (nent > 64 && !pfds) {
+    nl_px_wait_item stack_wi[64];
+    nl_px_wait_item* wi = (nent <= 64) ? stack_wi
+                                       : (nl_px_wait_item*)malloc(nent * sizeof(*wi));
+    if (nent > 64 && !wi) {
         if (ent_p != stack_ent) free(ent_p);
         return -1;
     }
     for (size_t i = 0; i < nent; i++) {
-        pfds[i].fd = ent_p[i].fd;
-        pfds[i].events = (short)(POLLIN | (ent_p[i].want_write ? POLLOUT : 0));
-        pfds[i].revents = 0;
+        wi[i].fd = ent_p[i].fd;
+        wi[i].want = NL_PX_WANT_READ | (ent_p[i].want_write ? NL_PX_WANT_WRITE : 0);
+        wi[i].ready = 0;
     }
-    int nready = poll(pfds, (nfds_t)nent, timeout_ms);
+    int nready = nl_px_wait_many(wi, nent, timeout_ms);
     if (nready < 0) {
-        if (pfds != stack_pfds) free(pfds);
+        if (wi != stack_wi) free(wi);
         if (ent_p != stack_ent) free(ent_p);
         return -2;
     }
     for (size_t i = 0; i < nent; i++) {
-        ent_p[i].r = (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
-        ent_p[i].w = ent_p[i].want_write &&
-                     (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP)) ? 1 : 0;
+        ent_p[i].r = (wi[i].ready & NL_PX_WANT_READ) ? 1 : 0;
+        ent_p[i].w = ent_p[i].want_write && (wi[i].ready & NL_PX_WANT_WRITE) ? 1 : 0;
     }
-    if (pfds != stack_pfds) free(pfds);
-#endif
+    if (wi != stack_wi) free(wi);
 
     /* ---- 等待结束回到锁内：状态可能已由其它线程改变 ---- */
     NL_SRV_LOCK(server);
@@ -4854,7 +4792,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
         listen_fd == (int)server->listen_sock) {
         int ready = 0;
         for (size_t i = 0; i < nent; i++) {
-            if (ent_p[i].is_listen && ent_p[i].fd == listen_fd && ent_p[i].r) { ready = 1; break; }
+            if (ent_p[i].is_listen && ent_p[i].fd == (intptr_t)listen_fd && ent_p[i].r) { ready = 1; break; }
         }
         if (ready) {
             struct sockaddr_in peer;
@@ -4891,7 +4829,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
         int r = 0, w = 0;
         for (size_t i = 0; i < nent; i++) {
             if (!ent_p[i].is_listen && ent_p[i].id == c->id &&
-                ent_p[i].fd == (int)c->sock) {
+                ent_p[i].fd == (intptr_t)c->sock) {
                 r = ent_p[i].r; w = ent_p[i].w;
                 break;
             }

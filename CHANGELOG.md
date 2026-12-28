@@ -1,5 +1,30 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/28-3j（2026-12-28）
+
+### 统一 fd 等待接口（消除 select FD_SETSIZE 越界风险）
+
+- 新增跨平台 fd 等待接口（`src/common/nl_px_io.h`）：`nl_px_wait_fd()`、`nl_px_wait_two()`、`nl_px_wait_many()`，返回按位就绪掩码（`NL_PX_WANT_READ` / `NL_PX_WANT_WRITE`）；`timeout_ms == 0` 执行非阻塞 poll（修复初版直接返回 0 导致 MQTT 服务端空闲不处理就绪事件的问题）。
+- 平台实现分离（遵循平台专属代码不入公共层）：POSIX 共享实现 `src/common/nl_px_wait_posix.inc.c` 走 `poll()`（无 fd 数值上限），由 `src/linux/nl_px_wait_linux.c`、`src/macos/nl_px_wait_macos.c` include；Windows `src/windows/nl_px_wait_windows.c` 走 `WSAPoll`（`n==0` 用 `Sleep` 纯等待）；`CMakeLists.txt` 按平台接入。
+- 替换所有 `select()/FD_SET/FD_ISSET` 业务等待：`src/common/nl_px_tunnel.c`、`nl_px_h2.c`、`nl_px_local.c`、`src/http/netleaf_http_tls_{linux,macos,windows}.c`、`netleaf_https_session.c`、`src/linkagg/netleaf_linkagg_core.c`、`src/mqtt/netleaf_mqtt{,_tls,_server}.c`、`src/tls/netleaf_tls2.c`、`src/tls3/netleaf_tls3.c`、`src/windows/netleaf_windows.c`。
+- `src/mqtt/netleaf_mqtt_server.c` 移除 `FD_SETSIZE 4096` 定义，快照 `ent.fd` 改 `intptr_t`，等待统一走 `nl_px_wait_many`。
+- 新增 `test/test_px_wait.c`（`PxWaitTest`，17 项断言）：用 `fcntl(F_DUPFD)` 将 fd 抬高到 1100+（> FD_SETSIZE 1024）验证 `wait_fd/two/many` 读就绪、未就绪 `ready=0`、对端关闭就绪，以及零超时非阻塞探测。
+
+### Linux 引擎管道化请求递归改迭代（修复 100 连续管道请求静默崩溃）
+
+- 现象：单连接连续 100 个管道化请求在 auto 引擎下约 60+ 请求后静默崩溃（SIGSEGV 退出 139，无日志）。
+- 根因：`src/linux/netleaf_linux.c` 的 `pr_parse_dispatch` 在 keep-alive 复用后对 hbuf 残留下一请求**递归调用自身**；每层栈帧含 `method[16]`、`path[4096]`、`proto[32]` 等约 4KB 局部数组，100 层递归超过引擎线程 512KB 栈导致栈溢出。
+- 修复：拆为 `pr_parse_dispatch_once()` 返回“是否仍有残留需立即处理”，`pr_parse_dispatch()` 固定栈帧迭代循环处理（消除递归栈增长）；增加 `PR_PARSE_DISPATCH_MAX_ITERS`（4096）保护，超限打 WARN 日志（slot/待处理字节数）并保留缓冲，防止异常输入长期占用事件循环。
+- 新增更多报错日志：首行/请求头超 8KB 未终结、请求行格式错误（slot/fd/字节数）、REST/本地响应发送失败（含 strerror）、本地响应 outbuf、代理缓冲区（hbuf_out/up_key）、请求缓冲（hbuf）、上游缓冲（up_buf）分配失败（含 slot/fd 及失败项）。
+- 新增 `test/test_pipeline.c`（`PipelineTest`）：auto 引擎单连接写入 100 个 `GET /p HTTP/1.1`（3100 字节）并断言收到全部 100 个 `HTTP/1.1 200` 状态行；修复前 exit 139，修复后 3/3 PASS。
+
+### 验证
+
+- glibc `ctest` **21/21**（新增 `PxWaitTest`、`PipelineTest`）；musl `ctest` **21/21**。
+- `bench_web auto A 4 3` 短时压测（4 客户端 3 秒）：glibc QPS 2535 / 错误 0 / RSS 1364KB；musl QPS 851 / 错误 0 / RSS 2872KB（环境为 Android proot，仅作兼容性观察）。
+- Windows mingw 语法检查：`nl_px_wait_windows.c`、`netleaf_windows.c`、`netleaf_mqtt_server.c` 等通过（仅有既有 dllimport 告警）。
+- 版本号：`3.1.2-12/28-3j`。
+
 ## v3.1.2-12/27-3i（2026-12-27）
 
 ### 服务端入口统一忽略 SIGPIPE（POSIX，防止对端断开导致进程退出）
