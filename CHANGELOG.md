@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4f（2026-12-29）
+
+### IPC 限时收发接口
+
+- `include/netleaf_ipc.h` 新增 `nl_ipc_send_timeout(conn, data, len, timeout_ms)` 与 `nl_ipc_recv_timeout(conn, buf, buf_len, out_len, timeout_ms)`；`timeout_ms >= 0` 时按超时等待可写/可读，`< 0` 直接收发；返回 0 成功、-1 失败/超时；`recv_timeout` 对端关闭时返回 0 且 `*out_len=0`。
+- 平台实现：Linux/macOS 使用统一等待接口 `nl_px_wait_fd(..., NL_PX_WANT_WRITE/READ, timeout_ms)` 后收发（EAGAIN/EINTR 重试）；Windows 命名管道当前回退原阻塞 `nl_ipc_send/nl_ipc_recv`。
+- 测试：`LinkAggPullTest` 新增 IPC 收发断言：无数据时 `nl_ipc_recv_timeout(...,100)` 返回 -1 且不写 out_len；客户端 `nl_ipc_send_timeout` 发送 "hello-ipc"，服务端 `nl_ipc_recv_timeout` 收到相同数据。测试通过。
+- 版本号：`3.1.2-12/29-4f`。
+
 ## v3.1.2-12/29-4e（2026-12-29）
 
 ### LinkAgg 停止路径清理自连接唤醒（POSIX）

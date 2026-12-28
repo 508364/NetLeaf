@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4f（2026-12-29）
+
+- **IPC 限时收发**：新增 `nl_ipc_send_timeout` / `nl_ipc_recv_timeout`（POSIX 用统一等待接口，Windows 回退阻塞）；`LinkAggPullTest` 补收发断言。
+
 ### v3.1.2-12/29-4e（2026-12-29）
 
 - **LinkAgg 停止路径清理**：POSIX 池 accept 已用 500ms 超时，`nl_lagg_stop` 移除 POSIX 下的自连接唤醒（Windows 保留）；`LinkAggPullTest` 通过。
@@ -610,6 +614,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4f | 2026-12-29 | 新增 nl_ipc_send_timeout/nl_ipc_recv_timeout（POSIX 超时等待，Windows 回退阻塞）；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4e | 2026-12-29 | LinkAgg 停止路径移除 POSIX 自连接唤醒（池 accept 已 500ms 超时；Windows 保留）；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4d | 2026-12-29 | 新增 nl_ipc_connect_timeout（POSIX 非阻塞 connect，Windows 回退阻塞）；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4c | 2026-12-29 | 新增 nl_ipc_accept_timeout（POSIX 超时 accept，Windows 回退阻塞）；LinkAgg 池 accept 线程 POSIX 改用 500ms 超时循环；LinkAggPullTest 补断言 |

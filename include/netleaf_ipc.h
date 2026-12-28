@@ -74,6 +74,11 @@ NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms
 
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len);
 NL_IPC_API int nl_ipc_recv(void* conn, void* buf, size_t buf_len, size_t* out_len);
+
+/* 带超时的收发（POSIX 使用统一等待接口等待可读/可写；Windows 回退阻塞实现）。
+ * 返回 0 成功；-1 失败或超时；recv 对端关闭时返回 0 且 *out_len=0。 */
+NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms);
+NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms);
 NL_IPC_API int nl_ipc_close(void* conn);
 
 #ifdef __cplusplus

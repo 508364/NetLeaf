@@ -272,6 +272,37 @@ int main(void) {
         if (srv3) nl_ipc_destroy(srv3);
         unlink(path3);
     }
+    {
+        /* nl_ipc_send_timeout / nl_ipc_recv_timeout：收发与超时 */
+        char path4[128];
+        snprintf(path4, sizeof(path4), "/tmp/netleaf_ipc_io_%d.sock", (int)getpid());
+        nl_ipc_t* srv4 = nl_ipc_create(path4);
+        if (srv4 == NULL || nl_ipc_listen(srv4) != 0) { printf("FAIL: ipc io listen\n"); failures++; }
+        else {
+            nl_ipc_t* cli4 = nl_ipc_create(path4);
+            void* cconn4 = NULL;
+            void* sconn4 = NULL;
+            int cok4 = (cli4 && nl_ipc_connect(cli4, &cconn4) == 0);
+            int sok4 = (cok4 && nl_ipc_accept_timeout(srv4, &sconn4, 1000) == 0 && sconn4);
+            if (!cok4 || !sok4) { printf("FAIL: ipc io connect\n"); failures++; }
+            else {
+                char rbuf[64];
+                size_t rlen = 99;
+                int trc = nl_ipc_recv_timeout(sconn4, rbuf, sizeof(rbuf), &rlen, 100);
+                if (trc == 0 || rlen != 99) { printf("FAIL: ipc recv_timeout should timeout\n"); failures++; }
+                const char* msg = "hello-ipc";
+                int src = nl_ipc_send_timeout(cconn4, msg, strlen(msg), 1000);
+                if (src != 0) { printf("FAIL: ipc send_timeout\n"); failures++; }
+                int rrc = nl_ipc_recv_timeout(sconn4, rbuf, sizeof(rbuf), &rlen, 1000);
+                if (rrc != 0 || rlen != strlen(msg) || memcmp(rbuf, msg, rlen) != 0) { printf("FAIL: ipc recv_timeout data\n"); failures++; }
+            }
+            if (sconn4) nl_ipc_close(sconn4);
+            if (cconn4) nl_ipc_close(cconn4);
+            if (cli4) nl_ipc_destroy(cli4);
+        }
+        if (srv4) nl_ipc_destroy(srv4);
+        unlink(path4);
+    }
 #endif
 
     if (nl_lagg_add_ipc_backend(server, "node.a", 1) != NL_LINKAGG_OK) {

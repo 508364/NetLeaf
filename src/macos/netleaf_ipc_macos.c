@@ -244,6 +244,40 @@ static int write_all(int fd, const void* data, size_t len) {
     return (int)sent;
 }
 
+NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms) {
+    if (!conn || !data || len == 0) return -1;
+    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
+    size_t sent = 0;
+    while (sent < len) {
+        if (timeout_ms >= 0) {
+            int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_WRITE, timeout_ms);
+            if (r <= 0) return -1;
+        }
+        ssize_t n = send(c->sock_fd, (const char*)data + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms) {
+    if (!conn || !buf) return -1;
+    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
+    if (timeout_ms >= 0) {
+        int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_READ, timeout_ms);
+        if (r <= 0) return -1;
+    }
+    ssize_t n = recv(c->sock_fd, buf, buf_len, 0);
+    if (n < 0) return -1;
+    if (n == 0) { if (out_len) *out_len = 0; return 0; }
+    if (out_len) *out_len = (size_t)n;
+    return 0;
+}
+
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len) {
     if (!conn || !data || len == 0) return -1;
 

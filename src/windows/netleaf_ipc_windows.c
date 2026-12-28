@@ -168,6 +168,16 @@ NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len) {
     return write_all(c->pipe_handle, data, len);
 }
 
+NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms) {
+    (void)timeout_ms;
+    return nl_ipc_send(conn, data, len);
+}
+
+NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms) {
+    (void)timeout_ms;
+    return nl_ipc_recv(conn, buf, buf_len, out_len);
+}
+
 NL_IPC_API int nl_ipc_recv(void* conn, void* buf, size_t buf_len, size_t* out_len) {
     if (!conn || !buf) return -1;
     
