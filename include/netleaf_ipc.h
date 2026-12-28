@@ -61,6 +61,11 @@ NL_IPC_API void nl_ipc_destroy(nl_ipc_t* ipc);
 NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc);
 
 NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn);
+
+/* 带超时的 accept（POSIX 使用统一 fd 等待接口；Windows 当前回退为阻塞）。
+ * timeout_ms < 0 表示阻塞等待；0 表示非阻塞探测。
+ * 返回 0 成功，-1 失败或超时无连接。 */
+NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms);
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn);
 
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len);

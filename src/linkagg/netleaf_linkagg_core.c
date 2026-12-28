@@ -1209,9 +1209,14 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
     nl_lagg_server_t* server = (nl_lagg_server_t*)arg;
     while (server->running) {
         void* conn = NULL;
-        if (nl_ipc_accept(server->pool_ipc, &conn) != 0) {
+#ifdef _WIN32
+        int arc = nl_ipc_accept(server->pool_ipc, &conn);
+#else
+        /* POSIX：500ms 超时 accept，循环内可及时观察 running 停止标志 */
+        int arc = nl_ipc_accept_timeout(server->pool_ipc, &conn, 500);
+#endif
+        if (arc != 0) {
             if (!server->running) break;
-            nl_lagg_sleep_ms(20);
             continue;
         }
         if (!server->running || !conn) {

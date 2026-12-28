@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4c（2026-12-29）
+
+### IPC 限时 accept 接口与 LinkAgg 池 accept 超时化
+
+- `include/netleaf_ipc.h` 新增 `nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms)`：`timeout_ms < 0` 阻塞等待；`0` 非阻塞探测；返回 0 成功、-1 失败/超时。
+- 平台实现：Linux/macOS 在监听 fd 上先用统一等待接口 `nl_px_wait_fd(..., NL_PX_WANT_READ, timeout_ms)` 等待可读再 `accept`；Windows 命名管道当前无超时 accept，回退原阻塞 `nl_ipc_accept`。
+- `src/linkagg/netleaf_linkagg_core.c` 的 `nl_lagg_pool_accept_thread`：POSIX 改用 `nl_ipc_accept_timeout(..., 500)` 循环，每 500ms 可及时观察 `server->running` 停止标志；Windows 保持原 `nl_ipc_accept`（stop 仍由自连接唤醒）。
+- 测试：`LinkAggPullTest` 新增 `nl_ipc_accept_timeout` 断言：无客户端时 100ms 超时返回 -1 且无连接；客户端 `nl_ipc_connect` 后 1000ms 内成功 accept（`LinkAggPullTest` 通过）。
+- 版本号：`3.1.2-12/29-4c`。
+
 ## v3.1.2-12/29-4b（2026-12-29）
 
 ### Sanitizer 测试支持固化（TSan/ASan）

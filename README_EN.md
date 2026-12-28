@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4c | 2026-12-29 | Added `nl_ipc_accept_timeout` (POSIX timed accept via unified wait API; Windows fallback to blocking); LinkAgg pool accept thread uses 500ms timeout loop on POSIX; LinkAggPullTest updated |
 | 3.1.2-12/29-4b | 2026-12-29 | Added `NETLEAF_ENABLE_TSAN` / `NETLEAF_ENABLE_ASAN` build options and `SanitizerSmokeTest` (skipped when TSan runtime is unavailable); regular ctest 21/21 |
 | 3.1.2-12/29-4a | 2026-12-29 | Linux web engine HTTPS upstream TLS handshake eventized (`PR_PHASE_TLS_HS`: non-blocking handshake driven by epoll, handoff to relay thread after completion, 502 on failure); TlsMigrationTest 20/20; glibc/musl ctest 21/21 |
 | 3.1.2-12/29-3k | 2026-12-29 | Non-blocking TLS client handshake API (`nlh_tls_conn_wrap_nb` / `nlh_tls_conn_handshake` / `nlh_tls_conn_alpn`), TLS contract extended with optional `conn_wrap_nb`/`conn_handshake`/`conn_alpn`; HttpsWsTest 37->43; glibc/musl ctest 21/21 |

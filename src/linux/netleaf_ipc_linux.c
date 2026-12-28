@@ -3,6 +3,7 @@
 #include <string.h>
 #include "netleaf_ipc.h"
 #include "netleaf_ipc_internal.h"
+#include "common/nl_px_io.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
@@ -107,6 +108,16 @@ NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn) {
     
     *conn = c;
     return 0;
+}
+
+NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
+    if (!ipc || !conn) return -1;
+    if (!(ipc->listening && ipc->server_fd >= 0)) return nl_ipc_accept(ipc, conn);
+    if (timeout_ms >= 0) {
+        int r = nl_px_wait_fd((intptr_t)ipc->server_fd, NL_PX_WANT_READ, timeout_ms);
+        if (r <= 0) return -1;
+    }
+    return nl_ipc_accept(ipc, conn);
 }
 
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn) {

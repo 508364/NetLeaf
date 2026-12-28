@@ -221,6 +221,31 @@ int main(void) {
         if (ipt) nl_ipc_destroy(ipt);
         unlink(ipc_path);
     }
+    {
+        /* nl_ipc_accept_timeout：无客户端时按超时返回 -1，有连接后成功 accept */
+        char ipc_path2[128];
+        snprintf(ipc_path2, sizeof(ipc_path2), "/tmp/netleaf_ipc_to_%d.sock", (int)getpid());
+        nl_ipc_t* srv_ipc = nl_ipc_create(ipc_path2);
+        int ok_listen = (srv_ipc && nl_ipc_listen(srv_ipc) == 0);
+        if (!ok_listen) { printf("FAIL: ipc timeout listen\n"); failures++; }
+        else {
+            void* conn = NULL;
+            int r0 = nl_ipc_accept_timeout(srv_ipc, &conn, 100);
+            if (r0 == 0 || conn != NULL) { printf("FAIL: ipc accept_timeout should timeout\n"); failures++; }
+            nl_ipc_t* cli = nl_ipc_create(ipc_path2);
+            void* cconn = NULL;
+            int cok = (cli && nl_ipc_connect(cli, &cconn) == 0);
+            if (!cok) { printf("FAIL: ipc timeout client connect\n"); failures++; }
+            void* sconn = NULL;
+            int r1 = nl_ipc_accept_timeout(srv_ipc, &sconn, 1000);
+            if (r1 != 0 || !sconn) { printf("FAIL: ipc accept_timeout after connect\n"); failures++; }
+            if (sconn) nl_ipc_close(sconn);
+            if (cconn) nl_ipc_close(cconn);
+            if (cli) nl_ipc_destroy(cli);
+        }
+        if (srv_ipc) nl_ipc_destroy(srv_ipc);
+        unlink(ipc_path2);
+    }
 #endif
 
     if (nl_lagg_add_ipc_backend(server, "node.a", 1) != NL_LINKAGG_OK) {

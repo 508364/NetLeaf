@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4c（2026-12-29）
+
+- **IPC 限时 accept**：新增 `nl_ipc_accept_timeout`（POSIX 用统一等待接口超时，Windows 回退阻塞）；LinkAgg 池 accept 线程在 POSIX 改用 500ms 超时循环。
+- **验证**：`LinkAggPullTest` 新增超时 accept 断言并通过；glibc/musl `ctest` 21/21。
+
 ### v3.1.2-12/29-4b（2026-12-29）
 
 - **Sanitizer 测试支持**：`NETLEAF_ENABLE_TSAN` / `NETLEAF_ENABLE_ASAN` 构建选项（互斥）与 `SanitizerSmokeTest`（仅 sanitizer 构建注册；环境不支持 TSan 时按 Skipped 处理）；`.gitignore` 忽略 `build-asan/`、`build-tsan/`。
@@ -597,6 +602,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4c | 2026-12-29 | 新增 nl_ipc_accept_timeout（POSIX 超时 accept，Windows 回退阻塞）；LinkAgg 池 accept 线程 POSIX 改用 500ms 超时循环；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4b | 2026-12-29 | 新增 NETLEAF_ENABLE_TSAN/NETLEAF_ENABLE_ASAN 构建选项与 SanitizerSmokeTest（环境不支持 TSan 时 Skipped）；常规 ctest 21/21 |
 | 3.1.2-12/29-4a | 2026-12-29 | Linux Web 引擎 HTTPS 上游 TLS 握手事件化（PR_PHASE_TLS_HS；握手完成移交线程中继，失败回 502）；TlsMigrationTest 20/20；glibc/musl ctest 21/21 |
 | 3.1.2-12/29-3k | 2026-12-29 | TLS 客户端非阻塞握手接口（nlh_tls_conn_wrap_nb/handshake/alpn）并扩展 TLS 契约；HttpsWsTest 37→43；glibc/musl ctest 21/21 |
