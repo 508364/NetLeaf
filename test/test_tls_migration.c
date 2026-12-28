@@ -43,6 +43,9 @@
 /* https 扩展静态链接时的入口与 TLS 会话函数（netleaf_https 导出） */
 extern nl_extension_info_t* nl_https_get_extension_info(void);
 extern void* nlh_tls_conn_wrap(int sock, const char* host, const char** out_alpn);
+extern void* nlh_tls_conn_wrap_nb(int sock, const char* host, const char** out_alpn);
+extern int nlh_tls_conn_handshake(void* conn, int sock, int* want);
+extern const char* nlh_tls_conn_alpn(void* conn);
 extern int nlh_tls_conn_read(void* conn, void* buf, int len);
 extern int nlh_tls_conn_write(void* conn, const void* buf, int len);
 extern void nlh_tls_conn_free(void* conn);
@@ -149,6 +152,9 @@ static void* static_https_resolver(const char* id, const char* name) {
     (void)id;
     if (!name) return NULL;
     if (strcmp(name, "nlh_tls_conn_wrap") == 0)  return (void*)nlh_tls_conn_wrap;
+    if (strcmp(name, "nlh_tls_conn_wrap_nb") == 0) return (void*)nlh_tls_conn_wrap_nb;
+    if (strcmp(name, "nlh_tls_conn_handshake") == 0) return (void*)nlh_tls_conn_handshake;
+    if (strcmp(name, "nlh_tls_conn_alpn") == 0) return (void*)nlh_tls_conn_alpn;
     if (strcmp(name, "nlh_tls_conn_read") == 0)  return (void*)nlh_tls_conn_read;
     if (strcmp(name, "nlh_tls_conn_write") == 0) return (void*)nlh_tls_conn_write;
     if (strcmp(name, "nlh_tls_conn_free") == 0)  return (void*)nlh_tls_conn_free;

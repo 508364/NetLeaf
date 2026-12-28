@@ -408,6 +408,11 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4a（2026-12-29）
+
+- **Linux 引擎 HTTPS 上游 TLS 握手事件化**：新增 `PR_PHASE_TLS_HS`，引擎事件循环按 want 方向驱动非阻塞 TLS 握手，完成后移交隧道线程中继；失败的握手回 502 并回收，槽位迁移/线程上限语义保持。
+- **验证**：`TlsMigrationTest` 20/20；glibc/musl `ctest` 21/21。
+
 ### v3.1.2-12/29-3k（2026-12-29）
 
 - **TLS 非阻塞握手接口**：`nlh_tls_conn_wrap_nb` / `nlh_tls_conn_handshake` / `nlh_tls_conn_alpn`，并扩展公共层 TLS 契约 `nl_px_tls_api`（`conn_wrap_nb` / `conn_handshake` / `conn_alpn` 可选）；为 Web 引擎 TLS 上游隧道事件化做准备。
@@ -588,6 +593,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4a | 2026-12-29 | Linux Web 引擎 HTTPS 上游 TLS 握手事件化（PR_PHASE_TLS_HS；握手完成移交线程中继，失败回 502）；TlsMigrationTest 20/20；glibc/musl ctest 21/21 |
 | 3.1.2-12/29-3k | 2026-12-29 | TLS 客户端非阻塞握手接口（nlh_tls_conn_wrap_nb/handshake/alpn）并扩展 TLS 契约；HttpsWsTest 37→43；glibc/musl ctest 21/21 |
 | 3.1.2-12/28-3j | 2026-12-28 | 统一 fd 等待接口（poll/WSAPoll 替代 select，消除 FD_SETSIZE 越界）；Linux 引擎管道化请求递归改迭代（修复 100 管道请求崩溃）并补充错误日志；glibc/musl ctest 21/21 |
 | 3.1.2-12/27-3i | 2026-12-27 | POSIX 服务端入口忽略 SIGPIPE（HTTP/HTTP2/WS/LinkAgg/IPC），防对端断开写回杀进程；新增 SIGPIPE 忽略断言 |

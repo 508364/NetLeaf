@@ -2421,6 +2421,7 @@ typedef struct {
     // HTTPS 上游 TLS 隧道：线程完成回收 + 唤醒管道（单线程引擎不能被隧道线程直接改 ring）
     int*      pr_tls_done;      // [idx] -> 隧道线程已结束，等待引擎回收槽位
     pr_tls_owner_t** pr_tls_hdl;// [idx] -> 活动 TLS/H2 隧道所有权句柄（可随槽位迁移）
+    void**    pr_tls_nb;        // [idx] -> 引擎事件循环中尚未完成握手的 TLS 会话（PR_PHASE_TLS_HS）
     int       wake_pipe[2];     // [0]=读端（注册 epoll），[1]=隧道线程写端
     volatile int pr_tls_threads; // 存活隧道线程数（拆卸时等待归零）
     // 第133轮：域名异步解析线程（getaddrinfo 移出引擎线程）
@@ -2865,6 +2866,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_CONNECT_CONNECTING 10  // 第132轮：CONNECT 隧道上游非阻塞 connect 进行中
 #define PR_PHASE_PROXY_RESOLVING    11  // 第133轮：反代路由域名异步解析/建连进行中
 #define PR_PHASE_CONNECT_RESOLVING  12  // 第133轮：CONNECT 隧道域名异步解析/建连进行中
+#define PR_PHASE_TLS_HS       13  // 第234轮：HTTPS 上游 TLS 握手在引擎事件循环中推进
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -2957,6 +2959,12 @@ static void pr_acc_flush(nl_web_engine_t* eng, int idx) {
 static void pr_free_slot(nl_web_engine_t* eng, int idx) {
     if (idx < 0 || idx >= eng->cap) return;
     pr_acc_flush(eng, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
+    if (eng->pr_tls_nb && eng->pr_tls_nb[idx]) {
+        nl_px_tls_api nbapi;
+        if (nl_px_tls_contract_get(&nbapi) && nbapi.conn_free)
+            nbapi.conn_free(eng->pr_tls_nb[idx]);
+        eng->pr_tls_nb[idx] = NULL;
+    }
     if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx]) {
         nl_px_tls_owner_destroy(eng->pr_tls_hdl[idx]);
         eng->pr_tls_hdl[idx] = NULL;
@@ -3027,6 +3035,8 @@ typedef struct pr_tls_tunnel_arg_linux {
     int  init_len;
     char* init;
     char host[512];
+    void* tls_conn;   /* 非空：握手已在引擎事件循环完成后移交 */
+    int  is_h2;       /* 预握手会话的 ALPN h2 结果 */
 } pr_tls_tunnel_arg_linux_t;
 
 static void* pr_tls_tunnel_thread_linux(void* param) {
@@ -3038,14 +3048,29 @@ static void* pr_tls_tunnel_thread_linux(void* param) {
     pr_tls_owner_t* owner = a->owner;
     char host[512];
     memcpy(host, a->host, sizeof(host));
+    void* pre_conn = a->tls_conn;
+    int pre_is_h2 = a->is_h2;
     free(a);
 
     nl_px_tls_api api;
     void* tls_conn = NULL;
     const char* alpn = NULL;
-    if (nl_px_tls_contract_get(&api) && api.conn_wrap && api.conn_read &&
-        api.conn_write && api.conn_free)
+    if (!nl_px_tls_contract_get(&api) || !api.conn_read ||
+        !api.conn_write || !api.conn_free) {
+        nl_log(NL_LOG_ERROR,
+               "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)", host);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        close(ufd);
+        free(init);
+        nl_px_tls_owner_finish(owner, &g_pr_tls_ops);
+        return NULL;
+    }
+    if (pre_conn) {
+        tls_conn = pre_conn;
+    } else if (api.conn_wrap) {
         tls_conn = api.conn_wrap(ufd, host, &alpn);
+    }
 
     if (!tls_conn) {
         nl_log(NL_LOG_ERROR,
@@ -3053,7 +3078,7 @@ static void* pr_tls_tunnel_thread_linux(void* param) {
         send_http_error(cfd, 502, "Bad Gateway");
         close(cfd);
         close(ufd);
-    } else if (alpn && strcmp(alpn, "h2") == 0) {
+    } else if (pre_conn ? pre_is_h2 : (alpn && strcmp(alpn, "h2") == 0)) {
         /* 上游协商出 h2：改用 H2 帧交换（内部负责关闭双方 fd 与释放 TLS 会话） */
         (void)nl_px_h2_upstream_run((intptr_t)cfd, (intptr_t)ufd, tls_conn, &api,
                                     init, init_len, 60000);
@@ -3153,6 +3178,197 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
     }
     pthread_detach(th);
     return 1;
+}
+
+/* 事件编码函数在后面定义，握手辅助函数需要引用（前置声明） */
+static uint64_t pr_ev_pack(int idx, int is_up, int fd);
+
+/* ------------------------------------------------------------
+ * 第234轮：HTTPS 上游 TLS 握手事件化
+ * 原实现把 fd 直接交给隧道线程，线程内 conn_wrap 阻塞等待握手完成。
+ * 现在先用非阻塞会话在引擎事件循环里推进握手，完成后才移交线程做中继：
+ *   - 握手期间槽位不置 PR_ST_TLS（事件仍需本线程处理），phase=PR_PHASE_TLS_HS；
+ *   - 客户端 fd 先摘 epoll（握手不读客户端），上游 fd 按 want 方向挂事件；
+ *   - 失败/超时路径回 502，会话由 pr_free_slot 统一释放。
+ * ------------------------------------------------------------ */
+static void pr_tls_hs_fail_linux(nl_web_engine_t* eng, int idx, int send_502) {
+    int cfd = eng->pr_fd_client[idx];
+    int ufd = eng->pr_fd_upstream[idx];
+    if (eng->pr_tls_nb && eng->pr_tls_nb[idx]) {
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free)
+            api.conn_free(eng->pr_tls_nb[idx]);
+        eng->pr_tls_nb[idx] = NULL;
+    }
+    if (ufd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL); close(ufd); }
+    eng->pr_fd_upstream[idx] = 0;
+    if (cfd >= 0) {
+        if (send_502) send_http_error(cfd, 502, "Bad Gateway");
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+        close(cfd);
+        eng->pr_fd_client[idx] = -1;
+    }
+    pr_free_slot(eng, idx);
+}
+
+/* 握手完成：建立所有权句柄并按 ALPN 移交隧道线程做中继。
+ * 返回 1 表示已接管会话（成功或已失败回收），0 表示未接管（调用方回退旧路径）。 */
+static int pr_tls_hs_handoff_linux(nl_web_engine_t* eng, int idx, int cfd, int ufd,
+                                    int is_h2, void* tls_conn) {
+    if (!eng || idx < 0 || idx >= eng->cap || !eng->pr_tls_done ||
+        eng->wake_pipe[1] < 0 || !tls_conn) {
+        nl_px_tls_api api;
+        if (tls_conn && nl_px_tls_contract_get(&api) && api.conn_free)
+            api.conn_free(tls_conn);
+        return 0;
+    }
+    /* 所有权已由调用方转交（tls_conn），此处不再释放 pr_tls_nb 中的旧指针 */
+    int init_len = eng->pr_hdr_len[idx];
+    const char* init = eng->pr_hbuf_out[idx];
+
+    pr_tls_tunnel_arg_linux_t* a = (pr_tls_tunnel_arg_linux_t*)calloc(1, sizeof(*a));
+    if (a) {
+        a->init = (char*)malloc((size_t)(init_len > 0 ? init_len : 1));
+        if (!a->init) { free(a); a = NULL; }
+    }
+    if (!a || init_len <= 0 || !init) {
+        nl_log(NL_LOG_ERROR,
+               "proxy: TLS handshake handoff allocation failed (slot %d, init_len=%d)",
+               idx, init_len);
+        if (a) { free(a->init); free(a); }
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(tls_conn);
+        send_http_error(cfd, 502, "Bad Gateway");
+        if (ufd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL); close(ufd); }
+        close(cfd);
+        eng->pr_fd_upstream[idx] = 0;
+        eng->pr_fd_client[idx] = -1;
+        pr_free_slot(eng, idx);
+        return 1;
+    }
+    memcpy(a->init, init, (size_t)init_len);
+    a->init_len = init_len;
+    a->eng = eng;
+    a->idx = idx;
+    a->cfd = cfd;
+    a->ufd = ufd;
+    a->tls_conn = tls_conn;      /* 所有权转移给线程 */
+    a->is_h2 = is_h2;
+
+    pr_tls_owner_t* owner = nl_px_tls_owner_create(eng, idx);
+    if (!owner) {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel owner allocation failed (slot %d)", idx);
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(tls_conn);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        if (ufd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL); close(ufd); }
+        close(cfd);
+        eng->pr_fd_upstream[idx] = 0;
+        eng->pr_fd_client[idx] = -1;
+        pr_free_slot(eng, idx);
+        return 1;
+    }
+    a->owner = owner;
+    if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
+
+    if (!pr_tunnel_thread_try_acquire(eng)) {
+        nl_log(NL_LOG_WARN, "proxy: TLS tunnel thread limit reached (slot %d)", idx);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        nl_px_tls_owner_destroy(owner);
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(tls_conn);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 503, "Service Unavailable");
+        if (ufd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL); close(ufd); }
+        close(cfd);
+        eng->pr_fd_upstream[idx] = 0;
+        eng->pr_fd_client[idx] = -1;
+        pr_free_slot(eng, idx);
+        return 1;
+    }
+
+    /* 线程接管上游 fd；引擎不再监听该 fd（见 PR_ST_TLS 跳过事件） */
+    if (ufd > 0) epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
+    if (eng->pr_tls_nb) eng->pr_tls_nb[idx] = NULL;   /* 线程持有会话 */
+    eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
+    eng->pr_hdr_len[idx] = 0;
+
+    pthread_t th;
+    if (nl_thread_create(&th, pr_tls_tunnel_thread_linux, a) != 0) {
+        nl_log(NL_LOG_ERROR, "proxy: TLS tunnel thread creation failed (slot %d)", idx);
+        __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
+        if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
+        nl_px_tls_owner_destroy(owner);
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(tls_conn);
+        free(a->init);
+        free(a);
+        send_http_error(cfd, 502, "Bad Gateway");
+        close(cfd);
+        eng->pr_fd_upstream[idx] = 0;
+        eng->pr_fd_client[idx] = -1;
+        pr_free_slot(eng, idx);
+        return 1;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
+/* 推进一轮握手：done → 移交；WANT → 按方向挂事件；错误 → 502。 */
+static void pr_tls_hs_step_linux(nl_web_engine_t* eng, int idx, int ufd, int registered) {
+    nl_px_tls_api api;
+    void* conn = eng->pr_tls_nb ? eng->pr_tls_nb[idx] : NULL;
+    if (!conn) return;
+    if (!nl_px_tls_contract_get(&api) || !api.conn_handshake || !api.conn_free) {
+        nl_log(NL_LOG_ERROR,
+               "proxy: TLS non-blocking handshake unavailable at runtime (slot %d)", idx);
+        pr_tls_hs_fail_linux(eng, idx, 1);
+        return;
+    }
+    int want = 0;
+    int r = api.conn_handshake(conn, ufd, &want);
+    if (r == 1) {
+        const char* alpn = api.conn_alpn ? api.conn_alpn(conn) : NULL;
+        int is_h2 = (alpn && strcmp(alpn, "h2") == 0) ? 1 : 0;
+        if (eng->pr_tls_nb) eng->pr_tls_nb[idx] = NULL;   /* 所有权转交 handoff */
+        (void)pr_tls_hs_handoff_linux(eng, idx, eng->pr_fd_client[idx], ufd, is_h2, conn);
+        return;
+    }
+    if (r == 0) {
+        struct epoll_event uev;
+        memset(&uev, 0, sizeof(uev));
+        if (want == 2) uev.events = EPOLLOUT | EPOLLIN | EPOLLRDHUP;
+        else           uev.events = EPOLLIN | EPOLLRDHUP;
+        uev.data.u64 = pr_ev_pack(idx, 1, ufd);
+        int rc = epoll_ctl(eng->epfd, registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD,
+                           ufd, &uev);
+        if (rc != 0) {
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS handshake epoll_ctl(%s) failed (slot %d, fd %d): %s",
+                   registered ? "MOD" : "ADD", idx, ufd, strerror(errno));
+            pr_tls_hs_fail_linux(eng, idx, 1);
+        }
+        return;
+    }
+    nl_log(NL_LOG_WARN,
+           "proxy: TLS handshake failed in event loop (slot %d, ufd %d)", idx, ufd);
+    pr_tls_hs_fail_linux(eng, idx, 1);
+}
+
+/* 事件循环入口：只处理上游 fd 的握手事件。 */
+static void pr_tls_hs_event_linux(nl_web_engine_t* eng, int idx, int is_up, uint32_t events) {
+    if (!is_up) return;
+    if (events & (EPOLLHUP | EPOLLERR)) {
+        nl_log(NL_LOG_WARN,
+               "proxy: TLS handshake upstream hangup/error (slot %d, events=0x%x)",
+               idx, (unsigned)events);
+        pr_tls_hs_fail_linux(eng, idx, 1);
+        return;
+    }
+    pr_tls_hs_step_linux(eng, idx, eng->pr_fd_upstream[idx], 1);
 }
 
 /* ------------------------------------------------------------
@@ -4918,6 +5134,27 @@ static void pr_proxy_connected(nl_web_engine_t* eng, int idx, int ufd, int from_
             pr_proxy_fail(eng, idx, 1);
             return;
         }
+        /* 第234轮：优先在引擎事件循环中非阻塞推进握手（不再阻塞隧道线程） */
+        if (api.conn_wrap_nb && api.conn_handshake && api.conn_alpn && !up_registered) {
+            /* 立即建连的上游 fd 尚未注册 epoll；握手路径自行注册（ADD） */
+        }
+        if (api.conn_wrap_nb && api.conn_handshake && api.conn_alpn) {
+            void* nb = api.conn_wrap_nb(ufd, up_host, NULL);
+            if (nb) {
+                if (eng->pr_tls_nb && !eng->pr_tls_nb[idx] && build_n > 0) {
+                    eng->pr_tls_nb[idx] = nb;
+                    eng->pr_hdr_len[idx] = build_n;
+                    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
+                    eng->pr_state[idx] = PR_ST_ACTIVE | (eng->pr_state[idx] & PR_ST_SEEN);
+                    eng->pr_phase[idx] = PR_PHASE_TLS_HS;
+                    eng->pr_role[idx] = PR_ROLE_PROXY;
+                    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+                    pr_tls_hs_step_linux(eng, idx, ufd, up_registered ? 1 : 0);
+                    return;
+                }
+                api.conn_free(nb);
+            }
+        }
         /* 隧道线程接管上游 fd：先摘除引擎的 epoll 注册，避免 PR_ST_TLS
          * 槽位跳过事件造成水平触发忙等 */
         if (up_registered) epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
@@ -5869,6 +6106,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
     // TLS/H2 隧道所有权句柄数组（迁移时随槽位转移）
     eng->pr_tls_hdl = (pr_tls_owner_t**)calloc((size_t)cap, sizeof(pr_tls_owner_t*));
+    eng->pr_tls_nb = (void**)calloc((size_t)cap, sizeof(void*));
     // 第133轮：在途域名解析任务数组（每槽位至多一个）
     eng->pr_dns_req = (struct pr_dns_job**)calloc((size_t)cap, sizeof(struct pr_dns_job*));
     for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
@@ -5881,7 +6119,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         !eng->pr_out_len || !eng->pr_out_off || !eng->pr_body_src ||
         !eng->pr_body_remain || !eng->pr_body_kind || !eng->pr_body_offset || !eng->pr_req_drain ||
         !eng->pr_use_chunked ||
-        !eng->pr_last_active_ms || !eng->pr_tls_hdl || !eng->pr_dns_req) {
+        !eng->pr_last_active_ms || !eng->pr_tls_hdl || !eng->pr_tls_nb || !eng->pr_dns_req) {
         close(eng->epfd); eng->epfd = -1;
         return;
     }
@@ -6122,6 +6360,11 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 eng->pr_phase[idx] == PR_PHASE_PROXY_RESOLVING ||
                 eng->pr_phase[idx] == PR_PHASE_CONNECT_RESOLVING) {
                 pr_connect_event(eng, idx, is_up, events[i].events);
+                continue;
+            }
+            /* 第234轮：TLS 握手阶段（引擎事件循环驱动，未移交隧道线程） */
+            if (eng->pr_phase[idx] == PR_PHASE_TLS_HS) {
+                pr_tls_hs_event_linux(eng, idx, is_up, events[i].events);
                 continue;
             }
 
@@ -6469,6 +6712,16 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             usleep(10000);
     }
 
+    /* 第234轮：事件循环中未完成握手的 TLS 会话（无隧道线程，直接释放） */
+    if (eng->pr_tls_nb) {
+        nl_px_tls_api nbapi;
+        int has_api = nl_px_tls_contract_get(&nbapi);
+        for (int i = 0; i < eng->cap; i++) {
+            if (!eng->pr_tls_nb[i]) continue;
+            if (has_api && nbapi.conn_free) nbapi.conn_free(eng->pr_tls_nb[i]);
+            eng->pr_tls_nb[i] = NULL;
+        }
+    }
     // 清理所有活动连接
     for (int i = 0; i < eng->cap; i++) {
         if (eng->pr_state[i] & PR_ST_ACTIVE) {
@@ -6559,6 +6812,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     free(eng->pr_req_drain);
     free(eng->pr_last_active_ms);
     free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
+    free(eng->pr_tls_nb);      eng->pr_tls_nb = NULL;
     free(eng->pr_dns_req);     eng->pr_dns_req = NULL;
     if (eng->pr_tls_hdl) {
         int threads_left = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);

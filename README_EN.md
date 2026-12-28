@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4a | 2026-12-29 | Linux web engine HTTPS upstream TLS handshake eventized (`PR_PHASE_TLS_HS`: non-blocking handshake driven by epoll, handoff to relay thread after completion, 502 on failure); TlsMigrationTest 20/20; glibc/musl ctest 21/21 |
 | 3.1.2-12/29-3k | 2026-12-29 | Non-blocking TLS client handshake API (`nlh_tls_conn_wrap_nb` / `nlh_tls_conn_handshake` / `nlh_tls_conn_alpn`), TLS contract extended with optional `conn_wrap_nb`/`conn_handshake`/`conn_alpn`; HttpsWsTest 37->43; glibc/musl ctest 21/21 |
 | 3.1.2-12/28-3j | 2026-12-28 | Unified fd wait API (POSIX poll / Windows WSAPoll replacing select, removing FD_SETSIZE overflow); Linux engine pipelined-request recursion converted to iteration (fixes 100-pipeline crash) with extra error logs; glibc/musl ctest 21/21 |
 | 3.1.0 | 2026-11-22 | `nlh_*` HTTP protocol fixes (100-continue, 431 oversized headers, 413 total limit, last-header scan); `nlh_resp_file` 404 on missing file; plaintext HTTP client (`cfg=NULL`) + `nlh_resp_body_offset` response splitter; deprecated `nlh_server_enable_tls` misuse guard |

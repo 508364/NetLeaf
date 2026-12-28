@@ -1,5 +1,18 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4a（2026-12-29）
+
+### Linux Web 引擎 HTTPS 上游 TLS 握手事件化
+
+- 新增 `PR_PHASE_TLS_HS` 阶段与槽位数组 `pr_tls_nb`：`pr_proxy_connected()` 在 HTTPS 上游建连后优先用 `nlh_tls_conn_wrap_nb` 创建非阻塞 TLS 会话，由引擎 epoll 事件循环按握手 `want` 方向推进（`pr_tls_hs_step_linux` / `pr_tls_hs_event_linux`）；握手期间客户端 fd 从 epoll 摘除，上游 fd 按方向挂 EPOLLIN/EPOLLOUT。
+- 握手完成后按 ALPN 结果（`h2` 或 `http/1.1`）经 `pr_tls_hs_handoff_linux()` 创建 owner 句柄并移交隧道线程做中继（线程参数新增 `tls_conn`/`is_h2`，跳过线程内阻塞握手）；线程上限仍用 `NETLEAF_TLS_THREADS`/`pr_tunnel_thread_try_acquire` 保护，超限回 503；旧 https 扩展无 nb 接口时回退原阻塞握手线程路径。
+- 失败/异常路径：握手失败或上游 HUP/ERR 回 502 并回收槽位；`pr_free_slot`/引擎销毁释放未完成握手会话；事件循环在 `PR_PHASE_TLS_HS` 阶段优先处理上游事件。
+- 迁移：握手阶段槽位（非 `PR_ST_TLS`、非 READ_REQ）不参与迁移；已完成握手移交隧道的槽位沿用 owner 句柄迁移。
+- 测试：`TlsMigrationTest` 静态解析器补齐 `nlh_tls_conn_wrap_nb` / `nlh_tls_conn_handshake` / `nlh_tls_conn_alpn`，20/20 断言通过（覆盖 HTTPS 上游请求、TLS 隧道槽迁移、线程上限 503）。
+- 过程修复：handoff 中曾重复释放已转交的 `pr_tls_nb` 会话导致段错误，已改为所有权唯一转交（step 清空 `pr_tls_nb` 后 handoff 不再释放）。
+- 验证：glibc `ctest` 21/21、musl `ctest` 21/21。
+- 版本号：`3.1.2-12/29-4a`。
+
 ## v3.1.2-12/29-3k（2026-12-29）
 
 ### TLS 客户端会话非阻塞握手接口（隧道事件化前置契约）

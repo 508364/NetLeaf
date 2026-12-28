@@ -113,6 +113,7 @@ site/
 # Local build dirs (bench/test 编译输出，含 asan/tsan 变体)
 build_bench*/
 build-musl/
+build-asan/
 build_p11/
 build_quic/
 
