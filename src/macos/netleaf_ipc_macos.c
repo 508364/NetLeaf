@@ -158,6 +158,49 @@ NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms)
     return nl_ipc_accept(ipc, conn);
 }
 
+NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
+    if (!ipc || !conn) return -1;
+    if (timeout_ms <= 0) return nl_ipc_connect(ipc, conn);
+    signal(SIGPIPE, SIG_IGN);
+
+    char host[256];
+    int port = 0;
+    if (parse_endpoint(ipc->endpoint, host, &port) < 0) return -1;
+
+    int sock_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock_fd < 0) return -1;
+    int fl = fcntl(sock_fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(sock_fd, F_SETFL, fl | O_NONBLOCK) < 0) { close(sock_fd); return -1; }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, host, &addr.sin_addr);
+
+    int rc = connect(sock_fd, (struct sockaddr*)&addr, sizeof(addr));
+    if (rc < 0) {
+        if (errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+            close(sock_fd);
+            return -1;
+        }
+        int wr = nl_px_wait_fd((intptr_t)sock_fd, NL_PX_WANT_WRITE, timeout_ms);
+        if (wr <= 0) { close(sock_fd); return -1; }
+        int soerr = 0;
+        socklen_t sl = sizeof(soerr);
+        if (getsockopt(sock_fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0) {
+            close(sock_fd);
+            return -1;
+        }
+    }
+    if (fcntl(sock_fd, F_SETFL, fl) < 0) { close(sock_fd); return -1; }
+    nl_ipc_conn_t* c = (nl_ipc_conn_t*)calloc(1, sizeof(nl_ipc_conn_t));
+    if (!c) { close(sock_fd); return -1; }
+    c->sock_fd = sock_fd;
+    *conn = c;
+    return 0;
+}
+
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn) {
     if (!ipc || !conn) return -1;
     signal(SIGPIPE, SIG_IGN);

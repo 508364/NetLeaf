@@ -121,6 +121,11 @@ NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms)
     return nl_ipc_accept(ipc, conn);   /* Windows 命名管道当前无超时 accept，保持原阻塞语义 */
 }
 
+NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
+    (void)timeout_ms;
+    return nl_ipc_connect(ipc, conn);   /* Windows 命名管道当前无超时 connect，保持原阻塞语义 */
+}
+
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn) {
     if (!ipc || !conn) return -1;
     

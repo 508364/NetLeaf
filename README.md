@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4d（2026-12-29）
+
+- **IPC 限时 connect**：新增 `nl_ipc_connect_timeout`（POSIX 非阻塞 connect + 等待可写 + SO_ERROR；Windows 回退阻塞）；`LinkAggPullTest` 补断言。
+
 ### v3.1.2-12/29-4c（2026-12-29）
 
 - **IPC 限时 accept**：新增 `nl_ipc_accept_timeout`（POSIX 用统一等待接口超时，Windows 回退阻塞）；LinkAgg 池 accept 线程在 POSIX 改用 500ms 超时循环。
@@ -602,6 +606,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4d | 2026-12-29 | 新增 nl_ipc_connect_timeout（POSIX 非阻塞 connect，Windows 回退阻塞）；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4c | 2026-12-29 | 新增 nl_ipc_accept_timeout（POSIX 超时 accept，Windows 回退阻塞）；LinkAgg 池 accept 线程 POSIX 改用 500ms 超时循环；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4b | 2026-12-29 | 新增 NETLEAF_ENABLE_TSAN/NETLEAF_ENABLE_ASAN 构建选项与 SanitizerSmokeTest（环境不支持 TSan 时 Skipped）；常规 ctest 21/21 |
 | 3.1.2-12/29-4a | 2026-12-29 | Linux Web 引擎 HTTPS 上游 TLS 握手事件化（PR_PHASE_TLS_HS；握手完成移交线程中继，失败回 502）；TlsMigrationTest 20/20；glibc/musl ctest 21/21 |

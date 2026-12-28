@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4d（2026-12-29）
+
+### IPC 限时 connect 接口
+
+- `include/netleaf_ipc.h` 新增 `nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms)`。
+- POSIX 实现（Linux/macOS）：socket 置非阻塞发起 connect，`EINPROGRESS` 时用 `nl_px_wait_fd(..., NL_PX_WANT_WRITE, timeout_ms)` 等待并以 `SO_ERROR` 判定结果，成功后恢复原文件状态标志；`timeout_ms <= 0` 走原阻塞 `nl_ipc_connect`。
+- Windows 命名管道回退原阻塞 `nl_ipc_connect`。
+- 测试：`LinkAggPullTest` 新增 `nl_ipc_connect_timeout` 断言：不存在端点返回失败且无连接；存在监听端点时成功返回连接。
+- 版本号：`3.1.2-12/29-4d`。
+
 ## v3.1.2-12/29-4c（2026-12-29）
 
 ### IPC 限时 accept 接口与 LinkAgg 池 accept 超时化

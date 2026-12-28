@@ -246,6 +246,32 @@ int main(void) {
         if (srv_ipc) nl_ipc_destroy(srv_ipc);
         unlink(ipc_path2);
     }
+    {
+        /* nl_ipc_connect_timeout：不存在端点快速失败；存在端点成功连接 */
+        char bad_path[128];
+        snprintf(bad_path, sizeof(bad_path), "/tmp/netleaf_ipc_bad_%d.sock", (int)getpid());
+        nl_ipc_t* bad = nl_ipc_create(bad_path);
+        void* bconn = NULL;
+        int brc = bad ? nl_ipc_connect_timeout(bad, &bconn, 200) : -1;
+        if (brc == 0 || bconn != NULL) { printf("FAIL: ipc connect_timeout should fail for missing endpoint\n"); failures++; }
+        if (bad) nl_ipc_destroy(bad);
+        unlink(bad_path);
+
+        char path3[128];
+        snprintf(path3, sizeof(path3), "/tmp/netleaf_ipc_ct_%d.sock", (int)getpid());
+        nl_ipc_t* srv3 = nl_ipc_create(path3);
+        if (srv3 == NULL || nl_ipc_listen(srv3) != 0) { printf("FAIL: ipc connect_timeout listen\n"); failures++; }
+        else {
+            nl_ipc_t* cli3 = nl_ipc_create(path3);
+            void* cconn3 = NULL;
+            int crc = cli3 ? nl_ipc_connect_timeout(cli3, &cconn3, 1000) : -1;
+            if (crc != 0 || !cconn3) { printf("FAIL: ipc connect_timeout to listener\n"); failures++; }
+            if (cconn3) nl_ipc_close(cconn3);
+            if (cli3) nl_ipc_destroy(cli3);
+        }
+        if (srv3) nl_ipc_destroy(srv3);
+        unlink(path3);
+    }
 #endif
 
     if (nl_lagg_add_ipc_backend(server, "node.a", 1) != NL_LINKAGG_OK) {
