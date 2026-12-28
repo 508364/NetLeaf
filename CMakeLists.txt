@@ -17,7 +17,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/29-4a")
+set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/29-4b")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -95,6 +95,30 @@ endif()
 if(NETLEAF_ENABLE_LTO OR NETLEAF_SIZE_OPTIMIZED)
     set(NETLEAF_LTO_ENABLED ON)
     message(STATUS "NetLeaf: LTO enabled (-flto, netleaf_core only)")
+endif()
+
+# ============================================================
+# Sanitizer（竞争/内存检测；二选一，可选）
+# ============================================================
+# NETLEAF_ENABLE_TSAN=ON：ThreadSanitizer 检查并发竞争；
+# NETLEAF_ENABLE_ASAN=ON：AddressSanitizer 检查内存错误。
+# 仅用于开发/测试构建，默认 OFF。
+option(NETLEAF_ENABLE_TSAN "Build with ThreadSanitizer" OFF)
+option(NETLEAF_ENABLE_ASAN "Build with AddressSanitizer" OFF)
+if(NETLEAF_ENABLE_TSAN AND NETLEAF_ENABLE_ASAN)
+    message(FATAL_ERROR "NETLEAF_ENABLE_TSAN 与 NETLEAF_ENABLE_ASAN 不能同时开启")
+endif()
+if(NETLEAF_ENABLE_TSAN OR NETLEAF_ENABLE_ASAN)
+    if(NETLEAF_ENABLE_TSAN)
+        set(NETLEAF_SAN_FLAG "-fsanitize=thread")
+    else()
+        set(NETLEAF_SAN_FLAG "-fsanitize=address")
+    endif()
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${NETLEAF_SAN_FLAG} -fno-omit-frame-pointer -g")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${NETLEAF_SAN_FLAG} -fno-omit-frame-pointer -g")
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${NETLEAF_SAN_FLAG}")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${NETLEAF_SAN_FLAG}")
+    message(STATUS "NetLeaf: sanitizer enabled (${NETLEAF_SAN_FLAG})")
 endif()
 
 # ============================================================

@@ -368,3 +368,17 @@ if(NOT WIN32)
     add_test(NAME PipelineTest COMMAND test_pipeline)
     set_tests_properties(PipelineTest PROPERTIES TIMEOUT 30)
 endif()
+
+# ----------------------------------------------------------------
+# 18. test_sanitizer_smoke — TSan/ASan 冒烟（仅在 sanitizer 构建下注册）
+# ----------------------------------------------------------------
+if(NOT WIN32 AND (NETLEAF_ENABLE_TSAN OR NETLEAF_ENABLE_ASAN))
+    add_executable(test_sanitizer_smoke test_sanitizer_smoke.c)
+    target_link_libraries(test_sanitizer_smoke PRIVATE Threads::Threads)
+    add_test(NAME SanitizerSmokeTest COMMAND test_sanitizer_smoke)
+    set_tests_properties(SanitizerSmokeTest PROPERTIES
+        TIMEOUT 30
+        SKIP_RETURN_CODE 66
+        SKIP_REGULAR_EXPRESSION "unexpected memory mapping"
+        FAIL_REGULAR_EXPRESSION "WARNING: ThreadSanitizer;ERROR: AddressSanitizer")
+endif()

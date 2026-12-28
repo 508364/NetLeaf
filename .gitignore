@@ -114,6 +114,7 @@ site/
 build_bench*/
 build-musl/
 build-asan/
+build-tsan/
 build_p11/
 build_quic/
 

@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4b（2026-12-29）
+
+### Sanitizer 测试支持固化（TSan/ASan）
+
+- `CMakeLists.txt` 新增互斥选项 `NETLEAF_ENABLE_TSAN` / `NETLEAF_ENABLE_ASAN`（默认 OFF）；开启后全局追加 `-fsanitize=thread|address -fno-omit-frame-pointer -g` 与对应链接标志。
+- `.gitignore` 忽略 `build-asan/`、`build-tsan/`。
+- 新增 `test/test_sanitizer_smoke.c` 并在 `test/CMakeLists.txt` 注册 `SanitizerSmokeTest`（仅 sanitizer 构建注册；`SKIP_RETURN_CODE 66` 与 `SKIP_REGULAR_EXPRESSION "unexpected memory mapping"` 使 TSan 运行时不可用的环境记为 Skipped；`FAIL_REGULAR_EXPRESSION` 捕获 TSan/ASan 报告）。
+- 验证：常规 glibc 构建 `ctest` 21/21（不注册冒烟测试）；`build-tsan` 中 `SanitizerSmokeTest` 实测 Skipped。
+- 版本号：`3.1.2-12/29-4b`。
+
 ## v3.1.2-12/29-4a（2026-12-29）
 
 ### Linux Web 引擎 HTTPS 上游 TLS 握手事件化

@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4b（2026-12-29）
+
+- **Sanitizer 测试支持**：`NETLEAF_ENABLE_TSAN` / `NETLEAF_ENABLE_ASAN` 构建选项（互斥）与 `SanitizerSmokeTest`（仅 sanitizer 构建注册；环境不支持 TSan 时按 Skipped 处理）；`.gitignore` 忽略 `build-asan/`、`build-tsan/`。
+
 ### v3.1.2-12/29-4a（2026-12-29）
 
 - **Linux 引擎 HTTPS 上游 TLS 握手事件化**：新增 `PR_PHASE_TLS_HS`，引擎事件循环按 want 方向驱动非阻塞 TLS 握手，完成后移交隧道线程中继；失败的握手回 502 并回收，槽位迁移/线程上限语义保持。
@@ -593,6 +597,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4b | 2026-12-29 | 新增 NETLEAF_ENABLE_TSAN/NETLEAF_ENABLE_ASAN 构建选项与 SanitizerSmokeTest（环境不支持 TSan 时 Skipped）；常规 ctest 21/21 |
 | 3.1.2-12/29-4a | 2026-12-29 | Linux Web 引擎 HTTPS 上游 TLS 握手事件化（PR_PHASE_TLS_HS；握手完成移交线程中继，失败回 502）；TlsMigrationTest 20/20；glibc/musl ctest 21/21 |
 | 3.1.2-12/29-3k | 2026-12-29 | TLS 客户端非阻塞握手接口（nlh_tls_conn_wrap_nb/handshake/alpn）并扩展 TLS 契约；HttpsWsTest 37→43；glibc/musl ctest 21/21 |
 | 3.1.2-12/28-3j | 2026-12-28 | 统一 fd 等待接口（poll/WSAPoll 替代 select，消除 FD_SETSIZE 越界）；Linux 引擎管道化请求递归改迭代（修复 100 管道请求崩溃）并补充错误日志；glibc/musl ctest 21/21 |
