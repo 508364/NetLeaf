@@ -1368,14 +1368,17 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
         server->listen_fd = -1;
     }
 
-    // 唤醒阻塞在 accept 的池服务线程
+    // 回收池服务线程：POSIX 已用 500ms 超时 accept，无需自连接唤醒；
+    // Windows 仍为阻塞命名管道 accept，保留自连接唤醒。
     if (server->pool_thread_valid && server->pool_ipc) {
+#ifdef _WIN32
         void* wake = NULL;
         nl_ipc_t* tmp = nl_ipc_create(server->pool_endpoint);
         if (tmp && nl_ipc_connect(tmp, &wake) == 0 && wake) {
             nl_ipc_close(wake);
         }
         if (tmp) nl_ipc_destroy(tmp);
+#endif
         nl_lagg_thread_join(server->pool_thread);
         server->pool_thread_valid = 0;
     }

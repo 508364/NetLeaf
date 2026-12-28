@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4e | 2026-12-29 | LinkAgg stop no longer uses self-connect wake on POSIX (pool accept already times out at 500ms; Windows keeps it); LinkAggPullTest passes |
 | 3.1.2-12/29-4d | 2026-12-29 | Added `nl_ipc_connect_timeout` (POSIX non-blocking connect + wait + SO_ERROR; Windows fallback); LinkAggPullTest updated |
 | 3.1.2-12/29-4c | 2026-12-29 | Added `nl_ipc_accept_timeout` (POSIX timed accept via unified wait API; Windows fallback to blocking); LinkAgg pool accept thread uses 500ms timeout loop on POSIX; LinkAggPullTest updated |
 | 3.1.2-12/29-4b | 2026-12-29 | Added `NETLEAF_ENABLE_TSAN` / `NETLEAF_ENABLE_ASAN` build options and `SanitizerSmokeTest` (skipped when TSan runtime is unavailable); regular ctest 21/21 |

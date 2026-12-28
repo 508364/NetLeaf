@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4e（2026-12-29）
+
+### LinkAgg 停止路径清理自连接唤醒（POSIX）
+
+- `nl_lagg_stop` 原先通过自连接 `nl_ipc_connect(pool_endpoint)` 唤醒阻塞在 `nl_ipc_accept` 的池服务线程。POSIX 池 accept 已改为 `nl_ipc_accept_timeout(..., 500)` 循环，因此 POSIX 下不再需要该 hack，直接 join 池线程即可（最迟 500ms 内观察到 `running=0` 退出）。
+- Windows 命名管道 accept 仍为阻塞，保留原自连接唤醒逻辑（`#ifdef _WIN32`）。
+- 测试：`LinkAggPullTest` 通过（ipc endpoint length checks / linkagg pull pool tests，EXIT=0）。
+- 版本号：`3.1.2-12/29-4e`。
+
 ## v3.1.2-12/29-4d（2026-12-29）
 
 ### IPC 限时 connect 接口
