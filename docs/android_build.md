@@ -142,15 +142,15 @@ Android 的 Bionic libc 与 glibc 差异通过**平台后端拆分**处理（`sr
   （`nl_encoding_backend_open/convert/default_codeset`）：
   - Linux/macOS（glibc/musl/Apple iconv）：`src/common/nl_encoding_iconv.c`
     （iconv_open/iconv/nl_langinfo）；
-  - Android：`src/android/netleaf_encoding_bionic.c` —— `__ANDROID_API__ >= 28` 时启用
+  - Android：`src/android/encoding/netleaf_encoding_bionic.c` —— `__ANDROID_API__ >= 28` 时启用
     Bionic iconv（iconv_open/iconv/iconv_close 自 API 28 起可用），21–27 回退为
     不转码（open 返回 NULL、codeset 返回 NULL，上层自动回退原文本）。
   - Linux/macOS/Android 共用的 POSIX 编码实现是 `src/common/nl_encoding_posix.c`，
     只调用后端接口，不包含 iconv/langinfo 平台分支；纯逻辑在
     `src/common/nl_encoding_common.c`。
 - **运行库版本串**：`src/common/netleaf_sysinfo_version.h` +
-  `src/linux/netleaf_sysinfo_version_libc.c`（glibc 版本号）/
-  `src/android/netleaf_sysinfo_version_bionic.c`（"Bionic (NDK)"），
+  `src/linux/sysinfo/netleaf_sysinfo_version_libc.c`（glibc 版本号）/
+  `src/android/sysinfo/netleaf_sysinfo_version_bionic.c`（"Bionic (NDK)"），
   `netleaf_sysinfo_linux.c` 中原 `__ANDROID__` 分支已移除。
 - **随机数**：`netleaf_http_linux.c` 保留无条件 `#include <sys/random.h>`
   （NDK r25+ 提供该头文件，实测 NDK r30 编译通过）；主库已无 `getrandom()` 调用

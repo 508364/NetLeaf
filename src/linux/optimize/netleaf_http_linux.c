@@ -27,7 +27,7 @@
  *  - 连接线程与 accept 生命周期（HTTP/1.1、HTTP/2 会话循环由
  *    netleaf_http_common.c 的共享实现执行）
  *
- * HTTPS/TLS 专属代码已拆到 src/http/netleaf_http_tls_linux.c，
+ * HTTPS/TLS 专属代码已拆到 src/linux/https/netleaf_http_tls_linux.c，
  * 由独立 CMake 目标 netleaf_https 编译并链接 netleaf_tls3/tls2。
  * 原 H3 / QUIC 代码已随 QUIC/HTTP3 功能一并迁出主库（见 src/quic 扩展）。
  */
@@ -331,7 +331,7 @@ void nl_http2_server_set_handler(nl_http2_server_t* server, nl_http_handler hand
 }
 
 /* ============================================================
- * HTTPS（TLS）已拆到 src/http/netleaf_http_tls_linux.c，由独立
+ * HTTPS（TLS）已拆到 src/linux/https/netleaf_http_tls_linux.c，由独立
  * CMake 目标 netleaf_https 编译并链接 netleaf_tls3/tls2。
  * 本文件（netleaf_http 库）不再包含 TLS API。
  *

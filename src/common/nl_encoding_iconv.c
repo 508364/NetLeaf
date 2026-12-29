@@ -1,7 +1,7 @@
 /*
  * 编码转码后端：POSIX iconv 实现（Linux glibc/musl、macOS）。
  *
- * Android 构建改用 src/android/netleaf_encoding_bionic.c；Windows 使用
+ * Android 构建改用 src/android/encoding/netleaf_encoding_bionic.c；Windows 使用
  * Win32 MultiByteToWideChar/WideCharToMultiByte，不编译本文件。
  */
 #if defined(_WIN32)

@@ -21,7 +21,7 @@
  * QUIC 连接 ID RNG）；HTTP/1.1、HTTP/2 会话循环在 netleaf_http_common.c，
  * 不直接依赖 POSIX socket/pthread 的协议逻辑只此一份。
  *
- * HTTPS（TLS）已拆到 src/http/netleaf_http_tls_macos.c，由独立 CMake 目标
+ * HTTPS（TLS）已拆到 src/macos/https/netleaf_http_tls_macos.c，由独立 CMake 目标
  * netleaf_https 编译并链接 netleaf_tls3/tls2。本文件（netleaf_http 库）
  * 不再包含 TLS API。
  */
@@ -332,7 +332,7 @@ void nl_http2_server_set_handler(nl_http2_server_t* server, nl_http_handler hand
 }
 
 /* ============================================================
- * HTTPS（TLS）已拆到 src/http/netleaf_http_tls_macos.c，由独立 CMake 目标
+ * HTTPS（TLS）已拆到 src/macos/https/netleaf_http_tls_macos.c，由独立 CMake 目标
  * netleaf_https 编译并链接 netleaf_tls3/tls2。本文件（netleaf_http 库）
  * 不再包含 TLS API。
  *

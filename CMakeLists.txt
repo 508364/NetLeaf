@@ -176,9 +176,9 @@ if(WIN32)
     set(NETLEAF_PLATFORM_SOURCES
         src/windows/netleaf_windows.c
         src/windows/nl_px_wait_windows.c
-        src/windows/netleaf_encoding_windows.c
-        src/windows/netleaf_lazy_windows.c
-        src/windows/netleaf_sysinfo_windows.c
+        src/windows/encoding/netleaf_encoding_windows.c
+        src/windows/lazy/netleaf_lazy_windows.c
+        src/windows/sysinfo/netleaf_sysinfo_windows.c
     )
     if(NETLEAF_LEGACY_WORKER_POOL)
         list(APPEND NETLEAF_PLATFORM_SOURCES src/windows/netleaf_worker_pool_windows.c)
@@ -190,7 +190,7 @@ if(WIN32)
         src/windows/optimize/netleaf_http_windows.c
     )
     set(NL_OPTIMIZE_HTTP_TLS_SOURCES
-        src/http/netleaf_http_tls_windows.c
+        src/windows/https/netleaf_http_tls_windows.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
         src/windows/optimize/netleaf_optimize_windows.c
@@ -202,8 +202,8 @@ elseif(APPLE)
         src/macos/nl_px_wait_macos.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
-        src/macos/netleaf_lazy_macos.c
-        src/macos/netleaf_sysinfo_macos.c
+        src/macos/lazy/netleaf_lazy_macos.c
+        src/macos/sysinfo/netleaf_sysinfo_macos.c
     )
     set(NL_OPTIMIZE_HTTP_SOURCES
         src/http/netleaf_http_common.c
@@ -211,7 +211,7 @@ elseif(APPLE)
         src/macos/optimize/netleaf_http_macos.c
     )
     set(NL_OPTIMIZE_HTTP_TLS_SOURCES
-        src/http/netleaf_http_tls_macos.c
+        src/macos/https/netleaf_http_tls_macos.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
         src/common/nl_optimize_posix.c
@@ -227,10 +227,10 @@ elseif(ANDROID)
         src/linux/netleaf_linux.c
         src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
-        src/android/netleaf_encoding_bionic.c
-        src/linux/netleaf_lazy_linux.c
-        src/linux/netleaf_sysinfo_linux.c
-        src/android/netleaf_sysinfo_version_bionic.c
+        src/android/encoding/netleaf_encoding_bionic.c
+        src/linux/lazy/netleaf_lazy_linux.c
+        src/linux/sysinfo/netleaf_sysinfo_linux.c
+        src/android/sysinfo/netleaf_sysinfo_version_bionic.c
     )
     set(NL_OPTIMIZE_HTTP_SOURCES
         src/http/netleaf_http_common.c
@@ -238,7 +238,7 @@ elseif(ANDROID)
         src/linux/optimize/netleaf_http_linux.c
     )
     set(NL_OPTIMIZE_HTTP_TLS_SOURCES
-        src/http/netleaf_http_tls_linux.c
+        src/linux/https/netleaf_http_tls_linux.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
         src/common/nl_optimize_posix.c
@@ -252,9 +252,9 @@ elseif(UNIX)
         src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
-        src/linux/netleaf_lazy_linux.c
-        src/linux/netleaf_sysinfo_linux.c
-        src/linux/netleaf_sysinfo_version_libc.c
+        src/linux/lazy/netleaf_lazy_linux.c
+        src/linux/sysinfo/netleaf_sysinfo_linux.c
+        src/linux/sysinfo/netleaf_sysinfo_version_libc.c
     )
     set(NL_OPTIMIZE_HTTP_SOURCES
         src/http/netleaf_http_common.c
@@ -262,7 +262,7 @@ elseif(UNIX)
         src/linux/optimize/netleaf_http_linux.c
     )
     set(NL_OPTIMIZE_HTTP_TLS_SOURCES
-        src/http/netleaf_http_tls_linux.c
+        src/linux/https/netleaf_http_tls_linux.c
     )
     set(NL_OPTIMIZE_COMMON_SOURCES
         src/common/nl_optimize_posix.c
@@ -277,7 +277,7 @@ endif()
 # HTTP（H1/H2 纯逻辑）已融回核心库：netleaf_http_common.c 与各平台
 # netleaf_http_<plat>.c 直接编入 netleaf_core，纯 HTTP API 由核心承载。
 # （原 H3 / QUIC 代码已迁出主库，见 src/quic 扩展。）
-# TLS/HTTPS 作为"HTTP→TLS 连接的中间层扩展"独立于 src/http/netleaf_http_tls_<plat>.c，
+# TLS/HTTPS 作为"HTTP→TLS 连接的中间层扩展"，其平台专属实现位于 src/<plat>/https/netleaf_http_tls_<plat>.c，
 # 由独立 CMake 目标 netleaf_https 编译，安装后注册 HTTPS 相关接口。
 # 公共工具层（平台无关）：统一收敛各扩展重复的字符串/哈希/一次性守卫工具，
 # 编入核心库并以 NL_API 导出，供所有扩展（链接 netleaf_core）直接调用。

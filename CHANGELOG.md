@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4j（2026-12-29）
+
+### 平台扩展专属源码迁入「平台/扩展名」目录
+
+- 按项目目录规则整理平台专属扩展源码（平台核心 `netleaf_<plat>.c`、`nl_px_wait_*`、worker_pool 仍留在平台根目录，通用公共层仍在 `src/common`）：
+  - IPC：`src/{linux,macos,windows}/ipc/netleaf_ipc_<plat>.c`；
+  - lazy：`src/{linux,macos,windows}/lazy/netleaf_lazy_<plat>.c`；
+  - encoding：`src/windows/encoding/netleaf_encoding_windows.c`、`src/android/encoding/netleaf_encoding_bionic.c`；
+  - sysinfo：`src/{linux,macos,windows}/sysinfo/netleaf_sysinfo_<plat>.c`、`src/linux/sysinfo/netleaf_sysinfo_version_libc.c`、`src/android/sysinfo/netleaf_sysinfo_version_bionic.c`；
+  - https（TLS 传输适配）：`src/{linux,macos,windows}/https/netleaf_http_tls_<plat>.c`。
+- 同步更新 `CMakeLists.txt`、`src/ipc/CMakeLists.txt`、相关源码注释与 `docs/android_build.md` 路径引用；历史 CHANGELOG/Project-Record 不回溯修改。
+- 验证：glibc/musl 重新配置与构建通过；MinGW 对迁入后的 Windows 扩展源码 `-fsyntax-only` 通过；glibc、musl 全量 `ctest` 各 22 项通过（110.56s / 110.50s）。
+- 版本号：`3.1.2-12/29-4j`。
+
 ## v3.1.2-12/29-4i（2026-12-29）
 
 ### 服务端 running 标志统一原子化（三平台）

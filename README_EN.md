@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4j | 2026-12-29 | Moved platform-specific extension sources into `src/<platform>/<extension>/` (ipc/lazy/encoding/sysinfo/https); CMake and doc references updated |
 | 3.1.2-12/29-4i | 2026-12-29 | Server `running` flags atomically accessed across HTTP/HTTP2, WebSocket, LinkAgg, legacy servers/Web engine, QUIC, MQTT, Windows worker pool; added LifecycleStressTest for repeated start/stop; full ctest passes (includes 4h) |
 | 3.1.2-12/29-4h | 2026-12-29 | LinkAgg stop no longer sends blocking BYE on POSIX (host reader times out at 500ms and checks running, direct join); LinkAggPullTest passes |
 | 3.1.2-12/29-4g | 2026-12-29 | LinkAgg host reader uses `nl_ipc_recv_timeout` (500ms) and checks running on timeout; LinkAggPullTest passes |

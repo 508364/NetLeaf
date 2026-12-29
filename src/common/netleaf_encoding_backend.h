@@ -3,7 +3,7 @@
  *
  * 编码模块的原平台差异已收敛到本接口，实现按平台由 CMake 选择编译：
  *   - src/common/nl_encoding_iconv.c      Linux/macOS：iconv + nl_langinfo
- *   - src/android/netleaf_encoding_bionic.c Bionic（minSdk 21）：无 iconv 回退
+ *   - src/android/encoding/netleaf_encoding_bionic.c Bionic（minSdk 21）：无 iconv 回退
  *
  * 约定：
  *   - open 失败返回 NULL；

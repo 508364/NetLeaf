@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4j（2026-12-29）
+
+- **平台扩展目录整理**：IPC/lazy/encoding/sysinfo/https 的平台专属源码迁入 `src/<平台>/<扩展名>/`，同步更新 CMake 与文档引用，不改平台核心文件位置。
+
 ### v3.1.2-12/29-4i（2026-12-29）
 
 - **服务端 running 标志统一原子化**：HTTP/HTTP2、WebSocket、LinkAgg、legacy 服务端/Web 引擎、QUIC、MQTT、Windows worker 池的 `running` 读写全部改为 `__atomic_load_n/__atomic_store_n`；新增 `LifecycleStressTest` 固化多轮启停回归。
@@ -626,6 +630,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4j | 2026-12-29 | 平台扩展专属源码迁入 src/<平台>/<扩展名>/ 目录（ipc/lazy/encoding/sysinfo/https）；CMake 与文档引用同步更新 |
 | 3.1.2-12/29-4i | 2026-12-29 | 服务端 running 标志全项目原子化；新增 LifecycleStressTest 反复启停回归；glibc/musl 全量测试各 22 项通过（4h 合并验证） |
 | 3.1.2-12/29-4h | 2026-12-29 | LinkAgg 停止路径 POSIX 移除 BYE 阻塞发送（宿主读线程 500ms 超时感知 stop，直接 join）；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4g | 2026-12-29 | LinkAgg 宿主读线程改用 nl_ipc_recv_timeout 500ms 超时检查 running；LinkAggPullTest 通过 |

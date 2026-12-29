@@ -6,11 +6,11 @@ message(STATUS "Building ipc module...")
 
 # 平台相关源文件
 if(WIN32)
-    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/windows/netleaf_ipc_windows.c)
+    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/windows/ipc/netleaf_ipc_windows.c)
 elseif(APPLE)
-    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/macos/netleaf_ipc_macos.c)
+    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/macos/ipc/netleaf_ipc_macos.c)
 elseif(UNIX)
-    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/linux/netleaf_ipc_linux.c)
+    set(IPC_PLATFORM_SOURCES ${CMAKE_SOURCE_DIR}/src/linux/ipc/netleaf_ipc_linux.c)
 endif()
 
 add_library(netleaf_ipc SHARED

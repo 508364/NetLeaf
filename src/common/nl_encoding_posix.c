@@ -3,7 +3,7 @@
  *
  * 真实转码后端按平台由 CMake 选择：
  *   - src/common/nl_encoding_iconv.c      Linux/macOS：iconv + nl_langinfo
- *   - src/android/netleaf_encoding_bionic.c Android（minSdk 21）：Bionic 回退
+ *   - src/android/encoding/netleaf_encoding_bionic.c Android（minSdk 21）：Bionic 回退
  *
  * 纯逻辑部分（编码探测、中文判断/转换、响应转换包装）在
  * src/common/nl_encoding_common.c；Windows 保留自己的 Win32 转码后端。
