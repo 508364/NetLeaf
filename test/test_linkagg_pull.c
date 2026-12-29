@@ -74,6 +74,24 @@ static void set_max_conns_env(const char* v) {
 #endif
 }
 
+/* 跨平台 IPC 端点名（POSIX unix socket 路径 / Windows 命名管道路径） */
+static void make_ipc_endpoint(char* buf, size_t n, const char* tag) {
+#ifdef _WIN32
+    snprintf(buf, n, "\\\\.\\pipe\\netleaf_test_%s_%lu", tag,
+             (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(buf, n, "/tmp/netleaf_test_%s_%d.sock", tag, (int)getpid());
+#endif
+}
+
+static void cleanup_ipc_endpoint(const char* path) {
+#ifndef _WIN32
+    unlink(path);
+#else
+    (void)path;
+#endif
+}
+
 static test_sock_t connect_client(int port) {
     test_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == TEST_SOCK_INVALID) return TEST_SOCK_INVALID;
@@ -304,6 +322,97 @@ int main(void) {
         unlink(path4);
     }
 #endif
+
+    {
+        /* 跨平台 IPC 限时接口回归（Windows 命名管道同样覆盖） */
+        char ep[256];
+        make_ipc_endpoint(ep, sizeof(ep), "to");
+        nl_ipc_t* srv_ipc = nl_ipc_create(ep);
+        if (!srv_ipc || nl_ipc_listen(srv_ipc) != 0) {
+            printf("FAIL: ipc timeout listen\n");
+            failures++;
+        } else {
+            void* conn = NULL;
+            int r0 = nl_ipc_accept_timeout(srv_ipc, &conn, 100);
+            if (r0 == 0 || conn != NULL) {
+                printf("FAIL: ipc accept_timeout should timeout\n");
+                failures++;
+            }
+            nl_ipc_t* cli = nl_ipc_create(ep);
+            void* cconn = NULL;
+            int cok = (cli && nl_ipc_connect_timeout(cli, &cconn, 1000) == 0);
+            if (!cok) {
+                printf("FAIL: ipc timeout client connect\n");
+                failures++;
+            }
+            void* sconn = NULL;
+            int r1 = nl_ipc_accept_timeout(srv_ipc, &sconn, 1000);
+            if (r1 != 0 || !sconn) {
+                printf("FAIL: ipc accept_timeout after connect\n");
+                failures++;
+            }
+            if (sconn && cconn) {
+                char rbuf[64];
+                size_t rlen = 99;
+                int trc = nl_ipc_recv_timeout(sconn, rbuf, sizeof(rbuf), &rlen, 100);
+                if (trc == 0 || rlen != 99) {
+                    printf("FAIL: ipc recv_timeout should timeout\n");
+                    failures++;
+                }
+                const char* msg = "hello-ipc";
+                int src = nl_ipc_send_timeout(cconn, msg, strlen(msg), 1000);
+                if (src != 0) {
+                    printf("FAIL: ipc send_timeout\n");
+                    failures++;
+                }
+                int rrc = nl_ipc_recv_timeout(sconn, rbuf, sizeof(rbuf), &rlen, 1000);
+                if (rrc != 0 || rlen != strlen(msg) ||
+                    memcmp(rbuf, msg, rlen) != 0) {
+                    printf("FAIL: ipc recv_timeout data\n");
+                    failures++;
+                }
+            }
+            if (sconn) nl_ipc_close(sconn);
+            if (cconn) nl_ipc_close(cconn);
+            if (cli) nl_ipc_destroy(cli);
+        }
+        if (srv_ipc) nl_ipc_destroy(srv_ipc);
+        cleanup_ipc_endpoint(ep);
+    }
+    {
+        /* 不存在端点应限时快速失败；存在监听者时 connect_timeout 成功 */
+        char ep[256];
+        make_ipc_endpoint(ep, sizeof(ep), "bad");
+        nl_ipc_t* bad = nl_ipc_create(ep);
+        void* bconn = NULL;
+        int brc = bad ? nl_ipc_connect_timeout(bad, &bconn, 200) : -1;
+        if (brc == 0 || bconn != NULL) {
+            printf("FAIL: ipc connect_timeout should fail for missing endpoint\n");
+            failures++;
+        }
+        if (bad) nl_ipc_destroy(bad);
+        cleanup_ipc_endpoint(ep);
+
+        char ep2[256];
+        make_ipc_endpoint(ep2, sizeof(ep2), "ct");
+        nl_ipc_t* srv3 = nl_ipc_create(ep2);
+        if (srv3 == NULL || nl_ipc_listen(srv3) != 0) {
+            printf("FAIL: ipc connect_timeout listen\n");
+            failures++;
+        } else {
+            nl_ipc_t* cli3 = nl_ipc_create(ep2);
+            void* cconn3 = NULL;
+            int crc = cli3 ? nl_ipc_connect_timeout(cli3, &cconn3, 1000) : -1;
+            if (crc != 0 || !cconn3) {
+                printf("FAIL: ipc connect_timeout to listener\n");
+                failures++;
+            }
+            if (cconn3) nl_ipc_close(cconn3);
+            if (cli3) nl_ipc_destroy(cli3);
+        }
+        if (srv3) nl_ipc_destroy(srv3);
+        cleanup_ipc_endpoint(ep2);
+    }
 
     if (nl_lagg_add_ipc_backend(server, "node.a", 1) != NL_LINKAGG_OK) {
         printf("FAIL: add backend\n");

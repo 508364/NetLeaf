@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4k（2026-12-29）
+
+### Windows 命名管道 IPC 限时接口与 LinkAgg 跨平台去阻塞
+
+- `src/windows/ipc/netleaf_ipc_windows.c`：命名管道实例改用 `FILE_FLAG_OVERLAPPED`；`nl_ipc_accept_timeout`（overlapped `ConnectNamedPipe` + 事件等待/取消，超时重建等待实例）、`nl_ipc_connect_timeout`（`WaitNamedPipe`/`CreateFile` 限时重试）、`nl_ipc_send_timeout`/`nl_ipc_recv_timeout`（overlapped `WriteFile`/`ReadFile` 限时等待，超时 `CancelIoEx`，不修改 out_len）全部实现；阻塞版接口复用同一实现（无限等待）。
+- `src/linkagg/netleaf_linkagg_core.c`：池 accept 线程全平台改用 `nl_ipc_accept_timeout(...,500)`；`nl_lagg_stop` 移除 Windows 自连接唤醒与 BYE 发送，全平台直接 join（宿主读线程经 `nl_ipc_recv_timeout(...,500)` 感知停止）。
+- `include/netleaf_ipc.h` 更新超时接口平台说明；`test/test_linkagg_pull.c` 新增跨平台 IPC 限时接口回归（accept 超时/连接后 accept、connect 缺端点失败/监听端点成功、recv 超时、send/recv 数据）。
+- 验证：glibc `LinkAggPullTest` 通过；MinGW 对 Windows IPC 与 LinkAgg 核心 `-fsyntax-only` 通过；glibc、musl 全量 `ctest` 各 22 项通过（111.31s / 110.99s）。
+- 版本号：`3.1.2-12/29-4k`。
+
 ## v3.1.2-12/29-4j（2026-12-29）
 
 ### 平台扩展专属源码迁入「平台/扩展名」目录

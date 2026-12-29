@@ -1216,12 +1216,8 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
     nl_lagg_server_t* server = (nl_lagg_server_t*)arg;
     while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         void* conn = NULL;
-#ifdef _WIN32
-        int arc = nl_ipc_accept(server->pool_ipc, &conn);
-#else
-        /* POSIX：500ms 超时 accept，循环内可及时观察 running 停止标志 */
+        /* 全平台：500ms 超时 accept，循环内可及时观察 running 停止标志 */
         int arc = nl_ipc_accept_timeout(server->pool_ipc, &conn, 500);
-#endif
         if (arc != 0) {
             if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
             continue;
@@ -1375,17 +1371,8 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
         server->listen_fd = -1;
     }
 
-    // 回收池服务线程：POSIX 已用 500ms 超时 accept，无需自连接唤醒；
-    // Windows 仍为阻塞命名管道 accept，保留自连接唤醒。
+    // 回收池服务线程：全平台 500ms 超时 accept，无需自连接唤醒。
     if (server->pool_thread_valid && server->pool_ipc) {
-#ifdef _WIN32
-        void* wake = NULL;
-        nl_ipc_t* tmp = nl_ipc_create(server->pool_endpoint);
-        if (tmp && nl_ipc_connect(tmp, &wake) == 0 && wake) {
-            nl_ipc_close(wake);
-        }
-        if (tmp) nl_ipc_destroy(tmp);
-#endif
         nl_lagg_thread_join(server->pool_thread);
         server->pool_thread_valid = 0;
     }
@@ -1400,14 +1387,9 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
         }
         NL_LAGG_MUTEX_UNLOCK(&server->pool_mutex);
         if (!node) break;
-#ifndef _WIN32
-        /* POSIX：宿主读线程 500ms 超时检查 running，直接 join 即可，
-         * 不做阻塞 BYE 发送（对端不读时 send 可能阻塞在 stop 路径） */
+        /* 全平台：宿主读线程 500ms 超时检查 running，直接 join 即可，
+         * 不做阻塞 BYE 发送（对端不读时 send 可能阻塞在 stop 路径）。 */
         nl_lagg_thread_join(node->thread);
-#else
-        nl_lagg_ipc_send_str(node->conn, "BYE\n");
-        nl_lagg_thread_join(node->thread);
-#endif
         if (node->conn) nl_ipc_close(node->conn);
         free(node);
     }

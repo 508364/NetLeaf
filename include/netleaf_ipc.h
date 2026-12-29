@@ -62,20 +62,21 @@ NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc);
 
 NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn);
 
-/* 带超时的 accept（POSIX 使用统一 fd 等待接口；Windows 当前回退为阻塞）。
+/* 带超时的 accept（POSIX 用统一 fd 等待；Windows 用 overlapped ConnectNamedPipe）。
  * timeout_ms < 0 表示阻塞等待；0 表示非阻塞探测。
  * 返回 0 成功，-1 失败或超时无连接。 */
 NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms);
 NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn);
 
-/* 带超时的 connect（POSIX：非阻塞 connect + 等待可写 + SO_ERROR；Windows 回退阻塞）。
+/* 带超时的 connect（POSIX：非阻塞 connect + 等待可写 + SO_ERROR；
+ * Windows：WaitNamedPipe/CreateFile 限时重试）。
  * timeout_ms <= 0 表示使用默认/立即判断；返回 0 成功、-1 失败或超时。 */
 NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms);
 
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len);
 NL_IPC_API int nl_ipc_recv(void* conn, void* buf, size_t buf_len, size_t* out_len);
 
-/* 带超时的收发（POSIX 使用统一等待接口等待可读/可写；Windows 回退阻塞实现）。
+/* 带超时的收发（POSIX 用统一等待接口；Windows 用 overlapped ReadFile/WriteFile）。
  * 返回 0 成功；-1 失败或超时；recv 对端关闭时返回 0 且 *out_len=0。 */
 NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms);
 NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms);
