@@ -408,19 +408,19 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
-### v3.1.2-12/29-4o（2026-12-29）
+### v3.1.2-12/29-5d（2026-12-29）
 
 - **macOS 引擎 HTTPS 上游 TLS 握手事件化**：新增 `PRM_PHASE_TLS_HS`，kqueue 事件循环按握手 `want` 方向驱动非阻塞 TLS 握手，完成后移交隧道线程中继；失败回 502，无 nb 接口回退阻塞路径；`pr_tls_nb` 会话由槽位/引擎销毁释放。
 
-### v3.1.2-12/29-4n（2026-12-29）
+### v3.1.2-12/29-5c（2026-12-29）
 
 - **POSIX IPC 限时发送强化**：`nl_ipc_send_timeout` 用 `MSG_DONTWAIT` + 单调时钟总预算，大块数据也能按超时返回；`LinkAggPullTest` 增大块超时回归。
 
-### v3.1.2-12/29-4m（2026-12-29）
+### v3.1.2-12/29-5b（2026-12-29）
 
 - **新增 `nl_ipc_close_nowait`**：Windows 命名管道跳过 `FlushFileBuffers` 非阻塞关闭；LinkAgg 服务端连接清理改用该接口，避免慢对端卡住 stop。
 
-### v3.1.2-12/29-4l（2026-12-29）
+### v3.1.2-12/29-5a（2026-12-29）
 
 - **LinkAgg 宿主池响应发送限时化**：响应/错误应答改用 `nl_ipc_send_timeout(...,500)`，数据分块发送并检查 running，避免慢宿主卡住 stop。
 
@@ -650,10 +650,10 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
-| 3.1.2-12/29-4o | 2026-12-29 | macOS Web 引擎 HTTPS 上游 TLS 握手事件化（PRM_PHASE_TLS_HS；kqueue 驱动非阻塞握手，完成后移交线程中继，失败回 502）；clang 语法校验通过，glibc/musl 全量 ctest 22/22 |
-| 3.1.2-12/29-4n | 2026-12-29 | POSIX nl_ipc_send_timeout 改为 MSG_DONTWAIT + 单调时钟总超时预算，大块数据限时返回；LinkAggPullTest 增大块超时断言 |
-| 3.1.2-12/29-4m | 2026-12-29 | 新增 nl_ipc_close_nowait（Windows 命名管道跳过阻塞 FlushFileBuffers）；LinkAgg 服务端连接清理改用非阻塞关闭 |
-| 3.1.2-12/29-4l | 2026-12-29 | LinkAgg 宿主池响应/错误应答改用限时 IPC 发送，数据分块并检查 running，避免慢宿主阻塞 stop；LinkAggPullTest 通过 |
+| 3.1.2-12/29-5d | 2026-12-29 | macOS Web 引擎 HTTPS 上游 TLS 握手事件化（PRM_PHASE_TLS_HS；kqueue 驱动非阻塞握手，完成后移交线程中继，失败回 502）；clang 语法校验通过，glibc/musl 全量 ctest 22/22 |
+| 3.1.2-12/29-5c | 2026-12-29 | POSIX nl_ipc_send_timeout 改为 MSG_DONTWAIT + 单调时钟总超时预算，大块数据限时返回；LinkAggPullTest 增大块超时断言 |
+| 3.1.2-12/29-5b | 2026-12-29 | 新增 nl_ipc_close_nowait（Windows 命名管道跳过阻塞 FlushFileBuffers）；LinkAgg 服务端连接清理改用非阻塞关闭 |
+| 3.1.2-12/29-5a | 2026-12-29 | LinkAgg 宿主池响应/错误应答改用限时 IPC 发送，数据分块并检查 running，避免慢宿主阻塞 stop；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4k | 2026-12-29 | Windows 命名管道 IPC 实现限时 accept/connect/send/recv（overlapped I/O）；LinkAgg 停止路径全平台移除自连接唤醒/BYE；跨平台 IPC 超时回归测试 |
 | 3.1.2-12/29-4j | 2026-12-29 | 平台扩展专属源码迁入 src/<平台>/<扩展名>/ 目录（ipc/lazy/encoding/sysinfo/https）；CMake 与文档引用同步更新 |
 | 3.1.2-12/29-4i | 2026-12-29 | 服务端 running 标志全项目原子化；新增 LifecycleStressTest 反复启停回归；glibc/musl 全量测试各 22 项通过（4h 合并验证） |

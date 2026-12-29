@@ -277,10 +277,10 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
-| 3.1.2-12/29-4o | 2026-12-29 | macOS web engine HTTPS upstream TLS handshake eventized (`PRM_PHASE_TLS_HS`: non-blocking kqueue-driven handshake, handoff to relay thread after completion, 502 on failure; fallback to blocking tunnel when nb contract unavailable); clang syntax check passed, glibc/musl full ctest 22/22 |
-| 3.1.2-12/29-4n | 2026-12-29 | POSIX `nl_ipc_send_timeout` uses non-blocking sends with a total monotonic-clock deadline; large-payload timeout regression added to LinkAggPullTest |
-| 3.1.2-12/29-4m | 2026-12-29 | Added `nl_ipc_close_nowait` (Windows named pipes skip blocking `FlushFileBuffers`); LinkAgg server-side cleanup now uses non-blocking close |
-| 3.1.2-12/29-4l | 2026-12-29 | LinkAgg host-pool response/error sends now use timed IPC (500ms) and chunked writes with running checks, so a slow host no longer stalls stop |
+| 3.1.2-12/29-5d | 2026-12-29 | macOS web engine HTTPS upstream TLS handshake eventized (`PRM_PHASE_TLS_HS`: non-blocking kqueue-driven handshake, handoff to relay thread after completion, 502 on failure; fallback to blocking tunnel when nb contract unavailable); clang syntax check passed, glibc/musl full ctest 22/22 |
+| 3.1.2-12/29-5c | 2026-12-29 | POSIX `nl_ipc_send_timeout` uses non-blocking sends with a total monotonic-clock deadline; large-payload timeout regression added to LinkAggPullTest |
+| 3.1.2-12/29-5b | 2026-12-29 | Added `nl_ipc_close_nowait` (Windows named pipes skip blocking `FlushFileBuffers`); LinkAgg server-side cleanup now uses non-blocking close |
+| 3.1.2-12/29-5a | 2026-12-29 | LinkAgg host-pool response/error sends now use timed IPC (500ms) and chunked writes with running checks, so a slow host no longer stalls stop |
 | 3.1.2-12/29-4k | 2026-12-29 | Windows named-pipe IPC now implements timed accept/connect/send/recv via overlapped I/O; LinkAgg stop path no longer needs self-connect wake/BYE on any platform; cross-platform IPC timeout regression tests |
 | 3.1.2-12/29-4j | 2026-12-29 | Moved platform-specific extension sources into `src/<platform>/<extension>/` (ipc/lazy/encoding/sysinfo/https); CMake and doc references updated |
 | 3.1.2-12/29-4i | 2026-12-29 | Server `running` flags atomically accessed across HTTP/HTTP2, WebSocket, LinkAgg, legacy servers/Web engine, QUIC, MQTT, Windows worker pool; added LifecycleStressTest for repeated start/stop; full ctest passes (includes 4h) |

@@ -1,40 +1,40 @@
 # NetLeaf 版本历史
 
-## v3.1.2-12/29-4o（2026-12-29）
+## v3.1.2-12/29-5d（2026-12-29）
 
 ### macOS 引擎 HTTPS 上游 TLS 握手事件化
 
 - `src/macos/netleaf_macos.c`：新增 `PRM_PHASE_TLS_HS` 阶段与槽位数组 `pr_tls_nb`；HTTPS 上游建连后优先在 kqueue 事件循环中用 TLS 契约的 `conn_wrap_nb`/`conn_handshake`/`conn_alpn` 非阻塞推进握手（客户端读事件摘除，上游 fd 按 want 方向挂载 EVFILT_READ/EVFILT_WRITE）。握手完成按 ALPN 经 `pr_tls_hs_handoff_macos` 建立 owner 并移交隧道线程中继，线程内不再阻塞握手；失败/上游 EOF 或 EV_ERROR 回 502 并回收；`pr_free_slot` 与引擎销毁释放未完成握手会话；无 nb 接口时回退原阻塞隧道路径。
 - 修复 `pr_tls_done` 初始化失败检查，`pr_tls_start_tunnel_macos_ex` 参数校验失败时也回收有效槽位。
 - 验证：macOS 源文件经 clang（glibc 环境 + 最小 kqueue stub）`-fsyntax-only` 通过；本机无 macOS 实机，运行时行为待在 macOS 上验证；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
-- 版本号：`3.1.2-12/29-4o`。
+- 版本号：`3.1.2-12/29-5d`。
 
-## v3.1.2-12/29-4n（2026-12-29）
+## v3.1.2-12/29-5c（2026-12-29）
 
 ### POSIX IPC 限时发送总超时预算与非阻塞发送
 
 - `src/linux/ipc/netleaf_ipc_linux.c`、`src/macos/ipc/netleaf_ipc_macos.c`：`nl_ipc_send_timeout` 在 timeout_ms >= 0 时改为 `send(..., MSG_DONTWAIT)`，用 `CLOCK_MONOTONIC` 计算总截止时间，`EAGAIN/EWOULDBLOCK` 时按剩余预算用 `nl_px_wait_fd` 等待可写；大块数据在限时路径上不会因阻塞 `send` 超出超时预算。timeout_ms < 0 保持原阻塞发送语义。
 - `test/test_linkagg_pull.c` 跨平台 IPC 回归新增“对端不读 4MB 时 `nl_ipc_send_timeout(...,200)` 必须失败且在 2s 内返回”的断言。
 - 验证：glibc 构建与 `LinkAggPullTest` 通过；glibc 全量 `ctest` 22/22 通过（97.24s）；musl 全量 `ctest` 22/22 通过（96.93s）。
-- 版本号：`3.1.2-12/29-4n`。
+- 版本号：`3.1.2-12/29-5c`。
 
-## v3.1.2-12/29-4m（2026-12-29）
+## v3.1.2-12/29-5b（2026-12-29）
 
 ### 新增 nl_ipc_close_nowait 非阻塞关闭接口（Windows 跳过阻塞刷新）
 
 - `include/netleaf_ipc.h` 新增 `nl_ipc_close_nowait(conn)`：用于服务停止/错误清理等不需要等待对端读取的场景；Linux/macOS 与 `nl_ipc_close` 等价（socket shutdown+close 不阻塞），Windows 命名管道跳过 `FlushFileBuffers`（CancelIoEx + DisconnectNamedPipe + CloseHandle），避免对端不读时关闭卡住 stop；未读出的剩余数据可能被丢弃。
 - `src/linkagg/netleaf_linkagg_core.c` 的服务端连接清理路径（宿主连接线程退出、停止回收、池 accept 失败/停止清理）改用 `nl_ipc_close_nowait`；`nl_ipc_destroy` 仍保留原语义。
 - 验证：`test/test_linkagg_pull.c` 跨平台 IPC 回归调用 `nl_ipc_close_nowait` 通过；glibc、musl 全量 `ctest` 各 22 项通过（105.87s / 96.78s）。
-- 版本号：`3.1.2-12/29-4m`。
+- 版本号：`3.1.2-12/29-5b`。
 
-## v3.1.2-12/29-4l（2026-12-29）
+## v3.1.2-12/29-5a（2026-12-29）
 
 ### LinkAgg 宿主池响应发送限时化
 
 - `src/linkagg/netleaf_linkagg_core.c`：宿主连接响应/错误应答发送改用 `nl_ipc_send_timeout(...,500)`；请求数据按 `NL_LAGG_IO_CHUNK` 分块发送，每块发送前检查 `server->running`，对端不读或服务停止时最多阻塞约 500ms 即退出，不再拖住 `nl_lagg_stop` 的线程 join。
 - 错误应答发送失败时跳出宿主连接循环（避免继续读/写已失效连接）。
 - 验证：`LinkAggPullTest` 通过；MinGW 对 LinkAgg 核心 `-fsyntax-only` 通过；glibc、musl 全量 `ctest` 各 22 项通过（110.97s / 111.00s）。
-- 版本号：`3.1.2-12/29-4l`。
+- 版本号：`3.1.2-12/29-5a`。
 
 ## v3.1.2-12/29-4k（2026-12-29）
 
