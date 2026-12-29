@@ -1,5 +1,25 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4i（2026-12-29）
+
+### 服务端 running 标志统一原子化（三平台）
+
+- 全项目服务端/引擎生命周期标志 `running` 统一通过 `__atomic_load_n` / `__atomic_store_n` 访问（relaxed）：core HTTP/HTTP2 服务端、WebSocket 优化后端（Linux/macOS/Windows）、LinkAgg（accept/宿主/池服务线程与 start/stop）、旧版 Linux/macOS/Windows 服务端与 Web 引擎、QUIC 服务端、MQTT 服务端及 Windows legacy worker 池；`volatile` 字段改为普通字段，Windows `InterlockedExchange` 统一为原子内建，消除跨线程数据竞争。
+- Windows worker 池 `running` 指针改为 `long*`，读取使用原子加载；LinkAgg `nl_lagg_accept_socket` 接受 `int*` 并在 accept 前原子检查停止标志。
+- 新增 `LifecycleStressTest`（`test/test_lifecycle_stress.c`）：多轮重复 create/start/stop/destroy 覆盖 core HTTP（并发连接线程）、legacy `nl_server`、Web 引擎、LinkAgg，把反复启停验证固化进 ctest。
+- 测试：glibc、musl 全量 `ctest` 各 22 项通过（含新增 `LifecycleStressTest`，5/5 断言）；MinGW 对修改的 Windows 文件 `-fsyntax-only` 通过。
+- 备注：4h 的 LinkAgg BYE 清理与 4h 测试环境 SKIP 适配一并验证通过并纳入本次提交。
+- 版本号：`3.1.2-12/29-4i`。
+
+## v3.1.2-12/29-4h（2026-12-29）
+
+### LinkAgg 停止路径移除 BYE 阻塞发送（POSIX）
+
+- `nl_lagg_stop` 回收宿主连接节点时，POSIX 下不再先 `nl_ipc_send("BYE\n")`，直接 `nl_lagg_thread_join(node->thread)`：宿主读线程已改为 `nl_ipc_recv_timeout(...,500)` 循环，500ms 内观察到 `server->running=0` 并退出，避免对端不读时阻塞发送卡住 stop。
+- Windows 命名管道读线程仍为阻塞读、需 BYE 指示退出，保留原逻辑（`#ifdef _WIN32`）。
+- 测试：`LinkAggPullTest` 通过（EXIT=0）。
+- 版本号：`3.1.2-12/29-4h`。
+
 ## v3.1.2-12/29-4g（2026-12-29）
 
 ### LinkAgg 池宿主读线程可在等待时响应停止

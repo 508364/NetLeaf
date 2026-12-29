@@ -382,3 +382,18 @@ if(NOT WIN32 AND (NETLEAF_ENABLE_TSAN OR NETLEAF_ENABLE_ASAN))
         SKIP_REGULAR_EXPRESSION "unexpected memory mapping"
         FAIL_REGULAR_EXPRESSION "WARNING: ThreadSanitizer;ERROR: AddressSanitizer")
 endif()
+
+# ----------------------------------------------------------------
+# 19. test_lifecycle_stress — 服务端反复启停生命周期回归（第165轮）
+#     覆盖 core HTTP / legacy server / Web 引擎 / LinkAgg 多轮启停，
+#     固化“反复启停验证”，防止 running 原子化/停止路径回归。
+# ----------------------------------------------------------------
+if(NOT WIN32)
+    add_executable(test_lifecycle_stress test_lifecycle_stress.c)
+    target_link_libraries(test_lifecycle_stress PRIVATE
+        netleaf_core netleaf_ipc netleaf_linkagg Threads::Threads)
+    target_include_directories(test_lifecycle_stress PRIVATE
+        ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME LifecycleStressTest COMMAND test_lifecycle_stress)
+    set_tests_properties(LifecycleStressTest PROPERTIES TIMEOUT 60)
+endif()

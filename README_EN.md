@@ -277,6 +277,8 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4i | 2026-12-29 | Server `running` flags atomically accessed across HTTP/HTTP2, WebSocket, LinkAgg, legacy servers/Web engine, QUIC, MQTT, Windows worker pool; added LifecycleStressTest for repeated start/stop; full ctest passes (includes 4h) |
+| 3.1.2-12/29-4h | 2026-12-29 | LinkAgg stop no longer sends blocking BYE on POSIX (host reader times out at 500ms and checks running, direct join); LinkAggPullTest passes |
 | 3.1.2-12/29-4g | 2026-12-29 | LinkAgg host reader uses `nl_ipc_recv_timeout` (500ms) and checks running on timeout; LinkAggPullTest passes |
 | 3.1.2-12/29-4f | 2026-12-29 | Added `nl_ipc_send_timeout` / `nl_ipc_recv_timeout` (POSIX timed wait; Windows fallback); LinkAggPullTest updated |
 | 3.1.2-12/29-4e | 2026-12-29 | LinkAgg stop no longer uses self-connect wake on POSIX (pool accept already times out at 500ms; Windows keeps it); LinkAggPullTest passes |

@@ -222,12 +222,12 @@ static intptr_t nl_lagg_listen_socket(int port) {
 }
 
 // 带 1 秒超时的 accept；返回 -1 表示无连接/停止中
-static intptr_t nl_lagg_accept_socket(intptr_t listen_fd, volatile int* running) {
+static intptr_t nl_lagg_accept_socket(intptr_t listen_fd, int* running) {
     nl_lagg_sock_t ls = (nl_lagg_sock_t)listen_fd;
     if (nl_px_wait_fd((intptr_t)ls, NL_PX_WANT_READ, 1000) <= 0) {
-        (void)running;
         return -1;
     }
+    if (running && !__atomic_load_n(running, __ATOMIC_RELAXED)) return -1;
     nl_lagg_sock_t c = accept(ls, NULL, NULL);
     if (c == NL_LAGG_SOCK_INVALID) return -1;
     return (intptr_t)c;
@@ -568,7 +568,7 @@ NL_LINKAGG_API nl_lagg_request_t* nl_lagg_pull(nl_lagg_server_t* server,
 
     long long start = nl_lagg_now_ms();
     NL_LAGG_MUTEX_LOCK(&server->mutex);
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_lagg_backend_t* b = server->backends;
         while (b) {
             if (b->type == NL_BACKEND_IPC && b->pool_head &&
@@ -967,7 +967,7 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_thread) {
 // 监听线程：accept 后交给独立的连接线程处理，避免慢请求阻塞接入
 NL_LAGG_THREAD_FN(nl_lagg_conn_accept_entry) {
     nl_lagg_server_t* server = (nl_lagg_server_t*)arg;
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         intptr_t client = nl_lagg_accept_socket(server->listen_fd, &server->running);
         if (client == -1) continue;
 
@@ -1043,7 +1043,7 @@ static int nl_lagg_reader_fill(nl_lagg_reader_t* r) {
     for (;;) {
         size_t got = 0;
         if (nl_ipc_recv_timeout(r->conn, r->buf + r->len, sizeof(r->buf) - r->len, &got, 500) != 0) {
-            if (r->server && r->server->running) continue;
+            if (r->server && __atomic_load_n(&r->server->running, __ATOMIC_RELAXED)) continue;
             return -1;
         }
         if (got == 0) return -1;
@@ -1096,7 +1096,7 @@ static void nl_lagg_pool_conn_handle(nl_lagg_server_t* server, void* conn) {
     r->server = server;
 
     char line[NL_LAGG_IPC_LINE_MAX];
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         if (nl_lagg_reader_line(r, line, sizeof(line)) != 0) break;
         if (strcmp(line, "BYE") == 0) break;
 
@@ -1214,7 +1214,7 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_host_thread) {
 
 NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
     nl_lagg_server_t* server = (nl_lagg_server_t*)arg;
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         void* conn = NULL;
 #ifdef _WIN32
         int arc = nl_ipc_accept(server->pool_ipc, &conn);
@@ -1223,10 +1223,10 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
         int arc = nl_ipc_accept_timeout(server->pool_ipc, &conn, 500);
 #endif
         if (arc != 0) {
-            if (!server->running) break;
+            if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
             continue;
         }
-        if (!server->running || !conn) {
+        if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED) || !conn) {
             if (conn) nl_ipc_close(conn);
             break;
         }
@@ -1289,7 +1289,7 @@ NL_LINKAGG_API nl_lagg_server_t* nl_lagg_create(int port) {
 
     server->port = port;
     server->policy = NL_POLICY_ROUND_ROBIN;
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     server->listen_fd = -1;
     server->pull_timeout_ms = NL_LINKAGG_PULL_DEFAULT_TIMEOUT_MS;
     server->pull_retries = NL_LINKAGG_PULL_DEFAULT_RETRIES;
@@ -1318,7 +1318,7 @@ NL_LINKAGG_API void nl_lagg_destroy(nl_lagg_server_t* server) {
 }
 
 NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
-    if (!server || server->running) return NL_LINKAGG_ERROR;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_LINKAGG_ERROR;
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);   /* 客户端断开时写回不触发 SIGPIPE */
 #endif
@@ -1326,7 +1326,7 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
     intptr_t fd = nl_lagg_listen_socket(server->port);
     if (fd == -1) return NL_LINKAGG_ERROR_PORT_BIND_FAILED;
     server->listen_fd = fd;
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     server->active_conns = 0;
 
     // 跨进程数据池服务（失败时降级为仅进程内拉取）
@@ -1348,7 +1348,7 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
 
     server->accept_thread = nl_lagg_thread_start(nl_lagg_conn_accept_entry, server);
     if (server->accept_thread == NL_LAGG_THREAD_INVALID) {
-        server->running = 0;
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         NL_LAGG_SOCK_CLOSE((nl_lagg_sock_t)server->listen_fd);
         server->listen_fd = -1;
         return NL_LINKAGG_ERROR;
@@ -1359,9 +1359,9 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
 
 NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
     if (!server) return;
-    if (!server->running && !server->accept_thread_valid) return;
+    if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED) && !server->accept_thread_valid) return;
 
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     NL_LAGG_MUTEX_LOCK(&server->mutex);
     NL_LAGG_COND_BROADCAST(&server->pool_cond);
     NL_LAGG_MUTEX_UNLOCK(&server->mutex);
@@ -1400,8 +1400,14 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
         }
         NL_LAGG_MUTEX_UNLOCK(&server->pool_mutex);
         if (!node) break;
+#ifndef _WIN32
+        /* POSIX：宿主读线程 500ms 超时检查 running，直接 join 即可，
+         * 不做阻塞 BYE 发送（对端不读时 send 可能阻塞在 stop 路径） */
+        nl_lagg_thread_join(node->thread);
+#else
         nl_lagg_ipc_send_str(node->conn, "BYE\n");
         nl_lagg_thread_join(node->thread);
+#endif
         if (node->conn) nl_ipc_close(node->conn);
         free(node);
     }
@@ -1552,7 +1558,7 @@ NL_LINKAGG_API const char* nl_lagg_get_pool_endpoint(nl_lagg_server_t* server,
 
 NL_LINKAGG_API int nl_lagg_set_pool_service(nl_lagg_server_t* server, int enable) {
     if (!server) return NL_LINKAGG_ERROR_INVALID_PARAM;
-    if (server->running) return NL_LINKAGG_ERROR;
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_LINKAGG_ERROR;
     server->pool_service_enabled = enable ? 1 : 0;
     return NL_LINKAGG_OK;
 }

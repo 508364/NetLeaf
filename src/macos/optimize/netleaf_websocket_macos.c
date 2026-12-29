@@ -146,7 +146,7 @@ static void* client_thread(void* arg) {
 static void* server_thread(void* arg) {
     nl_websocket_server_t* server = (nl_websocket_server_t*)arg;
     
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         
@@ -226,7 +226,7 @@ void nl_ws_server_destroy(nl_websocket_server_t* server) {
  * TLS 后端库不可用）。未 enable 时行为与明文完全一致。 */
 int nl_ws_server_enable_tls(nl_websocket_server_t* server,
                             const char* cert_file, const char* key_file) {
-    if (!server || !cert_file || !key_file || server->running) return -1;
+    if (!server || !cert_file || !key_file || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     if (nl_ws_tls_load() != 0) return -1;   /* 运行时后端（tls3/tls2）不可用 */
 
     char* cert = strdup(cert_file);
@@ -246,16 +246,16 @@ int nl_ws_server_enable_tls(nl_websocket_server_t* server,
 
 int nl_ws_server_start(nl_websocket_server_t* server) {
     signal(SIGPIPE, SIG_IGN);   /* 对端断开时写回（含 TLS）不触发 SIGPIPE */
-    if (!server || server->running) return -1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     return pthread_create(&server->thread, NULL, server_thread, server);
 }
 
 void nl_ws_server_stop(nl_websocket_server_t* server) {
-    if (!server || !server->running) return;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
     
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     if (server->fd >= 0) {
         shutdown(server->fd, SHUT_RDWR);   /* 唤醒阻塞 accept（仅 close 不保证） */
         close(server->fd);

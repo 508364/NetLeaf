@@ -168,7 +168,7 @@ static int http_spawn(nl_http_handler handler, void* user_data,
 static void* server_thread(void* arg) {
     nl_http_server_t* server = (nl_http_server_t*)arg;
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
 
@@ -198,7 +198,7 @@ static void* server_thread(void* arg) {
 static void* http2_server_thread(void* arg) {
     nl_http2_server_t* server = (nl_http2_server_t*)arg;
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
 
@@ -305,9 +305,9 @@ void nl_http2_server_destroy(nl_http2_server_t* server) {
 }
 
 int nl_http2_server_start(nl_http2_server_t* server) {
-    if (!server || server->running) return -1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     signal(SIGPIPE, SIG_IGN);   /* 对端断开时写回不触发 SIGPIPE */
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     int rc = pthread_create(&server->thread, NULL, http2_server_thread, server);
     /* 启动时 INFO 打印监听端口（网络服务端口号展示） */
     if (rc == 0) nl_log_info("HTTP/2 server started on port %d", server->port);
@@ -315,8 +315,8 @@ int nl_http2_server_start(nl_http2_server_t* server) {
 }
 
 void nl_http2_server_stop(nl_http2_server_t* server) {
-    if (!server || !server->running) return;
-    server->running = 0;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     if (server->fd >= 0) {
         shutdown(server->fd, SHUT_RDWR);
         close(server->fd);

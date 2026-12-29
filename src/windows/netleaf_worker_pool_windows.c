@@ -32,14 +32,14 @@ static DWORD WINAPI nl_worker_thread(LPVOID arg) {
      * 调用方必须先 join 再 closesocket → 空闲时 stop 永远卡死。
      * 先 WSAPoll(200ms) 等可读再 accept，空闲时最多 200ms 唤醒一次。
      * listen 已被调用方设为非阻塞：竞争输家拿 WSAEWOULDBLOCK 回循环退避。 */
-    while (*ctx->running) {
+    while (__atomic_load_n(ctx->running, __ATOMIC_RELAXED)) {
         WSAPOLLFD pfd;
         pfd.fd = ctx->sock;
         pfd.events = POLLRDNORM;
         pfd.revents = 0;
         int rc = WSAPoll(&pfd, 1, 200);
         if (rc <= 0) {
-            if (!*ctx->running) break;
+            if (!__atomic_load_n(ctx->running, __ATOMIC_RELAXED)) break;
             Sleep(10);
             continue;
         }
@@ -74,7 +74,7 @@ static void nl_worker_pool_maybe_grow(nl_worker_pool_ctx_t* ctx) {
     p.revents = 0;
     if (WSAPoll(&p, 1, 0) <= 0) return;          /* 无积压：不扩 */
     grow_cs_enter();
-    if (*ctx->running && ctx->count < ctx->capacity) {
+    if (__atomic_load_n(ctx->running, __ATOMIC_RELAXED) && ctx->count < ctx->capacity) {
         int slot = ctx->count;
         HANDLE h = CreateThread(NULL, 0, nl_worker_thread, ctx, 0, NULL);
         if (h) {
@@ -130,8 +130,8 @@ void nl_worker_pool_join(nl_worker_pool_ctx_t* ctx, int started) {
     ctx->active = 0;
 }
 
-void nl_worker_pool_mark_stopped(volatile long* running) {
+void nl_worker_pool_mark_stopped(long* running) {
     grow_cs_enter();
-    if (running) InterlockedExchange(running, 0);
+    if (running) __atomic_store_n(running, 0, __ATOMIC_RELAXED);
     grow_cs_leave();
 }

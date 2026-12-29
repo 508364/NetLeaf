@@ -17,7 +17,7 @@
 
 typedef struct nl_worker_pool_ctx {
     SOCKET        sock;           /* 监听 socket（worker 各自 accept） */
-    volatile long* running;       /* 服务器运行标志（0 退出循环） */
+    long* running;       /* 服务器运行标志（0 退出循环） */
     HANDLE*       handles;        /* 外部提供的线程句柄数组，容量 capacity */
     int           capacity;       /* handles 数组容量 */
     int           count;          /* 输出：实际已启动的 worker 数（运行中可由扩容递增） */
@@ -43,6 +43,6 @@ void nl_worker_pool_join(nl_worker_pool_ctx_t* ctx, int started);
  * 与 worker 扩容互斥地把 running 置 0（nl_web_stop 调用）：
  * 扩容的 create/count++ 落在 join 读 count 之前，不漏 join。
  */
-void nl_worker_pool_mark_stopped(volatile long* running);
+void nl_worker_pool_mark_stopped(long* running);
 
 #endif /* NETLEAF_WORKER_POOL_WINDOWS_H */

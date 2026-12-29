@@ -408,6 +408,14 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4i（2026-12-29）
+
+- **服务端 running 标志统一原子化**：HTTP/HTTP2、WebSocket、LinkAgg、legacy 服务端/Web 引擎、QUIC、MQTT、Windows worker 池的 `running` 读写全部改为 `__atomic_load_n/__atomic_store_n`；新增 `LifecycleStressTest` 固化多轮启停回归。
+
+### v3.1.2-12/29-4h（2026-12-29）
+
+- **LinkAgg 停止路径清理 BYE 阻塞发送（POSIX）**：宿主读线程已 500ms 超时感知 stop，stop 直接 join；Windows 保留 BYE。
+
 ### v3.1.2-12/29-4g（2026-12-29）
 
 - **LinkAgg 宿主读线程停止响应**：`nl_lagg_reader_fill` 改用 `nl_ipc_recv_timeout(...,500)` 并在超时后检查 `server->running`，停止时及时退出；`LinkAggPullTest` 通过。
@@ -618,6 +626,8 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4i | 2026-12-29 | 服务端 running 标志全项目原子化；新增 LifecycleStressTest 反复启停回归；glibc/musl 全量测试各 22 项通过（4h 合并验证） |
+| 3.1.2-12/29-4h | 2026-12-29 | LinkAgg 停止路径 POSIX 移除 BYE 阻塞发送（宿主读线程 500ms 超时感知 stop，直接 join）；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4g | 2026-12-29 | LinkAgg 宿主读线程改用 nl_ipc_recv_timeout 500ms 超时检查 running；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4f | 2026-12-29 | 新增 nl_ipc_send_timeout/nl_ipc_recv_timeout（POSIX 超时等待，Windows 回退阻塞）；LinkAggPullTest 补断言 |
 | 3.1.2-12/29-4e | 2026-12-29 | LinkAgg 停止路径移除 POSIX 自连接唤醒（池 accept 已 500ms 超时；Windows 保留）；LinkAggPullTest 通过 |

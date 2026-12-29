@@ -163,7 +163,7 @@ static int http_spawn(nl_http_handler handler, void* user_data,
 static DWORD WINAPI server_thread(LPVOID arg) {
     nl_http_server_t* server = (nl_http_server_t*)arg;
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         int client_len = sizeof(client_addr);
 
@@ -192,7 +192,7 @@ static DWORD WINAPI server_thread(LPVOID arg) {
 static DWORD WINAPI http2_server_thread(LPVOID arg) {
     nl_http2_server_t* server = (nl_http2_server_t*)arg;
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         int client_len = sizeof(client_addr);
 
@@ -301,8 +301,8 @@ void nl_http2_server_destroy(nl_http2_server_t* server) {
 }
 
 int nl_http2_server_start(nl_http2_server_t* server) {
-    if (!server || server->running) return -1;
-    server->running = 1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     server->thread = CreateThread(NULL, 0, http2_server_thread, server, 0, NULL);
     /* 启动时 INFO 打印监听端口（网络服务端口号展示）；线程创建成功才打 */
     if (server->thread) nl_log_info("HTTP/2 server started on port %d", server->port);
@@ -310,8 +310,8 @@ int nl_http2_server_start(nl_http2_server_t* server) {
 }
 
 void nl_http2_server_stop(nl_http2_server_t* server) {
-    if (!server || !server->running) return;
-    server->running = 0;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     if (NL_HTTPS_SOCK_VALID(server->fd)) {
         NL_HTTPS_CLOSOBJ(server->fd);
         server->fd = NL_HTTPS_INVALID;

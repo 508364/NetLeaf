@@ -369,7 +369,7 @@ static int ev_plain_opt_in(void) {
 }
 
 int nl_http_server_start(nl_http_server_t* server) {
-    if (!server || server->running) return -1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     NLH_EV_IGNORE_SIGPIPE();   /* 对端断开时写回不触发 SIGPIPE（POSIX 忽略；Windows 空操作） */
     int plain_enabled = NLH_EV_PLAIN_DEFAULT_ON || ev_plain_opt_in();
     int can_event = server->tls_ops
@@ -395,10 +395,10 @@ int nl_http_server_start(nl_http_server_t* server) {
             return -1;
         }
         server->ev_state = ev;
-        server->running = 1;
+        __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
         int rc = NLH_EV_THREAD_START(server, http_ev_thread);
         if (rc != 0) {
-            server->running = 0;
+            __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
             server->ev_state = NULL;
             nl_reactor_destroy(ev->r);
             free(ev);
@@ -407,7 +407,7 @@ int nl_http_server_start(nl_http_server_t* server) {
         nl_log_info("HTTP server started on port %d", server->port);
         return 0;
     }
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     int rc = NLH_EV_THREAD_START(server, server_thread);
     /* 启动时 INFO 打印监听端口（网络服务端口号展示） */
     if (rc == 0) nl_log_info("HTTP server started on port %d", server->port);
@@ -415,8 +415,8 @@ int nl_http_server_start(nl_http_server_t* server) {
 }
 
 void nl_http_server_stop(nl_http_server_t* server) {
-    if (!server || !server->running) return;
-    server->running = 0;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     if (server->ev_state) {
         nl_http_server_ev_t* ev = (nl_http_server_ev_t*)server->ev_state;
         if (ev->r) nl_reactor_stop(ev->r);
@@ -448,7 +448,7 @@ void nl_http_server_set_handler(nl_http_server_t* server, nl_http_handler handle
 
 int nl_http_server_attach_tls(nl_http_server_t* server,
                               const nl_http_tls_ops_t* ops, void* ctx) {
-    if (!server || server->running) return -1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     if (server->tls_ops && server->tls_ops->ctx_free && server->tls_ctx)
         server->tls_ops->ctx_free(server->tls_ctx);
     server->tls_ops = ops;

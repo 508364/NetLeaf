@@ -957,7 +957,7 @@ struct nlh3_server {
     nlh3_conn_slot_t slots[NLH3_MAX_CONNS];
 
     nlh3_sock_t fd;
-    volatile int running;
+    int running;
     nlh3_thread_t thread;
     int thread_started;
 };
@@ -2078,12 +2078,12 @@ static void* nlh3_server_thread(void* arg) {
 #ifdef NLH3_DBG
     {
         uint64_t ms = nlh3_now_ms();
-        fprintf(stderr, "[h3-srv] thread started t=%llu fd=%d running=%d\n", (unsigned long long)ms, (int)s->fd, s->running);
+        fprintf(stderr, "[h3-srv] thread started t=%llu fd=%d running=%d\n", (unsigned long long)ms, (int)s->fd, __atomic_load_n(&s->running, __ATOMIC_RELAXED));
         fflush(stderr);
     }
 #endif
     int thread_rcv_cnt = 0;
-    while (s->running) {
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in peer; nlh3_socklen_t plen = sizeof(peer);
         uint8_t dg[NLH3_MAX_PKT];
         nlh3_ssize_t n = recvfrom(s->fd, dg, sizeof(dg), 0, (struct sockaddr*)&peer, &plen);
@@ -2162,9 +2162,9 @@ NL_QUICTLS_API void nlh3_server_set_handler(nlh3_server_t* s, nlh3_handler_t h, 
 
 NL_QUICTLS_API int nlh3_server_start(nlh3_server_t* s) {
     if (!s || !NLH3_SOCK_OK(s->fd) || s->thread_started) return -1;
-    s->running = 1;
+    __atomic_store_n(&s->running, 1, __ATOMIC_RELAXED);
     if (nlh3_thread_create(&s->thread, nlh3_server_thread, s) != 0) {
-        s->running = 0;
+        __atomic_store_n(&s->running, 0, __ATOMIC_RELAXED);
         return -1;
     }
     s->thread_started = 1;
@@ -2173,7 +2173,7 @@ NL_QUICTLS_API int nlh3_server_start(nlh3_server_t* s) {
 
 NL_QUICTLS_API void nlh3_server_stop(nlh3_server_t* s) {
     if (!s) return;
-    s->running = 0;
+    __atomic_store_n(&s->running, 0, __ATOMIC_RELAXED);
     if (s->thread_started) {
         nlh3_thread_join(s->thread);
         s->thread_started = 0;

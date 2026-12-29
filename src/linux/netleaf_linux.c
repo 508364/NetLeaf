@@ -90,7 +90,7 @@ struct nl_server {
     nl_udp_message_handler udp_handler;
     nl_udp_message_handler_v2 udp_handler_v2;
     void* user_data;
-    volatile int running;
+    int running;
     pthread_t thread_id;
     struct epoll_event events[MAX_EVENTS];
     int concurrency;
@@ -144,7 +144,7 @@ struct nl_buffer {
 
 struct nl_event_loop {
     int epoll_fd;
-    volatile int running;
+    int running;
     pthread_t thread_id;
 };
 
@@ -417,7 +417,7 @@ static void* listener_thread(void* arg) {
      * server->running 仍为 1：accept 停止、超时扫描停摆，
      * 服务看似存活实则已死（半死状态，最难排查）。 */
     int epoll_consecutive_err = 0;
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         /* A4：空闲踢除必须在 epoll_wait **之前**。原实现放在 epoll_wait 之后、
          * 处理本轮 events 之前，于是 sweep 关闭的 fd 可能同时还在本批 events 里：
          * 随后事件分支会对已关闭的 fd 再递减一次 active_count、再 close 一次；
@@ -449,7 +449,7 @@ static void* listener_thread(void* arg) {
             nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_LISTENER_FATAL,
                              "Linux: listener thread %d consecutive fatal errors, stopping service",
                              epoll_consecutive_err);
-            server->running = 0;   /* 置 0 让上层感知，避免半死状态 */
+            __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);   /* 置 0 让上层感知，避免半死状态 */
             break;
         }
         epoll_consecutive_err = 0;
@@ -495,7 +495,7 @@ static void* listener_thread(void* arg) {
                     }
                 } else if (server->pool_used) {
                     // Dispatch to worker pool
-                    while (server->running) {
+                    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
                         struct sockaddr_in client_addr;
                         socklen_t client_len = sizeof(client_addr);
                         /* accept4 显式取得阻塞 fd，Linux 上无需再 fcntl
@@ -532,10 +532,10 @@ static void* listener_thread(void* arg) {
                             continue;
                         }
                         pthread_mutex_lock(&server->queue_lock);
-                        while (server->queue_count == server->queue_max && server->running) {
+                        while (server->queue_count == server->queue_max && __atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
                             pthread_cond_wait(&server->queue_not_full, &server->queue_lock);
                         }
-                        if (!server->running) {
+                        if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
                             pthread_mutex_unlock(&server->queue_lock);
                             close(client_fd);
                             break;
@@ -836,7 +836,7 @@ static void worker_handle_connection(nl_server_t* server, int fd, const char* pe
     // poll() with a timeout avoids blocking forever on an idle socket.
     int idle_ms = 30000;
     int served = 0;   /* 已服务过至少一个完整请求（退出时空连接警报判定） */
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         int have_data = 0;
         struct pollfd pfd;
         pfd.fd = fd;
@@ -971,13 +971,13 @@ static void* worker_thread(void* arg) {
     // 消除旧实现每连接一次 nl_buffer_create/destroy（calloc+malloc+mutex init）。
     nl_buffer_t* req = nl_buffer_create(BUFFER_SIZE);
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_worker_item_t item;
         pthread_mutex_lock(&server->queue_lock);
-        while (server->queue_count == 0 && server->running) {
+        while (server->queue_count == 0 && __atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
             pthread_cond_wait(&server->queue_not_empty, &server->queue_lock);
         }
-        if (!server->running) {
+        if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
             pthread_mutex_unlock(&server->queue_lock);
             break;
         }
@@ -997,7 +997,7 @@ static void* worker_thread(void* arg) {
 static void stop_worker_pool(nl_server_t* server) {
     if (!server->pool_used) return;
     pthread_mutex_lock(&server->queue_lock);
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     for (int i = 0; i < server->queue_count; i++) {
         int fd = server->queue[server->queue_head].fd;
         server->queue_head = (server->queue_head + 1) % server->queue_max;
@@ -1065,7 +1065,7 @@ int nl_server_start(nl_server_t* server) {
             pthread_cond_init(&server->queue_not_full, NULL);
             server->pool_used = 1;
             pool_created = 1;
-            server->running = 1;
+            __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
             for (int i = 0; i < server->num_workers; i++) {
                 if (nl_thread_create(&server->workers[i], worker_thread, server) != 0) {
                     cleanup_start_failure(server);
@@ -1089,9 +1089,9 @@ int nl_server_start(nl_server_t* server) {
     // P0 修复：running 必须无条件置位。UDP 等无 worker pool 的协议
     // pool_created 恒为 0，若包在 if 内，listener_thread 的 while(server->running)
     // 会立即退出，事件循环永远进不去（UDP 收包 0）。与 Windows 版行为对齐。
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     if (nl_thread_create(&server->thread_id, listener_thread, server) != 0) {
-        server->running = 0;
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         if (pool_created) stop_worker_pool(server);
         return NL_ERROR;
     }
@@ -1103,7 +1103,7 @@ int nl_server_start(nl_server_t* server) {
 
 void nl_server_stop(nl_server_t* server) {
     if (!server) return;
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     stop_worker_pool(server);
 
     /* 根治停止竞态：先 join 监听线程，再关 listen fd。旧顺序先 close(fd)
@@ -1131,7 +1131,7 @@ int nl_server_set_concurrency(nl_server_t* server, int threads) {
 
 int nl_server_start_workers(nl_server_t* server) {
     if (!server) return NL_EINVAL;
-    if (server->running) return NL_ERROR;
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_ERROR;
     server->worker_pool_enabled = 1;
     return NL_OK;
 }
@@ -1195,7 +1195,7 @@ void nl_server_destroy(nl_server_t* server) {
     if (!server) return;
     /* Signal the listener thread to stop BEFORE touching its fds, otherwise
      * it blocks on epoll_wait() and we leak the thread + UAF on free(server). */
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     if (server->pool_used) stop_worker_pool(server);
     if (server->fd != -1) close(server->fd);
     if (server->epoll_fd != -1) close(server->epoll_fd);
@@ -1732,7 +1732,7 @@ struct nl_file_server {
     int port;
     int sock;
     pthread_t thread;
-    volatile int running;
+    int running;
     int enable_easter_egg;
 };
 
@@ -1750,8 +1750,6 @@ struct nl_router {
     pthread_mutex_t mutex;
 };
 
-static volatile int g_file_server_running = 0;
-
 /* 第192轮：以下文件服务辅助已下沉 src/common/nl_filesrv.c（三平台一份实现）。
  * 保留旧名字的宏别名，全部调用点零改动。 */
 #define get_file_extension nl_filesrv_ext
@@ -1765,7 +1763,7 @@ static volatile int g_file_server_running = 0;
 static void* file_server_thread(void* arg) {
     nl_file_server_t* server = (nl_file_server_t*)arg;
     
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         
@@ -1900,7 +1898,7 @@ nl_file_server_t* nl_file_server_create(const char* directory, int port) {
     
     strncpy(server->index_file, "index.html", sizeof(server->index_file));
     server->port = port;
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     
     return server;
 }
@@ -1908,7 +1906,7 @@ nl_file_server_t* nl_file_server_create(const char* directory, int port) {
 void nl_file_server_destroy(nl_file_server_t* server) {
     if (!server) return;
     
-    if (server->running) {
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_file_server_stop(server);
     }
     
@@ -1917,7 +1915,7 @@ void nl_file_server_destroy(nl_file_server_t* server) {
 
 int nl_file_server_start(nl_file_server_t* server) {
     if (!server) return -1;
-    if (server->running) return 0;
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return 0;
     
     server->sock = socket(AF_INET, SOCK_STREAM, 0);
     if (server->sock < 0) {
@@ -1943,15 +1941,15 @@ int nl_file_server_start(nl_file_server_t* server) {
         return -1;
     }
     
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     nl_thread_create(&server->thread, file_server_thread, server);
     return 0;
 }
 
 void nl_file_server_stop(nl_file_server_t* server) {
-    if (!server || !server->running) return;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
     
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     
     pthread_join(server->thread, NULL);
     
@@ -2070,7 +2068,7 @@ typedef struct {
     int port;
     int sock;
     pthread_t thread;
-    volatile int running;
+    int running;
 } router_server_t;
 
 static void* router_server_thread(void* arg) {
@@ -2078,7 +2076,7 @@ static void* router_server_thread(void* arg) {
 
     signal(SIGPIPE, SIG_IGN);   /* A1 同构：half-open 对端首帧 write 不再杀死进程 */
 
-    while (rs->running) {
+    while (__atomic_load_n(&rs->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         
@@ -2217,7 +2215,7 @@ int nl_router_serve(nl_router_t* router, int port) {
     if (!router) return -1;
     
     if (g_router_server) {
-        g_router_server->running = 0;
+        __atomic_store_n(&g_router_server->running, 0, __ATOMIC_RELAXED);
         if (g_router_server->thread) {
             pthread_join(g_router_server->thread, NULL);
         }
@@ -2260,7 +2258,7 @@ int nl_router_serve(nl_router_t* router, int port) {
         return -1;
     }
     
-    rs->running = 1;
+    __atomic_store_n(&rs->running, 1, __ATOMIC_RELAXED);
     nl_thread_create(&rs->thread, router_server_thread, rs);
     
     g_router_server = rs;
@@ -2519,7 +2517,7 @@ struct nl_web_server {
     int af;                 // 监听地址族（AF_INET6 双栈 / AF_INET）
     int listen_mode;        // -1 = 未设置（读环境变量）；NL_PX_LISTEN_* 见 nl_px_local.h
     pthread_t thread;
-    volatile int running;
+    int running;
     nl_web_route_t* routes;
     pthread_rwlock_t mutex;   /* 读写锁：热路径（路由查找/字段复制）读锁并发，
                                * 路由增删与生命周期 API 写锁排他（第94轮） */
@@ -7558,7 +7556,7 @@ void nl_web_destroy(nl_web_server_t* server) {
     }
     pthread_mutex_unlock(&g_web_servers_mutex);
     
-    if (server->running) {
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_web_stop(server);
     }
     
@@ -7885,7 +7883,7 @@ static void* nl_web_engine_scaler(void* arg) {
 }
 
 int nl_web_start(nl_web_server_t* server) {
-    if (!server || server->running) return -1;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     signal(SIGPIPE, SIG_IGN);   /* A1 同构：半开对端先关后引擎写响应不再杀死进程 */
     int opt = 1;
     struct sockaddr_storage addr;
@@ -7992,7 +7990,7 @@ int nl_web_start(nl_web_server_t* server) {
             server->sock = -1;
             return -1;
         }
-        server->running = 1;  // P6: 先置 running，再创建线程（引擎循环检查 s->running）
+        __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);  // P6: 先置 running，再创建线程（引擎循环检查 __atomic_load_n(&s->running, __ATOMIC_RELAXED)）
         for (int i = 0; i < n_engines; i++) {
              struct pr_engine_thread_arg* a = (struct pr_engine_thread_arg*)malloc(sizeof(struct pr_engine_thread_arg));
              if (!a) {
@@ -8006,7 +8004,7 @@ int nl_web_start(nl_web_server_t* server) {
                  server->engine_count = 0;
                  for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
                  server->sock = -1;
-                 server->running = 0;
+                 __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
                  return -1;
              }
              a->server = server;
@@ -8051,7 +8049,7 @@ int nl_web_start(nl_web_server_t* server) {
      * 回循环退避即可。accept 后的新连接 fd 不受此影响（内核会重置为阻塞）。 */
     set_nonblocking(server->sock);
     server->af = af;
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     // 全动态化：worker 池容量按需分配。未显式设置时用 WEB_WORKER_DEFAULT。
     // 槽位按上限 64 预留（count 仍为 target）：keep-alive 连接占住 worker 时
     // 由 worker_maybe_grow 按 listen 积压扩容到 64，h1load 类高并发不排队饿死。
@@ -8060,7 +8058,7 @@ int nl_web_start(nl_web_server_t* server) {
     if (server->worker_capacity < 64) {
         pthread_t* new_workers = (pthread_t*)realloc(server->workers,
                                                      (size_t)64 * sizeof(pthread_t));
-        if (!new_workers) { close(server->sock); server->running = 0; return -1; }
+        if (!new_workers) { close(server->sock); __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED); return -1; }
         server->workers = new_workers;
         server->worker_capacity = 64;
     }
@@ -8834,7 +8832,7 @@ static void cleanup_all_web_servers(void) {
         
         pthread_mutex_unlock(&g_web_servers_mutex);
         
-        if (server->running) {
+        if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
             nl_web_stop(server);
         }
         

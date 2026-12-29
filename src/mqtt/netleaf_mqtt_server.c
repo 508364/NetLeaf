@@ -3355,7 +3355,7 @@ nl_mqtt_server_t* nl_mqtt_server_create(void) {
     srv->listen_sock = -1;
     srv->port = NL_MQTT_SERVER_DEFAULT_PORT;
     srv->max_clients = NL_MQTT_SERVER_MAX_CLIENTS;
-    srv->running = 0;
+    __atomic_store_n(&srv->running, 0, __ATOMIC_RELAXED);
     srv->next_client_id = 1;
     srv->tls_enabled = 0;
     srv->tls_client_auth = 0;
@@ -3396,7 +3396,7 @@ void nl_mqtt_server_destroy(nl_mqtt_server_t* server) {
     if (server->save_thread_started) nl_mqtt_server_save_thread_stop(server);
 
     // Stop server if running
-    if (server->running) {
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_mqtt_server_stop(server);
     }
 
@@ -3487,7 +3487,7 @@ int nl_mqtt_server_start(nl_mqtt_server_t* server,
                           const nl_mqtt_server_config_t* config) {
     if (!server) return -1;
     NL_SRV_LOCK(server);
-    if (server->running) { NL_SRV_UNLOCK(server); return -8; }
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) { NL_SRV_UNLOCK(server); return -8; }
 
     // 会话落盘：先记录路径并获取进程间独占锁。
     // 提前获取可在“端口已被占用/文件被其他实例锁定”时立即失败，避免占用端口后才发现冲突。
@@ -3593,7 +3593,7 @@ int nl_mqtt_server_start(nl_mqtt_server_t* server,
     }
 
     server->last_save_ms = nl_now_ms();
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
 
     // Fire connect event for server start
     if (server->event_callback) {
@@ -3617,7 +3617,7 @@ int nl_mqtt_server_start(nl_mqtt_server_t* server,
 }
 
 int nl_mqtt_server_stop(nl_mqtt_server_t* server) {
-    if (!server || !server->running) return -9;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -9;
     /* 先停周期落盘线程并等其退出（它只做 trylock，不会与本线程持锁互等） */
     nl_mqtt_server_save_thread_stop(server);
     NL_SRV_LOCK(server);
@@ -3648,7 +3648,7 @@ int nl_mqtt_server_stop(nl_mqtt_server_t* server) {
     // 释放进程间独占锁，允许其他实例接管该落盘文件
     nl_mqtt_server_store_unlock(server);
 
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     NL_SRV_UNLOCK(server);
     return 0;
 }
@@ -3656,7 +3656,7 @@ int nl_mqtt_server_stop(nl_mqtt_server_t* server) {
 int nl_mqtt_server_is_running(const nl_mqtt_server_t* server) {
     if (!server) return 0;
     NL_SRV_LOCK(server);
-    int v = server->running ? 1 : 0;
+    int v = __atomic_load_n(&server->running, __ATOMIC_RELAXED) ? 1 : 0;
     NL_SRV_UNLOCK(server);
     return v;
 }
@@ -3704,7 +3704,7 @@ int nl_mqtt_server_handle_connection(nl_mqtt_server_t* server, fd_t sock) {
     NL_SRV_LOCK(server);
 
     int rc = 0;
-    if (!server->running) { rc = -9; goto done; }
+    if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) { rc = -9; goto done; }
     if (server->active_clients >= server->max_clients) { rc = -6; goto done; }   // 修复 A3：按在线数限流
 
     nl_mqtt_server_client_t* client = nl_mqtt_server_create_client(server, sock);
@@ -4507,7 +4507,7 @@ static void* nl_mqtt_save_thread_main(void* arg) {
         if (__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE)) break;
         if (__atomic_exchange_n(&srv->save_requested, 0, __ATOMIC_ACQ_REL)) {
             if (srv->api_mutex_inited && nl_mqtt_mutex_trylock(&srv->api_mutex) == 0) {
-                if (srv->running && !__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE))
+                if (__atomic_load_n(&srv->running, __ATOMIC_RELAXED) && !__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE))
                     (void)nl_mqtt_server_save_sessions(srv);
                 NL_MQTT_MUTEX_UNLOCK(&srv->api_mutex);
             } else {
@@ -4721,7 +4721,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
     } nl_mqtt_poll_ent_t;
 
     NL_SRV_LOCK(server);
-    if (!server->running) { NL_SRV_UNLOCK(server); return NL_MQTT_SERVER_ERR_NOT_RUNNING; }
+    if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) { NL_SRV_UNLOCK(server); return NL_MQTT_SERVER_ERR_NOT_RUNNING; }
 
     int listen_fd = (server->listen_sock >= 0) ? (int)server->listen_sock : -1;
     size_t en = 0;
@@ -4778,7 +4778,7 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
 
     /* ---- 等待结束回到锁内：状态可能已由其它线程改变 ---- */
     NL_SRV_LOCK(server);
-    if (!server->running) {
+    if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         NL_SRV_UNLOCK(server);
         if (ent_p != stack_ent) free(ent_p);
         return NL_MQTT_SERVER_ERR_NOT_RUNNING;
@@ -4912,13 +4912,13 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
 // 阻塞式事件循环：重复 poll 直到 nl_mqtt_server_stop() 将 running 置 0。
 int nl_mqtt_server_run(nl_mqtt_server_t* server) {
     if (!server) return -1;
-    if (!server->running) return NL_MQTT_SERVER_ERR_NOT_RUNNING;
+    if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_MQTT_SERVER_ERR_NOT_RUNNING;
 
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         int rc = nl_mqtt_server_poll(server, 100);
         if (rc < 0) {
             /* 被其它线程 stop() 时 poll 返回未运行错误：视为正常结束 */
-            if (!server->running) return 0;
+            if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return 0;
             return rc;
         }
     }

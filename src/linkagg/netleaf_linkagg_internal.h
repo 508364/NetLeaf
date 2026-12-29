@@ -113,7 +113,7 @@ struct nl_lagg_server {
     nl_lagg_backend_t* backends;
     int backend_count;
     int current_index;
-    volatile int running;
+    int running;
     nl_lagg_mutex_t mutex;         // 保护后端链表/数据池/健康状况
     nl_lagg_cond_t pool_cond;      // 数据入池时唤醒宿主拉取
     intptr_t listen_fd;            // accept 监听 fd

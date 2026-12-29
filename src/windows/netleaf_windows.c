@@ -96,7 +96,7 @@ struct nl_server {
     nl_udp_message_handler udp_handler;
     nl_udp_message_handler_v2 udp_handler_v2;
     void* user_data;
-    volatile long running;
+    long running;
     HANDLE thread_handle;
     int concurrency;
     // ---- TCP/HTTP/WEBSOCKET IOCP（取代旧 worker 池） ----
@@ -144,7 +144,7 @@ struct nl_buffer {
 
 struct nl_event_loop {
     HANDLE iocp_handle;
-    volatile long running;
+    long running;
     HANDLE thread_handle;
 };
 
@@ -261,7 +261,7 @@ static int nl_server_post_accept(nl_server_t* server) {
 // 锁内双检查保证同一时刻至多一个 outstanding AcceptEx（静态 g_server_accept_ctx
 // 不可双投），与 on_accept 的重投路径互斥。
 static void nl_server_repost_accept_locked(nl_server_t* server) {
-    if (server->running != 1 || server->accept_client != INVALID_SOCKET) return;
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) != 1 || server->accept_client != INVALID_SOCKET) return;
     server->accept_client = WSASocket(AF_INET, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (server->accept_client == INVALID_SOCKET) return;
     if (nl_server_post_accept(server) != 0) {
@@ -444,7 +444,7 @@ static void nl_server_on_recv(nl_server_t* server, int idx, int ok, DWORD bytes_
 
     // 重 post 或回收（持锁；扫描线程只会触碰 ACTIVE 槽位，PROCESSING 期间不会被干预）
     EnterCriticalSection(&server->conn_lock);
-    if (!close_conn && server->running == 1 && c->state == NL_CONN_PROCESSING &&
+    if (!close_conn && __atomic_load_n(&server->running, __ATOMIC_RELAXED) == 1 && c->state == NL_CONN_PROCESSING &&
         c->fd != INVALID_SOCKET) {
         c->last_active = GetTickCount64();
         if (nl_server_post_recv_locked(server, idx) == 0) {
@@ -464,7 +464,7 @@ static void nl_server_on_accept(nl_server_t* server) {
     server->accept_client = INVALID_SOCKET;
 
     if (new_client != INVALID_SOCKET) {
-        if (server->running != 1) {
+        if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) != 1) {
             closesocket(new_client);
         } else {
             int idx = -1;
@@ -547,7 +547,7 @@ static int nl_server_iocp_step(nl_server_t* server, DWORD timeout_ms, int do_idl
 // 额外完成消费线程（listener 为线程 0；running=0 后最多一个 200ms 超时即退出）
 static DWORD WINAPI nl_server_iocp_consumer(LPVOID lpParam) {
     nl_server_t* server = (nl_server_t*)lpParam;
-    while (server->running == 1) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED) == 1) {
         if (nl_server_iocp_step(server, 200, 0) != 0) break;
     }
     return 0;
@@ -590,7 +590,7 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
             }
         }
 
-        while (server->running == 1) {
+        while (__atomic_load_n(&server->running, __ATOMIC_RELAXED) == 1) {
             DWORD bytes_xfer = 0;
             ULONG_PTR completion_key = 0;
             OVERLAPPED* pov = NULL;
@@ -649,7 +649,7 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
 
                 // handler 仍在 → 立即重投（addrbuf/buf 归还内核；peer 已解到局部变量）
                 // handler 被动态清空 → 不重投，槽位耗尽后 GQCS 自然睡眠
-                if (server->running == 1 && (server->udp_handler || server->udp_handler_v2)) {
+                if (__atomic_load_n(&server->running, __ATOMIC_RELAXED) == 1 && (server->udp_handler || server->udp_handler_v2)) {
                     memset(&slot->ov, 0, sizeof(slot->ov));
                     slot->wb.buf = slot->buf;
                     slot->wb.len = BUFFER_SIZE;
@@ -716,7 +716,7 @@ static DWORD WINAPI listener_thread(LPVOID lpParam) {
         }
     }
 
-    while (server->running == 1) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED) == 1) {
         if (nl_server_iocp_step(server, 200, 1) != 0) {
             nl_log(NL_LOG_ERROR, "Windows: IOCP handle broken, listener exiting");
             break;
@@ -920,10 +920,10 @@ int nl_server_start(nl_server_t* server) {
         }
     }
 
-    InterlockedExchange(&server->running, 1);
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     server->thread_handle = nl_win_thread_create(listener_thread, server);
     if (!server->thread_handle) {
-        InterlockedExchange(&server->running, 0);
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         server_iocp_cleanup(server);
         nl_log(NL_LOG_ERROR, "Windows: failed to create listener thread");
         return NL_ERROR;
@@ -937,7 +937,7 @@ int nl_server_start(nl_server_t* server) {
 void nl_server_stop(nl_server_t* server) {
     if (!server) return;
     // running=0 后，listener/额外完成线程最多一个 GQCS 超时（200ms）即退出
-    InterlockedExchange(&server->running, 0);
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
 
     if (server->thread_handle) {
         WaitForSingleObject(server->thread_handle, INFINITE);
@@ -1519,7 +1519,7 @@ struct nl_file_server {
     int port;
     SOCKET sock;
     HANDLE thread;
-    volatile long running;
+    long running;
     int enable_easter_egg;
 };
 
@@ -1550,7 +1550,7 @@ struct nl_router {
 static DWORD WINAPI file_server_thread(LPVOID arg) {
     nl_file_server_t* server = (nl_file_server_t*)arg;
     
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         int client_len = sizeof(client_addr);
         
@@ -1669,7 +1669,7 @@ nl_file_server_t* nl_file_server_create(const char* directory, int port) {
     
     strncpy(server->index_file, "index.html", sizeof(server->index_file));
     server->port = port;
-    server->running = 0;
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     
     return server;
 }
@@ -1677,7 +1677,7 @@ nl_file_server_t* nl_file_server_create(const char* directory, int port) {
 void nl_file_server_destroy(nl_file_server_t* server) {
     if (!server) return;
     
-    if (server->running) {
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_file_server_stop(server);
     }
     
@@ -1686,7 +1686,7 @@ void nl_file_server_destroy(nl_file_server_t* server) {
 
 int nl_file_server_start(nl_file_server_t* server) {
     if (!server) return NL_EINVAL;
-    if (server->running) return NL_OK;
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_OK;
     
     if (init_winsock() != 0) return NL_ERROR;
     
@@ -1714,10 +1714,10 @@ int nl_file_server_start(nl_file_server_t* server) {
         return NL_ERROR;
     }
     
-    InterlockedExchange(&server->running, 1);
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     server->thread = nl_win_thread_create(file_server_thread, server);
     if (!server->thread) {
-        InterlockedExchange(&server->running, 0);
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         closesocket(server->sock);
         return NL_ERROR;
     }
@@ -1727,9 +1727,9 @@ int nl_file_server_start(nl_file_server_t* server) {
 }
 
 void nl_file_server_stop(nl_file_server_t* server) {
-    if (!server || !server->running) return;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
     
-    InterlockedExchange(&server->running, 0);
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
     
     if (server->thread) {
         WaitForSingleObject(server->thread, INFINITE);
@@ -1854,13 +1854,13 @@ typedef struct {
     int port;
     SOCKET sock;
     HANDLE thread;
-    volatile long running;
+    long running;
 } router_server_t;
 
 static DWORD WINAPI router_server_thread(LPVOID arg) {
     router_server_t* rs = (router_server_t*)arg;
     
-    while (rs->running) {
+    while (__atomic_load_n(&rs->running, __ATOMIC_RELAXED)) {
         struct sockaddr_in client_addr;
         int client_len = sizeof(client_addr);
         
@@ -1981,7 +1981,7 @@ int nl_router_serve(nl_router_t* router, int port) {
     if (!router) return NL_EINVAL;
     
     if (g_router_server) {
-        g_router_server->running = 0;
+        __atomic_store_n(&g_router_server->running, 0, __ATOMIC_RELAXED);
         if (g_router_server->thread) {
             WaitForSingleObject(g_router_server->thread, INFINITE);
             CloseHandle(g_router_server->thread);
@@ -2027,10 +2027,10 @@ int nl_router_serve(nl_router_t* router, int port) {
         return NL_ERROR;
     }
     
-    rs->running = 1;
+    __atomic_store_n(&rs->running, 1, __ATOMIC_RELAXED);
     rs->thread = nl_win_thread_create(router_server_thread, rs);
     if (!rs->thread) {
-        rs->running = 0;
+        __atomic_store_n(&rs->running, 0, __ATOMIC_RELAXED);
         closesocket(rs->sock);
         free(rs);
         return NL_ERROR;
@@ -2186,7 +2186,7 @@ struct nl_web_server {
     int af;                   // 监听地址族（AF_INET / AF_INET6 双栈）
     int listen_mode;          // -1 = 未设置（读环境变量）；NL_PX_LISTEN_* 见 nl_px_local.h
     HANDLE thread;
-    volatile long running;
+    long running;
     nl_web_route_t* routes;
     CRITICAL_SECTION mutex;
     /* 第95轮：宿主响应回调 + 响应头白名单（仅影响回调内容，不改发送） */
@@ -3143,7 +3143,7 @@ cleanup_fail:
 // 引擎停止时直接返回（幂等，可全量补投）；post 失败置空槽，由消费循环超时
 // 分支周期自愈补投 —— 否则 accept 永久停摆。
 static void pr_post_accept_slot(nl_web_server_t* s, SOCKET listen_sock, int k) {
-    if (!s->running || !s->pr_accept_ctxs || !s->pr_accept_addrs) return;
+    if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED) || !s->pr_accept_ctxs || !s->pr_accept_addrs) return;
     if (k < 0 || k >= PR_ACCEPT_PENDING) return;
     /* 第108轮（P0-3）：先查后建 —— 消费循环 200ms 超时分支每轮全量补投
      * 16 槽，原实现先 WSASocket 再发现槽已占用即建了又销毁：多线程下高频
@@ -3187,7 +3187,7 @@ static void pr_post_accept_slot(nl_web_server_t* s, SOCKET listen_sock, int k) {
 // 供完成事件与超时自愈分支调用；背压暂停时内部直接返回。第191轮起不再要求
 // 持 pr_loop_cs（内部自持 pr_accept_cs），可从锁外调用。
 static void pr_repost_accept_slots(nl_web_server_t* s, SOCKET listen_sock) {
-    if (!s->running) return;
+    if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) return;
     for (int k = 0; k < PR_ACCEPT_PENDING; k++)
         pr_post_accept_slot(s, listen_sock, k);
 }
@@ -5049,7 +5049,7 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
     int idle_ms = s->idle_timeout_ms;
     if (idle_ms <= 0) idle_ms = 30000;
     int64_t last_scan_ms = pr_pool_now_ms();
-    while (s->running) {
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
         DWORD bytes_trans;
         ULONG_PTR compkey;
         LPOVERLAPPED p_ov = NULL;
@@ -6327,14 +6327,14 @@ static DWORD WINAPI web_server_thread(LPVOID arg) {
 
     // 回退：worker 未启动（启动失败或 worker_count=0），accept 线程自己承担主 accept 循环
     // 第189轮：先 WSAPoll(200ms) 再 accept，避免空闲时阻塞 accept 卡死 stop（同 worker 池修复）
-    while (server->running) {
+    while (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         WSAPOLLFD pfd;
         pfd.fd = server->sock;
         pfd.events = POLLRDNORM;
         pfd.revents = 0;
         int prc = WSAPoll(&pfd, 1, 200);
         if (prc <= 0) {
-            if (!server->running) break;
+            if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
             Sleep(10);
             continue;
         }
@@ -6404,7 +6404,7 @@ void nl_web_destroy(nl_web_server_t* server) {
     }
     LeaveCriticalSection(&g_web_servers_mutex);
     
-    if (server->running) {
+    if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
         nl_web_stop(server);
     }
     
@@ -6467,7 +6467,7 @@ void nl_web_destroy(nl_web_server_t* server) {
 }
 
 int nl_web_start(nl_web_server_t* server) {
-    if (!server || server->running) return NL_EINVAL;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_EINVAL;
     
     if (init_winsock() != 0) return NL_ERROR;
     
@@ -6528,7 +6528,7 @@ int nl_web_start(nl_web_server_t* server) {
         }
     }
     
-    server->running = 1;
+    __atomic_store_n(&server->running, 1, __ATOMIC_RELAXED);
     // 数据驱动检测：是否存在反向代理路由。
 #ifdef NETLEAF_LEGACY_WORKER_POOL
     // 旧版阻塞 worker 池（可选模块）：仅代理路由走 IOCP 引擎，其余走 worker 池；
@@ -6542,7 +6542,7 @@ int nl_web_start(nl_web_server_t* server) {
     if (has_proxy) {
         server->thread = nl_win_thread_create(nl_web_proxy_engine_thread, server);
         if (!server->thread) {
-            server->running = 0;
+            __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
             closesocket(server->sock);
             return NL_ERROR;
         }
@@ -6560,7 +6560,7 @@ int nl_web_start(nl_web_server_t* server) {
         HANDLE* new_workers = (HANDLE*)realloc(server->workers,
                                                (size_t)64 * sizeof(HANDLE));
         if (!new_workers) {
-            server->running = 0;
+            __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
             closesocket(server->sock);
             return NL_ERROR;
         }
@@ -6572,7 +6572,7 @@ int nl_web_start(nl_web_server_t* server) {
     server->worker_count = target;
     server->thread = nl_win_thread_create(web_server_thread, server);
     if (!server->thread) {
-        server->running = 0;
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         closesocket(server->sock);
         return NL_ERROR;
     }
@@ -6584,7 +6584,7 @@ int nl_web_start(nl_web_server_t* server) {
     // （引擎内置 PR_ROLE_LOCAL，见 pr_iocp_handle_completion 的 CONTENT/FILE/REDIRECT 分支）。
     server->thread = nl_win_thread_create(nl_web_proxy_engine_thread, server);
     if (!server->thread) {
-        server->running = 0;
+        __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
         closesocket(server->sock);
         return NL_ERROR;
     }
@@ -6671,7 +6671,7 @@ static void cleanup_all_web_servers(void) {
         
         LeaveCriticalSection(&g_web_servers_mutex);
         
-        if (server->running) {
+        if (__atomic_load_n(&server->running, __ATOMIC_RELAXED)) {
             nl_web_stop(server);
         }
         
@@ -6710,14 +6710,14 @@ void nl_web_set_auto_cleanup(int enable) {
 }
 
 void nl_web_stop(nl_web_server_t* server) {
-    if (!server || !server->running) return;
+    if (!server || !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return;
 
 #ifdef NETLEAF_LEGACY_WORKER_POOL
     /* running 置 0 与 worker 扩容互斥（pool 模块 grow 锁）：
      * 保证扩容的 create/count++ 落在 join 读 count 之前，不漏 join */
     nl_worker_pool_mark_stopped(&server->running);
 #else
-    InterlockedExchange(&server->running, 0);
+    __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
 #endif
     
     // Close the socket first to unblock accept() in the thread
