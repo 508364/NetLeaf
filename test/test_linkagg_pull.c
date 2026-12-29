@@ -372,7 +372,12 @@ int main(void) {
                     failures++;
                 }
             }
-            if (sconn) nl_ipc_close(sconn);
+            if (sconn) {
+                if (nl_ipc_close_nowait(sconn) != 0) {
+                    printf("FAIL: ipc close_nowait\n");
+                    failures++;
+                }
+            }
             if (cconn) nl_ipc_close(cconn);
             if (cli) nl_ipc_destroy(cli);
         }

@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4m（2026-12-29）
+
+### 新增 nl_ipc_close_nowait 非阻塞关闭接口（Windows 跳过阻塞刷新）
+
+- `include/netleaf_ipc.h` 新增 `nl_ipc_close_nowait(conn)`：用于服务停止/错误清理等不需要等待对端读取的场景；Linux/macOS 与 `nl_ipc_close` 等价（socket shutdown+close 不阻塞），Windows 命名管道跳过 `FlushFileBuffers`（CancelIoEx + DisconnectNamedPipe + CloseHandle），避免对端不读时关闭卡住 stop；未读出的剩余数据可能被丢弃。
+- `src/linkagg/netleaf_linkagg_core.c` 的服务端连接清理路径（宿主连接线程退出、停止回收、池 accept 失败/停止清理）改用 `nl_ipc_close_nowait`；`nl_ipc_destroy` 仍保留原语义。
+- 验证：`test/test_linkagg_pull.c` 跨平台 IPC 回归调用 `nl_ipc_close_nowait` 通过；glibc、musl 全量 `ctest` 各 22 项通过（105.87s / 96.78s）。
+- 版本号：`3.1.2-12/29-4m`。
+
 ## v3.1.2-12/29-4l（2026-12-29）
 
 ### LinkAgg 宿主池响应发送限时化

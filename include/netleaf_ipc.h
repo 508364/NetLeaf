@@ -82,6 +82,11 @@ NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int
 NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms);
 NL_IPC_API int nl_ipc_close(void* conn);
 
+/* 立即关闭连接（不走阻塞式刷新；Windows 命名管道跳过 FlushFileBuffers，
+ * 未读出的剩余数据可能被丢弃；Linux/macOS 与 nl_ipc_close 等价）。
+ * 用于服务停止/错误清理等不需要等待对端读取的路径。 */
+NL_IPC_API int nl_ipc_close_nowait(void* conn);
+
 #ifdef __cplusplus
 }
 #endif

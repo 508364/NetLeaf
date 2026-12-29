@@ -1224,7 +1224,7 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_host_thread) {
     NL_LAGG_MUTEX_UNLOCK(&server->pool_mutex);
 
     if (!owned_by_stop) {
-        nl_ipc_close(node->conn);
+        nl_ipc_close_nowait(node->conn);
         node->conn = NULL;
         free(node);
     }
@@ -1242,7 +1242,7 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
             continue;
         }
         if (!__atomic_load_n(&server->running, __ATOMIC_RELAXED) || !conn) {
-            if (conn) nl_ipc_close(conn);
+            if (conn) nl_ipc_close_nowait(conn);
             break;
         }
 
@@ -1251,7 +1251,7 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
         if (!node || !ctx) {
             free(node);
             free(ctx);
-            nl_ipc_close(conn);
+            nl_ipc_close_nowait(conn);
             continue;
         }
         node->conn = conn;
@@ -1269,7 +1269,7 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
         NL_LAGG_MUTEX_UNLOCK(&server->pool_mutex);
 
         if (node->thread == NL_LAGG_THREAD_INVALID) {
-            nl_ipc_close(conn);
+            nl_ipc_close_nowait(conn);
             free(ctx);
             free(node);
         }
@@ -1409,7 +1409,7 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
         /* 全平台：宿主读线程 500ms 超时检查 running，直接 join 即可，
          * 不做阻塞 BYE 发送（对端不读时 send 可能阻塞在 stop 路径）。 */
         nl_lagg_thread_join(node->thread);
-        if (node->conn) nl_ipc_close(node->conn);
+        if (node->conn) nl_ipc_close_nowait(node->conn);
         free(node);
     }
 

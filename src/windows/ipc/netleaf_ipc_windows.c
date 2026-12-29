@@ -345,3 +345,18 @@ NL_IPC_API int nl_ipc_close(void* conn) {
     free(c);
     return 0;
 }
+
+NL_IPC_API int nl_ipc_close_nowait(void* conn) {
+    if (!conn) return -1;
+
+    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
+    if (c->pipe_handle != INVALID_HANDLE_VALUE) {
+        CancelIoEx(c->pipe_handle, NULL);
+        if (c->server_side) {
+            DisconnectNamedPipe(c->pipe_handle);
+        }
+        CloseHandle(c->pipe_handle);
+    }
+    free(c);
+    return 0;
+}

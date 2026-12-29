@@ -310,3 +310,7 @@ NL_IPC_API int nl_ipc_close(void* conn) {
     free(c);
     return 0;
 }
+
+NL_IPC_API int nl_ipc_close_nowait(void* conn) {
+    return nl_ipc_close(conn);
+}
