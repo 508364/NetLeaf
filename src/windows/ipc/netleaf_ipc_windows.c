@@ -28,8 +28,9 @@ NL_IPC_API void nl_ipc_destroy(nl_ipc_t* ipc) {
     if (!ipc) return;
 
     if (ipc->pipe_handle != INVALID_HANDLE_VALUE) {
+        /* 停止/销毁路径不能阻塞：跳过 FlushFileBuffers（对端不读时可能卡住），
+         * 与 nl_ipc_close_nowait 同策略，CancelIoEx 取消在途连接后断开并关闭。 */
         CancelIoEx(ipc->pipe_handle, NULL);
-        FlushFileBuffers(ipc->pipe_handle);
         DisconnectNamedPipe(ipc->pipe_handle);
         CloseHandle(ipc->pipe_handle);
     }

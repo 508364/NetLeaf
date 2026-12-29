@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-5h（2026-12-29）
+
+### Windows 命名管道 nl_ipc_destroy 去阻塞
+
+- `src/windows/ipc/netleaf_ipc_windows.c`：`nl_ipc_destroy` 跳过 `FlushFileBuffers`（改为 CancelIoEx + DisconnectNamedPipe + CloseHandle），与 `nl_ipc_close_nowait` 同策略；对端不读时销毁监听实例不再阻塞停止/回收路径。
+- 验证：MinGW `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过。
+- 版本号：`3.1.2-12/29-5h`。
+
 ## v3.1.2-12/29-5g（2026-12-29）
 
 ### LinkAgg 停止时中止等待宿主响应
