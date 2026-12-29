@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-5e | 2026-12-29 | Windows web engine HTTPS upstream TLS handshake eventized (`PR_WIN_PHASE_TLS_HS`: IOCP MSG_PEEK read probes and write-wait retries drive the non-blocking handshake, handoff to relay thread after completion, 502 on failure; fallback to blocking tunnel when nb contract unavailable); MinGW syntax check passed, glibc/musl full ctest 22/22 |
 | 3.1.2-12/29-5d | 2026-12-29 | macOS web engine HTTPS upstream TLS handshake eventized (`PRM_PHASE_TLS_HS`: non-blocking kqueue-driven handshake, handoff to relay thread after completion, 502 on failure; fallback to blocking tunnel when nb contract unavailable); clang syntax check passed, glibc/musl full ctest 22/22 |
 | 3.1.2-12/29-5c | 2026-12-29 | POSIX `nl_ipc_send_timeout` uses non-blocking sends with a total monotonic-clock deadline; large-payload timeout regression added to LinkAggPullTest |
 | 3.1.2-12/29-5b | 2026-12-29 | Added `nl_ipc_close_nowait` (Windows named pipes skip blocking `FlushFileBuffers`); LinkAgg server-side cleanup now uses non-blocking close |

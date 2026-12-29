@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-5e（2026-12-29）
+
+### Windows 引擎 HTTPS 上游 TLS 握手事件化
+
+- `src/windows/netleaf_windows.c`：新增 `PR_WIN_PHASE_TLS_HS` 阶段及 `pr_tls_nb` / `pr_tls_want` / `pr_tls_probe_active` 槽位数组与读探针 OVERLAPPED 上下文。HTTPS 上游建连后优先用 TLS 契约的 `conn_wrap_nb` / `conn_handshake` / `conn_alpn` 在 IOCP 引擎事件处理中非阻塞推进握手：上游可读就绪由每槽 1 字节 `WSARecv(MSG_PEEK)` 探针（`IOCP_EV_TLS_PROBE`）触发，探针不消费数据；握手等待写（`want=2`）时缩短 `GetQueuedCompletionStatus` 等待并重试。握手完成后按 ALPN 经 `pr_tls_hs_handoff` 建立隧道参数并移交 TLS 隧道线程中继（线程内不再阻塞握手）；失败/探针 EOF 回 502 并回收会话与槽位；无 nb 接口时回退原阻塞握手路径。`pr_free_slot` 与引擎销毁释放未完成握手会话，并清理完成事件迟到路径（`conn_id`/phase 校验）。
+- 验证：MinGW 对 `src/windows/netleaf_windows.c` `-fsyntax-only` 通过；本机无 Windows 实机，运行时行为待 Windows 验证；glibc/musl 全量 `ctest` 各 22 项通过。
+- 版本号：`3.1.2-12/29-5e`。
+
 ## v3.1.2-12/29-5d（2026-12-29）
 
 ### macOS 引擎 HTTPS 上游 TLS 握手事件化

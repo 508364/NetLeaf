@@ -2252,6 +2252,12 @@ struct nl_web_server {
     void*  pr_iocp_client_ctx;  // [cap] 客户端侧 OVERLAPPED 上下文（pr_iocp_ctx_t*）
     void*  pr_iocp_up_ctx;      // [cap] 上游侧 OVERLAPPED 上下文（pr_iocp_ctx_t*）
     void*  pr_iocp_cw_ctx;      // [cap] 客户端写侧 OVERLAPPED 上下文（补发上游→客户端余量）
+    void*  pr_iocp_tls_ctx;     // [cap] TLS 非阻塞握手读探针 OVERLAPPED 上下文
+    void** pr_tls_nb;           // [idx] -> 事件循环中未完成握手的 TLS 会话（PR_WIN_PHASE_TLS_HS）
+    uint8_t* pr_tls_want;       // [idx] -> 握手等待方向（0=无 1=读 2=写）
+    uint8_t* pr_tls_probe_active; // [idx] -> 1=MSG_PEEK 读探针在途
+    char*  pr_tls_probe_buf;    // [cap] 每槽 1 字节读探针缓冲（MSG_PEEK 不消费数据）
+    LONG   pr_tls_wr_pending;   // 处于 TLS_HS 且 want=2 的槽数（用于缩短 IOCP 等待）
     // P6/P7 配置字段（与 Linux 对齐；Windows IOCP 引擎暂不启用多实例，仅记字段不生效）
     int engine_threads_cfg;   // P6: 引擎实例数（0=默认 2 个 IOCP 消费线程，第109轮；
                               // 显式 nl_web_set_engine_threads(n) 按用户值）
@@ -2410,6 +2416,11 @@ static int  pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET 
 // HTTP/2（h2c）：把客户端连接移交给公共层桥接线程（成功返回 1）
 static int  pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
                                const char* init, int init_len, int is_upgrade);
+static int  pr_tls_begin(nl_web_server_t* s, int idx, SOCKET ufd,
+                         const char* host, const char* init, int init_len);
+static void pr_tls_hs_step(nl_web_server_t* s, int idx, SOCKET ufd);
+static void pr_tls_hs_fail(nl_web_server_t* s, int idx);
+static void pr_tls_retry_writes(nl_web_server_t* s);
 
 // ---------------------------------------------------------------------------
 // 数据驱动反向代理引擎（Windows select 版）
@@ -2445,6 +2456,7 @@ static int  pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
 #define IOCP_EV_CLIENT_WRITE  4  // WSASend 客户端写完成（补发上游→客户端余量）
 #define IOCP_EV_UPSTREAM_CONNECT 5  // ConnectEx 异步连接完成（不再阻塞引擎消费线程）
 #define IOCP_EV_CONNECT_TUNNEL_CONNECT 6  // CONNECT 隧道目标 ConnectEx 完成
+#define IOCP_EV_TLS_PROBE             7  // TLS 非阻塞握手读探针（MSG_PEEK）完成
 #define IOCP_LISTEN_KEY 0xFFFFFFFFUL  // listen socket completion key 哨兵
 #define IOCP_DNS_KEY    0xFFFFFFFEUL  // DNS 解析完成哨兵（job->ov 完成包）
 
@@ -2453,6 +2465,7 @@ static int  pr_h2_start_bridge(nl_web_server_t* s, int idx, SOCKET cfd,
 #define PR_WIN_PHASE_PROXY_CONNECTING   2
 #define PR_WIN_PHASE_CONNECT_RESOLVING  3
 #define PR_WIN_PHASE_CONNECT_CONNECTING 4
+#define PR_WIN_PHASE_TLS_HS             5  // HTTPS 上游 TLS 握手在 IOCP 引擎内推进
 
 // DNS 解析任务：首成员 OVERLAPPED 供 PostQueuedCompletionStatus 回投
 typedef struct pr_dns_job {
@@ -2526,9 +2539,34 @@ static void pr_acc_flush(nl_web_server_t* s, int idx) {
     free(line);
 }
 
+/* 释放未完成握手的 TLS 会话（契约缺失时安全跳过） */
+static void pr_tls_conn_free(void* conn) {
+    if (!conn) return;
+    nl_px_tls_api api;
+    if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(conn);
+}
+
+/* 记录/清除握手等待方向，并维护 want=2 槽计数（调用方持 pr_loop_cs，
+ * 计数用原子访问以便完成循环在锁外读取决定 GQCS 等待时长）。 */
+static void pr_tls_set_want(nl_web_server_t* s, int idx, int want) {
+    if (!s || !s->pr_tls_want || idx < 0 || idx >= s->pr_cap) return;
+    uint8_t old = s->pr_tls_want[idx];
+    if (old == 2 && want != 2)
+        __atomic_sub_fetch(&s->pr_tls_wr_pending, 1, __ATOMIC_RELAXED);
+    else if (old != 2 && want == 2)
+        __atomic_add_fetch(&s->pr_tls_wr_pending, 1, __ATOMIC_RELAXED);
+    s->pr_tls_want[idx] = (uint8_t)want;
+}
+
 static void pr_free_slot(nl_web_server_t* s, int idx) {
     if (idx < 0 || idx >= s->pr_cap) return;
     pr_acc_flush(s, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
+    if (s->pr_tls_nb && s->pr_tls_nb[idx]) {
+        pr_tls_conn_free(s->pr_tls_nb[idx]);
+        s->pr_tls_nb[idx] = NULL;
+    }
+    pr_tls_set_want(s, idx, 0);
+    if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
      * PR_ST_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
      * 必须在清 pr_route_idx/pr_state 之前执行（回调要按 ridx 反查路由）。 */
@@ -2887,6 +2925,12 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_accept_addrs = NULL;
     s->pr_pending_client = INVALID_SOCKET;
     s->pr_accept_paused = 0;
+    s->pr_tls_nb = NULL;
+    s->pr_tls_want = NULL;
+    s->pr_tls_probe_active = NULL;
+    s->pr_tls_probe_buf = NULL;
+    s->pr_iocp_tls_ctx = NULL;
+    s->pr_tls_wr_pending = 0;
     s->pr_fd_client   = (SOCKET*)calloc((size_t)cap, sizeof(SOCKET));
     s->pr_fd_upstream = (SOCKET*)calloc((size_t)cap, sizeof(SOCKET));
     s->pr_route_idx   = (int*)calloc((size_t)cap, sizeof(int));
@@ -2910,6 +2954,10 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_req_drain      = (int64_t*)calloc((size_t)cap, sizeof(int64_t));   // 第204轮
     s->pr_seen           = (uint8_t*)calloc((size_t)cap, 1);   // 日志：完整请求已见标记
     s->pr_phase          = (uint8_t*)calloc((size_t)cap, 1);   // 异步解析/建连阶段
+    s->pr_tls_nb         = (void**)calloc((size_t)cap, sizeof(void*));
+    s->pr_tls_want       = (uint8_t*)calloc((size_t)cap, 1);
+    s->pr_tls_probe_active = (uint8_t*)calloc((size_t)cap, 1);
+    s->pr_tls_probe_buf  = (char*)calloc((size_t)cap, 1);
     for (int i = 0; i < cap; i++) {
         s->pr_fd_client[i]   = INVALID_SOCKET;
         s->pr_fd_upstream[i] = 0;
@@ -2927,7 +2975,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         !s->pr_up || !s->pr_up_key ||
         !s->pr_up_pend || !s->pr_up_pend_len || !s->pr_up_req_len ||
         !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain || !s->pr_seen ||
-        !s->pr_phase) {
+        !s->pr_phase || !s->pr_tls_nb || !s->pr_tls_want ||
+        !s->pr_tls_probe_active || !s->pr_tls_probe_buf) {
         goto cleanup_fail;
     }
     // 初始化上游 keep-alive 连接池（公共层实现；全局空闲 256，单 key 8，空闲 30s 回收）
@@ -2961,7 +3010,9 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_iocp_client_ctx = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     s->pr_iocp_up_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     s->pr_iocp_cw_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
-    if (!s->pr_iocp_client_ctx || !s->pr_iocp_up_ctx || !s->pr_iocp_cw_ctx) {
+    s->pr_iocp_tls_ctx    = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
+    if (!s->pr_iocp_client_ctx || !s->pr_iocp_up_ctx || !s->pr_iocp_cw_ctx ||
+        !s->pr_iocp_tls_ctx) {
         nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_OVALLOC_FAIL,
                          "IOCP: OVERLAPPED ctx calloc failed");
         goto cleanup_fail;
@@ -3056,7 +3107,14 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         if (s->pr_hbuf_out[i]) free(s->pr_hbuf_out[i]);
         if (s->pr_up_key && s->pr_up_key[i]) free(s->pr_up_key[i]);
         if (s->pr_up_pend && s->pr_up_pend[i]) free(s->pr_up_pend[i]);
+        if (s->pr_tls_nb && s->pr_tls_nb[i]) {
+            pr_tls_conn_free(s->pr_tls_nb[i]);
+            s->pr_tls_nb[i] = NULL;
+        }
+        if (s->pr_tls_want) s->pr_tls_want[i] = 0;
+        if (s->pr_tls_probe_active) s->pr_tls_probe_active[i] = 0;
     }
+    __atomic_store_n(&s->pr_tls_wr_pending, 0, __ATOMIC_RELAXED);
 
 cleanup_fail:
     // 停止 DNS 解析线程并释放全部任务（消费线程已 join，不会再取完成包；
@@ -3105,6 +3163,11 @@ cleanup_fail:
     free(s->pr_iocp_client_ctx); s->pr_iocp_client_ctx = NULL;
     free(s->pr_iocp_up_ctx);     s->pr_iocp_up_ctx     = NULL;
     free(s->pr_iocp_cw_ctx);     s->pr_iocp_cw_ctx     = NULL;
+    free(s->pr_iocp_tls_ctx);    s->pr_iocp_tls_ctx    = NULL;
+    free(s->pr_tls_nb);          s->pr_tls_nb          = NULL;
+    free(s->pr_tls_want);        s->pr_tls_want        = NULL;
+    free(s->pr_tls_probe_active); s->pr_tls_probe_active = NULL;
+    free(s->pr_tls_probe_buf);   s->pr_tls_probe_buf   = NULL;
     free(s->pr_fd_client);   s->pr_fd_client   = NULL;
     free(s->pr_fd_upstream); s->pr_fd_upstream = NULL;
     free(s->pr_route_idx);   s->pr_route_idx   = NULL;
@@ -3918,6 +3981,21 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
         SOCKET cfd = s->pr_fd_client[idx];
         if (cfd == INVALID_SOCKET) return;
 
+        /* TLS 非阻塞握手读探针完成（MSG_PEEK 不消费数据）：
+         * 触发一次握手推进；EOF/错误直接 502 回收。 */
+        if (ctx->ev == IOCP_EV_TLS_PROBE) {
+            if (s->pr_phase && s->pr_phase[idx] == PR_WIN_PHASE_TLS_HS &&
+                s->pr_tls_probe_active && s->pr_tls_probe_active[idx]) {
+                s->pr_tls_probe_active[idx] = 0;
+                if (!completion_ok || bytes_trans == 0) {
+                    pr_tls_hs_fail(s, idx);
+                } else {
+                    pr_tls_hs_step(s, idx, s->pr_fd_upstream[idx]);
+                }
+            }
+            return;
+        }
+
         if (ctx->ev == IOCP_EV_UPSTREAM_CONNECT) {
             // ---- ConnectEx 异步上游连接完成（不阻塞引擎消费线程）----
             SOCKET ufd = s->pr_fd_upstream[idx];
@@ -3951,6 +4029,9 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
                 char up_host[512];
                 int up_port = 0;
                 nl_proxy_resolve_upstream(r, up_host, sizeof(up_host), &up_port);
+                if (pr_tls_begin(s, idx, ufd, up_host,
+                                 s->pr_hbuf_out[idx], req_len))
+                    return;
                 (void)pr_tls_start_tunnel(s, idx, cfd, ufd, up_host,
                                           s->pr_hbuf_out[idx], req_len);
                 return;
@@ -4737,8 +4818,10 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                         build_n += (int)body_len;
                     }
                 }
-                // HTTPS 上游（同步 connect 回退路径）：同样交给 TLS 隧道线程
+                // HTTPS 上游：优先事件循环非阻塞握手，完成后再移交 TLS 隧道线程
                 if (r->protocol == NL_PROXY_HTTPS) {
+                    if (pr_tls_begin(s, idx, ufd_new, up_host, ubuf, build_n))
+                        return;   /* init 数据保留在槽位，handoff 时读取 */
                     (void)pr_tls_start_tunnel(s, idx, cfd, ufd_new, up_host,
                                               ubuf, build_n > 0 ? build_n : 0);
                     *hlen = 0;
@@ -5053,7 +5136,12 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
         DWORD bytes_trans;
         ULONG_PTR compkey;
         LPOVERLAPPED p_ov = NULL;
-        BOOL ok = GetQueuedCompletionStatus(s->iocp, &bytes_trans, &compkey, &p_ov, 200);
+        /* 有 TLS 握手在等可写（want=2）时缩短等待，最快 20ms 重试一次；
+         * 其余时间保持 200ms 空闲退避。 */
+        DWORD wait_ms = 200;
+        if (__atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0)
+            wait_ms = 20;
+        BOOL ok = GetQueuedCompletionStatus(s->iocp, &bytes_trans, &compkey, &p_ov, wait_ms);
         DWORD gle = GetLastError();
         if (!ok && gle == WAIT_TIMEOUT) {
             // 空闲退避：持锁回收空闲超时池连接 + P7 空闲连接扫描（每 ~500ms 一轮）
@@ -5096,6 +5184,8 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                     LeaveCriticalSection(&s->pr_accept_cs);
                 }
             }
+            /* TLS 握手 want=2 重试：每轮超时都推进一次（wait_ms 已按需缩短）。 */
+            pr_tls_retry_writes(s);
             nl_px_pool_reap(s->up_pool, pr_pool_now_ms());
             {
                 int64_t now_ms = pr_pool_now_ms();
@@ -5403,8 +5493,13 @@ static void pr_dns_handle_done(nl_web_server_t* s, LPOVERLAPPED ov) {
 /* ============================================================
  * HTTPS 上游：整条连接移交 TLS 隧道线程。
  *
- * 握手 + 双向收发全部在线程内完成（不占用 IOCP 消费线程），收发一律走
- * https 扩展的会话对象；契约不满足或握手失败时明确回 502，绝不降级明文。
+ * 握手优先在 IOCP 引擎中非阻塞推进（PR_WIN_PHASE_TLS_HS）：
+ *   - conn_wrap_nb() 创建非阻塞会话；
+ *   - 上游可读就绪用每槽 1 字节 WSARecv(MSG_PEEK) 读探针
+ *     （IOCP_EV_TLS_PROBE）触发一次 conn_handshake()；探针不消费数据；
+ *   - 握手返回 want=2（写）时由 IOCP 等待缩短 + 引擎超时扫描重试；
+ *   - 完成后按 ALPN 经 handoff 移交隧道线程中继（线程内不再阻塞握手）。
+ * 扩展不支持 nb 接口时回退原线程内阻塞握手路径。
  * ============================================================ */
 typedef struct pr_tls_tunnel_arg {
     nl_web_server_t* s;
@@ -5415,6 +5510,8 @@ typedef struct pr_tls_tunnel_arg {
     int    init_len;
     char*  init;
     char   host[512];
+    void*  tls_conn;   /* 非空：引擎事件循环已完成握手，所有权转交线程 */
+    int    is_h2;      /* 握手完成时按 ALPN 判定的 h2 */
 } pr_tls_tunnel_arg_t;
 
 static DWORD WINAPI pr_tls_tunnel_thread(LPVOID param) {
@@ -5427,24 +5524,29 @@ static DWORD WINAPI pr_tls_tunnel_thread(LPVOID param) {
     char* init = a->init;
     char host[512];
     snprintf(host, sizeof(host), "%s", a->host);
+    void* tls_conn = a->tls_conn;
+    int is_h2 = a->is_h2;
     free(a);
 
     nl_px_tls_api api;
-    void* tls_conn = NULL;
     const char* alpn = NULL;
-    if (nl_px_tls_contract_get(&api) && api.conn_wrap && api.conn_read &&
-        api.conn_write && api.conn_free) {
-        tls_conn = api.conn_wrap((int)ufd, host, &alpn);
-    }
+    int have_api = (nl_px_tls_contract_get(&api) && api.conn_read &&
+                    api.conn_write && api.conn_free) ? 1 : 0;
     if (!tls_conn) {
+        if (have_api && api.conn_wrap)
+            tls_conn = api.conn_wrap((int)ufd, host, &alpn);
+        if (tls_conn && alpn && strcmp(alpn, "h2") == 0) is_h2 = 1;
+    }
+    if (!tls_conn || !have_api) {
         nl_log(NL_LOG_ERROR,
                     "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)", host);
         static const char err502[] =
             "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         (void)send(cfd, err502, (int)(sizeof(err502) - 1), 0);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         closesocket(cfd);
         closesocket(ufd);
-    } else if (alpn && strcmp(alpn, "h2") == 0) {
+    } else if (is_h2) {
         /* 上游协商出 h2：改用 H2 帧交换（函数内部负责关闭双方 fd 与释放 TLS 会话） */
         (void)nl_px_h2_upstream_run((intptr_t)cfd, (intptr_t)ufd, tls_conn, &api,
                                     init, init_len, 60000);
@@ -5463,7 +5565,6 @@ static DWORD WINAPI pr_tls_tunnel_thread(LPVOID param) {
     return 0;
 }
 
-/* 移交失败（契约缺失/线程创建失败）统一回 502 并回收槽位；返回 0。 */
 /* 隧道线程并发上限（可选保护；未设置/<=0 表示不限）：设置
  * NETLEAF_ENGINE_TLS_THREADS 后，TLS/H2C 隧道线程数达到上限时新请求立即 503。
  * 计数与迁移共用 s->pr_tls_threads，以 InterlockedCompareExchange 预留名额。 */
@@ -5482,12 +5583,16 @@ static int pr_tunnel_thread_try_acquire(nl_web_server_t* s) {
     }
 }
 
-static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
-                               const char* host, const char* init, int init_len) {
+/* 把已建立（或已完成非阻塞握手）的上游连接移交隧道线程。
+ * 成功返回 1；失败发送错误响应并回收槽位、释放 tls_conn，返回 0。 */
+static int pr_tls_start_tunnel_ex(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
+                                  const char* host, const char* init, int init_len,
+                                  void* tls_conn, int is_h2) {
     int bad_slot = (!s || idx < 0 || idx >= s->pr_cap) ? 1 : 0;
     if (bad_slot || !init || init_len <= 0) {
         static const char err502[] =
             "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         if (cfd != INVALID_SOCKET) { (void)send(cfd, err502, (int)(sizeof(err502) - 1), 0); closesocket(cfd); }
         if (ufd != INVALID_SOCKET) closesocket(ufd);
         if (!bad_slot) {
@@ -5506,6 +5611,7 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
     if (!a) {
         static const char err502[] =
             "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         (void)send(cfd, err502, (int)(sizeof(err502) - 1), 0);
         closesocket(cfd);
         closesocket(ufd);
@@ -5522,11 +5628,16 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
     a->cfd = cfd;
     a->ufd = ufd;
     a->conn_id = s->pr_conn_id[idx];
+    a->tls_conn = tls_conn;
+    a->is_h2 = is_h2;
     snprintf(a->host, sizeof(a->host), "%s", host ? host : "");
 
     /* fd 所有权交给线程；槽位仍记录 fd 以便拆卸时 shutdown 唤醒，但标记
      * PR_ST_TLS 后引擎不会对它投递/关闭任何 I/O（fd 由隧道线程最终关闭）。 */
     s->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
+    if (s->pr_tls_nb) s->pr_tls_nb[idx] = NULL;
+    pr_tls_set_want(s, idx, 0);
+    if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
 
     if (!pr_tunnel_thread_try_acquire(s)) {
         static const char err503[] =
@@ -5534,6 +5645,7 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
         (void)send(cfd, err503, (int)(sizeof(err503) - 1), 0);
         closesocket(cfd);
         closesocket(ufd);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         free(a->init);
         free(a);
         pr_free_slot(s, idx);
@@ -5544,6 +5656,7 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
         InterlockedDecrement(&s->pr_tls_threads);
         free(a->init);
         free(a);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         static const char err502[] =
             "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         (void)send(cfd, err502, (int)(sizeof(err502) - 1), 0);
@@ -5553,6 +5666,154 @@ static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
         return 0;
     }
     CloseHandle(th);
+    if (s->pr_phase) s->pr_phase[idx] = 0;
+    if (s->pr_hdr_len) s->pr_hdr_len[idx] = 0;
+    return 1;
+}
+
+static int pr_tls_start_tunnel(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
+                               const char* host, const char* init, int init_len) {
+    return pr_tls_start_tunnel_ex(s, idx, cfd, ufd, host, init, init_len, NULL, 0);
+}
+
+/* 握手失败/上游 EOF：释放会话、关闭双端、回 502 并回收槽位。 */
+static void pr_tls_hs_fail(nl_web_server_t* s, int idx) {
+    if (!s || idx < 0 || idx >= s->pr_cap) return;
+    if (s->pr_tls_nb && s->pr_tls_nb[idx]) {
+        pr_tls_conn_free(s->pr_tls_nb[idx]);
+        s->pr_tls_nb[idx] = NULL;
+    }
+    pr_tls_set_want(s, idx, 0);
+    if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
+    SOCKET cfd = s->pr_fd_client[idx];
+    SOCKET ufd = s->pr_fd_upstream[idx];
+    if (ufd > 0 && ufd != INVALID_SOCKET) closesocket(ufd);
+    s->pr_fd_upstream[idx] = 0;
+    if (cfd != INVALID_SOCKET) {
+        send_http_error(cfd, 502, "Bad Gateway");
+        closesocket(cfd);
+        s->pr_fd_client[idx] = INVALID_SOCKET;
+    }
+    pr_free_slot(s, idx);
+}
+
+/* 握手完成：建立隧道参数并按 ALPN 移交隧道线程；返回 1 已接管。 */
+static int pr_tls_hs_handoff(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET ufd,
+                             int is_h2, void* tls_conn) {
+    if (!s || idx < 0 || idx >= s->pr_cap || !tls_conn) {
+        pr_tls_conn_free(tls_conn);
+        return 0;
+    }
+    if (s->pr_tls_nb) s->pr_tls_nb[idx] = NULL;
+    int init_len = s->pr_hdr_len ? s->pr_hdr_len[idx] : 0;
+    const char* init = s->pr_hbuf_out ? s->pr_hbuf_out[idx] : NULL;
+    (void)pr_tls_start_tunnel_ex(s, idx, cfd, ufd, "", init, init_len, tls_conn, is_h2);
+    return 1;
+}
+
+/* 投递一次 MSG_PEEK 读探针（不消费数据）；已在途或接口不可用则跳过。 */
+static void pr_tls_probe_start(nl_web_server_t* s, int idx, SOCKET ufd) {
+    if (!s || idx < 0 || idx >= s->pr_cap || !s->pr_tls_probe_active ||
+        !s->pr_iocp_tls_ctx || !s->pr_tls_probe_buf)
+        return;
+    if (s->pr_tls_probe_active[idx]) return;
+    if (ufd == 0 || ufd == INVALID_SOCKET) return;
+    pr_iocp_ctx_t* pctx = &((pr_iocp_ctx_t*)s->pr_iocp_tls_ctx)[idx];
+    memset(pctx, 0, sizeof(*pctx));
+    pctx->idx = idx;
+    pctx->conn_id = s->pr_conn_id ? s->pr_conn_id[idx] : 0;
+    pctx->ev = IOCP_EV_TLS_PROBE;
+    pctx->sock = ufd;
+    pctx->buf = &s->pr_tls_probe_buf[idx];
+    pctx->buflen = 1;
+    WSABUF wb;
+    wb.buf = pctx->buf;
+    wb.len = 1;
+    DWORD flags = MSG_PEEK, got = 0;
+    s->pr_tls_probe_active[idx] = 1;
+    int rc = WSARecv(ufd, &wb, 1, &got, &flags, (LPOVERLAPPED)pctx, NULL);
+    if (rc == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSA_IO_PENDING) {
+            s->pr_tls_probe_active[idx] = 0;
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS handshake read probe failed (slot %d, err=%d)", idx, err);
+            pr_tls_hs_fail(s, idx);
+        }
+    }
+}
+
+/* 推进一轮非阻塞握手：完成 -> handoff；want -> 记录并挂读探针；错误 -> 502。 */
+static void pr_tls_hs_step(nl_web_server_t* s, int idx, SOCKET ufd) {
+    if (!s || idx < 0 || idx >= s->pr_cap) return;
+    nl_px_tls_api api;
+    void* conn = s->pr_tls_nb ? s->pr_tls_nb[idx] : NULL;
+    if (!conn) return;
+    if (!nl_px_tls_contract_get(&api) || !api.conn_handshake || !api.conn_free) {
+        nl_log(NL_LOG_ERROR,
+               "proxy: TLS non-blocking handshake unavailable at runtime (slot %d)", idx);
+        pr_tls_hs_fail(s, idx);
+        return;
+    }
+    int want = 0;
+    int r = api.conn_handshake(conn, (int)ufd, &want);
+    if (r == 1) {
+        const char* alpn = api.conn_alpn ? api.conn_alpn(conn) : NULL;
+        int is_h2 = (alpn && strcmp(alpn, "h2") == 0) ? 1 : 0;
+        s->pr_tls_nb[idx] = NULL;   /* 所有权转交 handoff */
+        pr_tls_set_want(s, idx, 0);
+        (void)pr_tls_hs_handoff(s, idx, s->pr_fd_client[idx], ufd, is_h2, conn);
+        return;
+    }
+    if (r == 0) {
+        pr_tls_set_want(s, idx, want);
+        if (want == 1)
+            pr_tls_probe_start(s, idx, ufd);
+        return;
+    }
+    nl_log(NL_LOG_WARN,
+           "proxy: TLS handshake failed in event loop (slot %d, ufd=%llu)", idx,
+           (unsigned long long)ufd);
+    pr_tls_hs_fail(s, idx);
+}
+
+/* 引擎超时扫描调用：重试处于 want=2（写等待）的 TLS 握手槽位。
+ * 调用方持 pr_loop_cs。 */
+static void pr_tls_retry_writes(nl_web_server_t* s) {
+    if (!s || !s->pr_phase || !s->pr_tls_want || !s->pr_tls_nb) return;
+    if (__atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) <= 0) return;
+    for (int si = 0; si < s->pr_cap; si++) {
+        if (!(s->pr_state[si] & PR_ST_ACTIVE)) continue;
+        if (s->pr_state[si] & PR_ST_TLS) continue;
+        if (s->pr_phase[si] != PR_WIN_PHASE_TLS_HS) continue;
+        if (s->pr_tls_want[si] != 2) continue;
+        if (!s->pr_tls_nb[si]) continue;
+        pr_tls_hs_step(s, si, s->pr_fd_upstream[si]);
+    }
+}
+
+/* 尝试在 IOCP 引擎中非阻塞推进 HTTPS 上游 TLS 握手。
+ * 返回 1 已进入 PR_WIN_PHASE_TLS_HS（成功或已失败回收）；0 回退旧阻塞路径。 */
+static int pr_tls_begin(nl_web_server_t* s, int idx, SOCKET ufd,
+                        const char* host, const char* init, int init_len) {
+    if (!s || idx < 0 || idx >= s->pr_cap || !init || init_len <= 0) return 0;
+    if (!s->pr_tls_nb || s->pr_tls_nb[idx]) return 0;
+    if (ufd == 0 || ufd == INVALID_SOCKET) return 0;
+    nl_px_tls_api api;
+    if (!nl_px_tls_contract_get(&api) ||
+        !api.conn_wrap_nb || !api.conn_handshake || !api.conn_alpn || !api.conn_free)
+        return 0;
+    void* nb = api.conn_wrap_nb((int)ufd, host, NULL);
+    if (!nb) return 0;
+
+    s->pr_tls_nb[idx] = nb;
+    s->pr_hdr_len[idx] = init_len;
+    pr_tls_set_want(s, idx, 0);
+    if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
+    s->pr_state[idx] = PR_ST_ACTIVE;
+    s->pr_phase[idx] = PR_WIN_PHASE_TLS_HS;
+    if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
+    pr_tls_hs_step(s, idx, ufd);
     return 1;
 }
 
