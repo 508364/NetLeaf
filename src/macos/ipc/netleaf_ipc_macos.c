@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <time.h>
 
 // macOS IPC uses TCP loopback (127.0.0.1) instead of Unix domain sockets
 // endpoint format: "127.0.0.1:PORT" or just "PORT"
@@ -244,22 +245,35 @@ static int write_all(int fd, const void* data, size_t len) {
     return (int)sent;
 }
 
+static long long nl_ipc_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
 NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms) {
     if (!conn || !data || len == 0) return -1;
     nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
     size_t sent = 0;
+    long long deadline = 0;
+    if (timeout_ms >= 0) deadline = nl_ipc_now_ms() + (long long)timeout_ms;
     while (sent < len) {
-        if (timeout_ms >= 0) {
-            int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_WRITE, timeout_ms);
-            if (r <= 0) return -1;
-        }
-        ssize_t n = send(c->sock_fd, (const char*)data + sent, len - sent, 0);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-            return -1;
+        int flags = (timeout_ms >= 0) ? MSG_DONTWAIT : 0;
+        ssize_t n = send(c->sock_fd, (const char*)data + sent, len - sent, flags);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
         }
         if (n == 0) return -1;
-        sent += (size_t)n;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        if (timeout_ms < 0) continue;
+        /* 限时路径：MSG_DONTWAIT 发送不会阻塞，按总预算等待可写 */
+        long long now = nl_ipc_now_ms();
+        if (now >= deadline) return -1;
+        int remaining = (int)(deadline - now);
+        int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_WRITE, remaining);
+        if (r <= 0) return -1;
     }
     return 0;
 }

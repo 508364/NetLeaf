@@ -64,6 +64,16 @@ static void test_sleep_ms(int ms) {
 #endif
 }
 
+static double test_now_ms(void) {
+#ifdef _WIN32
+    return (double)GetTickCount64();
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+#endif
+}
+
 /* 临时设置/清除连接上限环境变量（传 NULL 清除） */
 static void set_max_conns_env(const char* v) {
 #ifdef _WIN32
@@ -370,6 +380,25 @@ int main(void) {
                     memcmp(rbuf, msg, rlen) != 0) {
                     printf("FAIL: ipc recv_timeout data\n");
                     failures++;
+                }
+
+                /* 对端不读大块数据：限时发送必须按超时返回，不能阻塞 */
+                size_t big_len = 4u * 1024u * 1024u;
+                char* big = (char*)malloc(big_len);
+                if (!big) {
+                    printf("FAIL: ipc send_timeout big alloc\n");
+                    failures++;
+                } else {
+                    memset(big, 'x', big_len);
+                    double bt0 = test_now_ms();
+                    int bsrc = nl_ipc_send_timeout(cconn, big, big_len, 200);
+                    double bdt = test_now_ms() - bt0;
+                    if (bsrc == 0 || bdt > 2000.0) {
+                        printf("FAIL: ipc send_timeout big should timeout in time (rc=%d %.1fms)\n",
+                               bsrc, bdt);
+                        failures++;
+                    }
+                    free(big);
                 }
             }
             if (sconn) {

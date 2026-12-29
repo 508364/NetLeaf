@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4n（2026-12-29）
+
+### POSIX IPC 限时发送总超时预算与非阻塞发送
+
+- `src/linux/ipc/netleaf_ipc_linux.c`、`src/macos/ipc/netleaf_ipc_macos.c`：`nl_ipc_send_timeout` 在 timeout_ms >= 0 时改为 `send(..., MSG_DONTWAIT)`，用 `CLOCK_MONOTONIC` 计算总截止时间，`EAGAIN/EWOULDBLOCK` 时按剩余预算用 `nl_px_wait_fd` 等待可写；大块数据在限时路径上不会因阻塞 `send` 超出超时预算。timeout_ms < 0 保持原阻塞发送语义。
+- `test/test_linkagg_pull.c` 跨平台 IPC 回归新增“对端不读 4MB 时 `nl_ipc_send_timeout(...,200)` 必须失败且在 2s 内返回”的断言。
+- 验证：glibc 构建与 `LinkAggPullTest` 通过；glibc 全量 `ctest` 22/22 通过（97.24s）；musl 全量 `ctest` 22/22 通过（96.93s）。
+- 版本号：`3.1.2-12/29-4n`。
+
 ## v3.1.2-12/29-4m（2026-12-29）
 
 ### 新增 nl_ipc_close_nowait 非阻塞关闭接口（Windows 跳过阻塞刷新）
