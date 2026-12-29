@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-5f（2026-12-29）
+
+### LinkAgg 前端连接非阻塞空闲超时 I/O
+
+- `src/linkagg/netleaf_linkagg_core.c`：连接线程入口将客户端 socket 切非阻塞；请求读取、状态/响应发送与 HTTP 后端转发改用 `nl_px_wait_fd` 空闲超时预算（接收 3s、后端 5s，每有进展刷新截止时间）；`nl_lagg_connect_to` 返回非阻塞后端 socket；`on_connect` 回调期间保持原阻塞+超时语义；新增 `nl_lagg_send_all_timeout` 并移除阻塞 `nl_lagg_send_all` 与不再使用的 sleep 辅助。
+- 验证：`LinkAggPullTest` 通过；MinGW `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过。
+- 版本号：`3.1.2-12/29-5f`。
+
 ## v3.1.2-12/29-5e（2026-12-29）
 
 ### Windows 引擎 HTTPS 上游 TLS 握手事件化

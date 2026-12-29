@@ -110,17 +110,6 @@ static long long nl_lagg_now_ms(void) {
 #endif
 }
 
-static void nl_lagg_sleep_ms(int ms) {
-#ifdef _WIN32
-    Sleep((DWORD)ms);
-#else
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
-#endif
-}
-
 // 条件变量等待：最多 timeout_ms（WIN 返回 0 成功，POSIX 0 成功）
 static int nl_lagg_cond_timedwait(nl_lagg_cond_t* c, nl_lagg_mutex_t* m, int timeout_ms) {
 #ifdef _WIN32
@@ -166,6 +155,7 @@ static void nl_lagg_set_nonblocking(nl_lagg_sock_t s, int enable) {
 #endif
 }
 
+
 static void nl_lagg_set_timeouts(nl_lagg_sock_t s, int recv_ms, int send_ms) {
 #ifdef _WIN32
     DWORD v = (DWORD)(recv_ms > 0 ? recv_ms : 0);
@@ -187,13 +177,32 @@ static void nl_lagg_set_timeouts(nl_lagg_sock_t s, int recv_ms, int send_ms) {
 #endif
 }
 
-static int nl_lagg_send_all(nl_lagg_sock_t s, const void* data, size_t len) {
+/* 空闲超时预算的非阻塞发送：每有进展刷新截止时间，无进展达到预算返回 -1，
+ * 不再依赖阻塞 send 可能失控的 SO_SNDTIMEO 语义。返回 0 成功，-1 失败/超时。 */
+static int nl_lagg_send_all_timeout(nl_lagg_sock_t s, const void* data, size_t len,
+                                    int timeout_ms) {
     const char* p = (const char*)data;
     size_t sent = 0;
+    long long deadline = nl_lagg_now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
     while (sent < len) {
+        long long remain = deadline - nl_lagg_now_ms();
+        if (remain <= 0) return -1;
         int n = (int)send(s, p + sent, (int)(len - sent), 0);
-        if (n <= 0) return -1;
-        sent += (size_t)n;
+        if (n > 0) {
+            sent += (size_t)n;
+            deadline = nl_lagg_now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
+            continue;
+        }
+        if (n == 0) return -1;
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        int would_block = (err == WSAEWOULDBLOCK || err == WSAENOBUFS);
+#else
+        int err = errno;
+        int would_block = (err == EAGAIN || err == EWOULDBLOCK || err == EINTR);
+#endif
+        if (!would_block) return -1;
+        if (nl_px_wait_fd((intptr_t)s, NL_PX_WANT_WRITE, (int)remain) <= 0) return -1;
     }
     return 0;
 }
@@ -277,8 +286,8 @@ static intptr_t nl_lagg_connect_to(const char* host, int port, int timeout_ms) {
             return -1;
         }
     }
-    nl_lagg_set_nonblocking(s, 0);
-    nl_lagg_set_timeouts(s, NL_LAGG_BACKEND_TIMEOUT_MS, NL_LAGG_BACKEND_TIMEOUT_MS);
+    /* 保持非阻塞：调用方用 nl_px_wait_fd + 空闲超时预算读写，避免阻塞
+     * send/recv 在慢对端或大块数据场景失控。 */
     return (intptr_t)s;
 }
 
@@ -751,6 +760,9 @@ static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_le
     size_t header_end = 0; // 指向 \r\n\r\n 之后的偏移
     long long body_len = -1;
 
+    /* 非阻塞读 + 空闲超时预算：每轮最多等 500ms，每有进展刷新截止时间；
+     * 阻塞对端不再无限占用连接线程。 */
+    long long deadline = nl_lagg_now_ms() + NL_LAGG_RECV_TIMEOUT_MS;
     while (1) {
         if (total + 1 >= cap) {
             if (cap >= NL_LAGG_MAX_REQUEST_LIMIT) break;
@@ -762,8 +774,26 @@ static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_le
             cap = ncap;
         }
         int n = (int)recv(s, buf + total, (int)(cap - total - 1), 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+#ifdef _WIN32
+            int err = WSAGetLastError();
+            int would_block = (n < 0 && (err == WSAEWOULDBLOCK || err == WSAENOBUFS || err == WSAEINTR));
+#else
+            int err = errno;
+            int would_block = (n < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == EINTR));
+#endif
+            if (!would_block) break;
+            long long remain = deadline - nl_lagg_now_ms();
+            if (remain <= 0) break;
+            int slice = (int)(remain > 500 ? 500 : remain);
+            if (nl_px_wait_fd((intptr_t)s, NL_PX_WANT_READ, slice) <= 0) {
+                if (nl_lagg_now_ms() >= deadline) break;
+                continue;
+            }
+            continue;
+        }
         total += (size_t)n;
+        deadline = nl_lagg_now_ms() + NL_LAGG_RECV_TIMEOUT_MS;
 
         if (header_end == 0) {
             buf[total] = '\0';
@@ -805,7 +835,7 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
     if (fd == -1) return -1;
     nl_lagg_sock_t bs = (nl_lagg_sock_t)fd;
 
-    if (nl_lagg_send_all(bs, data, len) != 0) {
+    if (nl_lagg_send_all_timeout(bs, data, len, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) {
         NL_LAGG_SOCK_CLOSE(bs);
         return -1;
     }
@@ -823,9 +853,30 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
     }
 
     char chunk[NL_LAGG_IO_CHUNK];
+    long long backend_deadline = nl_lagg_now_ms() + NL_LAGG_BACKEND_TIMEOUT_MS;
     while (1) {
         int n = (int)recv(bs, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
+        if (n < 0) {
+#ifdef _WIN32
+            int be = WSAGetLastError();
+            int bw = (be == WSAEWOULDBLOCK || be == WSAENOBUFS || be == WSAEINTR);
+#else
+            int be = errno;
+            int bw = (be == EAGAIN || be == EWOULDBLOCK || be == EINTR);
+#endif
+            if (bw) {
+                long long rem = backend_deadline - nl_lagg_now_ms();
+                if (rem <= 0) break;
+                if (nl_px_wait_fd((intptr_t)bs, NL_PX_WANT_READ,
+                                  (int)(rem > 500 ? 500 : rem)) <= 0) {
+                    if (nl_lagg_now_ms() >= backend_deadline) break;
+                }
+                continue;
+            }
+            break;
+        }
+        if (n == 0) break;
+        backend_deadline = nl_lagg_now_ms() + NL_LAGG_BACKEND_TIMEOUT_MS;
 
         if (!header_done) {
             size_t copy = (size_t)n;
@@ -842,7 +893,7 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
             }
         }
 
-        if (nl_lagg_send_all(client, chunk, (size_t)n) != 0) break;
+        if (nl_lagg_send_all_timeout(client, chunk, (size_t)n, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) break;
         relayed += (size_t)n;
         if (header_done && content_len >= 0 &&
             relayed >= header_bytes + (size_t)content_len) break;
@@ -857,7 +908,7 @@ static void nl_lagg_send_status(nl_lagg_sock_t s, int code, const char* reason) 
     int n = snprintf(buf, sizeof(buf),
                      "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                      code, reason ? reason : "");
-    if (n > 0) nl_lagg_send_all(s, buf, (size_t)n);
+    if (n > 0) nl_lagg_send_all_timeout(s, buf, (size_t)n, NL_LAGG_RECV_TIMEOUT_MS);
 }
 
 // 拉取型后端：入池并等待宿主响应
@@ -910,7 +961,7 @@ static void nl_lagg_dispatch_pull(nl_lagg_server_t* server, nl_lagg_backend_t* b
     if (free_after) nl_lagg_request_destroy(req);
 
     if (resp && resp_len > 0) {
-        nl_lagg_send_all(client, resp, resp_len);
+        nl_lagg_send_all_timeout(client, resp, resp_len, NL_LAGG_BACKEND_TIMEOUT_MS);
     } else {
         nl_lagg_send_status(client, 502, "Bad Gateway");
     }
@@ -929,6 +980,7 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_thread) {
     nl_lagg_sock_t client = a->client;
     free(a);
 
+    nl_lagg_set_nonblocking(client, 1);
     char* request = NULL;
     size_t request_len = 0;
     if (nl_lagg_read_request(client, &request, &request_len) == 0) {
@@ -972,6 +1024,8 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_accept_entry) {
         if (client == -1) continue;
 
         nl_lagg_sock_t cs = (nl_lagg_sock_t)client;
+        /* on_connect 回调期间保持原阻塞+超时语义；进入连接线程后再切非阻塞，
+         * 读/写走 nl_px_wait_fd 空闲超时预算，避免慢客户端无限占用连接线程。 */
         nl_lagg_set_timeouts(cs, NL_LAGG_RECV_TIMEOUT_MS, NL_LAGG_RECV_TIMEOUT_MS);
 
         /* 可选连接上限（NETLEAF_LINKAGG_MAX_CONNS；未设置或 <=0 表示不限）：

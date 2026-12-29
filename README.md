@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-5f（2026-12-29）
+
+- **LinkAgg 前端连接非阻塞空闲超时 I/O**：连接线程内客户端 socket 切非阻塞，请求读取、状态/响应发送与 HTTP 后端转发走 `nl_px_wait_fd` 空闲超时预算（按进展刷新）；`on_connect` 回调期间保持原阻塞+超时语义。
+
 ### v3.1.2-12/29-5e（2026-12-29）
 
 - **Windows 引擎 HTTPS 上游 TLS 握手事件化**：新增 `PR_WIN_PHASE_TLS_HS`，IOCP 引擎用 `MSG_PEEK` 读探针和写等待重试推进非阻塞握手，完成后移交隧道线程中继；失败回 502 并回收；无 nb 接口回退阻塞路径。
@@ -654,6 +658,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-5f | 2026-12-29 | LinkAgg 前端连接非阻塞空闲超时 I/O（请求读/状态写/HTTP 后端转发用 nl_px_wait_fd 空闲预算）；LinkAggPullTest 通过，MinGW 语法检查通过，glibc/musl 全量 ctest 22/22 |
 | 3.1.2-12/29-5e | 2026-12-29 | Windows Web 引擎 HTTPS 上游 TLS 握手事件化（PR_WIN_PHASE_TLS_HS；IOCP 读探针/写重试驱动非阻塞握手，完成后移交线程中继，失败回 502）；MinGW 语法检查通过，glibc/musl 全量 ctest 22/22 |
 | 3.1.2-12/29-5d | 2026-12-29 | macOS Web 引擎 HTTPS 上游 TLS 握手事件化（PRM_PHASE_TLS_HS；kqueue 驱动非阻塞握手，完成后移交线程中继，失败回 502）；clang 语法校验通过，glibc/musl 全量 ctest 22/22 |
 | 3.1.2-12/29-5c | 2026-12-29 | POSIX nl_ipc_send_timeout 改为 MSG_DONTWAIT + 单调时钟总超时预算，大块数据限时返回；LinkAggPullTest 增大块超时断言 |
