@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4o（2026-12-29）
+
+### macOS 引擎 HTTPS 上游 TLS 握手事件化
+
+- `src/macos/netleaf_macos.c`：新增 `PRM_PHASE_TLS_HS` 阶段与槽位数组 `pr_tls_nb`；HTTPS 上游建连后优先在 kqueue 事件循环中用 TLS 契约的 `conn_wrap_nb`/`conn_handshake`/`conn_alpn` 非阻塞推进握手（客户端读事件摘除，上游 fd 按 want 方向挂载 EVFILT_READ/EVFILT_WRITE）。握手完成按 ALPN 经 `pr_tls_hs_handoff_macos` 建立 owner 并移交隧道线程中继，线程内不再阻塞握手；失败/上游 EOF 或 EV_ERROR 回 502 并回收；`pr_free_slot` 与引擎销毁释放未完成握手会话；无 nb 接口时回退原阻塞隧道路径。
+- 修复 `pr_tls_done` 初始化失败检查，`pr_tls_start_tunnel_macos_ex` 参数校验失败时也回收有效槽位。
+- 验证：macOS 源文件经 clang（glibc 环境 + 最小 kqueue stub）`-fsyntax-only` 通过；本机无 macOS 实机，运行时行为待在 macOS 上验证；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/29-4o`。
+
 ## v3.1.2-12/29-4n（2026-12-29）
 
 ### POSIX IPC 限时发送总超时预算与非阻塞发送

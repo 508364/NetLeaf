@@ -1974,6 +1974,7 @@ typedef struct {
     // HTTPS 上游 TLS 隧道：线程完成回收 + 唤醒管道（单线程 kqueue 引擎不能被隧道线程直接改 ring）
     int*     pr_tls_done;       // [idx] -> 隧道线程已结束，等待引擎回收
     pr_tls_owner_t** pr_tls_hdl;// [idx] -> 活动 TLS/H2 隧道所有权句柄（可随槽位迁移）
+    void**   pr_tls_nb;         // [idx] -> 事件循环中尚未完成握手的 TLS 会话（PRM_PHASE_TLS_HS）
     // 第134轮：异步解析/建连（阶段数组 + 每引擎域名解析线程，与 Linux 第133轮同构）
     uint8_t* pr_phase;          // [idx] -> 异步阶段（PRM_PHASE_*）
     pthread_t pr_dns_thr;
@@ -2187,6 +2188,7 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PRM_PHASE_PROXY_CONNECTING   2
 #define PRM_PHASE_CONNECT_RESOLVING  3
 #define PRM_PHASE_CONNECT_CONNECTING 4
+#define PRM_PHASE_TLS_HS             5
 #define PR_CONNECT_TIMEOUT_MS        5000   /* 解析+建连共用超时预算 */
 
 /* TLS/H2 隧道所有权句柄的生命周期与迁移状态机已收敛到公共层
@@ -2301,6 +2303,12 @@ static void pr_acc_flush(nl_web_macos_engine_t* eng, int idx) {
 static void pr_free_slot(nl_web_macos_engine_t* eng, int idx) {
     if (idx < 0 || idx >= eng->cap) return;
     pr_acc_flush(eng, idx);   /* INFO 档访问日志兜底输出（未响应即关闭的请求） */
+    if (eng->pr_tls_nb && eng->pr_tls_nb[idx]) {
+        nl_px_tls_api api;
+        if (nl_px_tls_contract_get(&api) && api.conn_free)
+            api.conn_free(eng->pr_tls_nb[idx]);
+        eng->pr_tls_nb[idx] = NULL;
+    }
     if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx]) {
         nl_px_tls_owner_destroy(eng->pr_tls_hdl[idx]);
         eng->pr_tls_hdl[idx] = NULL;
@@ -2520,8 +2528,9 @@ static int pr_lookup_route_idx(nl_web_server_t* s, const char* path) {
 }
 
 /* ---------------- HTTPS 上游 TLS 隧道（macOS） ----------------
- * 线程独占两个 fd 完成 TLS 握手与双向收发；结束后写完成标记 + 唤醒管道，
- * 槽位由 kqueue 引擎线程统一回收。
+ * 线程独占两个 fd 完成双向收发；结束后写完成标记 + 唤醒管道，
+ * 槽位由 kqueue 引擎线程统一回收。第234轮事件化：若 TLS 非阻塞契约存在，
+ * 握手先在引擎 kqueue 循环中推进（PRM_PHASE_TLS_HS），完成后再移交线程。
  * ------------------------------------------------------------ */
 typedef struct pr_tls_tunnel_arg_macos {
     nl_web_macos_engine_t* eng;
@@ -2531,7 +2540,16 @@ typedef struct pr_tls_tunnel_arg_macos {
     int  init_len;
     char* init;
     char host[512];
+    void* tls_conn;   /* 非空：引擎事件循环已完成握手，所有权转交线程 */
+    int  is_h2;       /* 握手完成时按 ALPN 判定的 h2 */
 } pr_tls_tunnel_arg_macos_t;
+
+/* 释放未完成握手的 TLS 会话（或线程路径失败后的会话） */
+static void pr_tls_conn_free(void* conn) {
+    if (!conn) return;
+    nl_px_tls_api api;
+    if (nl_px_tls_contract_get(&api) && api.conn_free) api.conn_free(conn);
+}
 
 static void* pr_tls_tunnel_thread_macos(void* param) {
     pr_tls_tunnel_arg_macos_t* a = (pr_tls_tunnel_arg_macos_t*)param;
@@ -2542,22 +2560,27 @@ static void* pr_tls_tunnel_thread_macos(void* param) {
     pr_tls_owner_t* owner = a->owner;
     char host[512];
     memcpy(host, a->host, sizeof(host));
+    void* tls_conn = a->tls_conn;
+    int is_h2 = a->is_h2;
     free(a);
 
     nl_px_tls_api api;
-    void* tls_conn = NULL;
     const char* alpn = NULL;
-    if (nl_px_tls_contract_get(&api) && api.conn_wrap && api.conn_read &&
-        api.conn_write && api.conn_free)
-        tls_conn = api.conn_wrap(ufd, host, &alpn);
-
+    int have_api = (nl_px_tls_contract_get(&api) && api.conn_read &&
+                    api.conn_write && api.conn_free);
     if (!tls_conn) {
+        if (have_api && api.conn_wrap)
+            tls_conn = api.conn_wrap(ufd, host, &alpn);
+        if (tls_conn && alpn && strcmp(alpn, "h2") == 0) is_h2 = 1;
+    }
+    if (!tls_conn || !have_api) {
         nl_log(NL_LOG_ERROR,
-                  "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)", host);
+               "proxy: TLS session unavailable for upstream %s (refusing plaintext fallback)", host);
         send_http_error(cfd, 502, "Bad Gateway");
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         close(cfd);
         close(ufd);
-    } else if (alpn && strcmp(alpn, "h2") == 0) {
+    } else if (is_h2) {
         /* 上游协商出 h2：改用 H2 帧交换（内部负责关闭双方 fd 与释放 TLS 会话） */
         (void)nl_px_h2_upstream_run((intptr_t)cfd, (intptr_t)ufd, tls_conn, &api,
                                     init, init_len, 60000);
@@ -2566,25 +2589,34 @@ static void* pr_tls_tunnel_thread_macos(void* param) {
                                    init, init_len, 60000);
     }
     free(init);
-
     (void)eng;
     (void)idx;
     nl_px_tls_owner_finish(owner, &g_pr_tls_ops);
     return NULL;
 }
 
-/* 把已建立的上游连接移交隧道线程；成功 1，失败已回 502 并回收槽位。 */
-static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd,
-                                     const char* host, const char* init, int init_len) {
-    int slot_ok = (eng && idx >= 0 && idx < eng->cap &&
-                   eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
+static void pr_mac_proxy_fail(nl_web_macos_engine_t* eng, int idx, int send_err);
+
+/* 把已建立（或已完成非阻塞握手）的上游连接移交隧道线程。
+ * 成功返回 1；失败发送错误响应并回收槽位。 */
+static int pr_tls_start_tunnel_macos_ex(nl_web_macos_engine_t* eng, int idx,
+                                        int cfd, int ufd, const char* host,
+                                        const char* init, int init_len,
+                                        void* tls_conn, int is_h2) {
+    int slot_valid = (eng && idx >= 0 && idx < eng->cap) ? 1 : 0;
+    int slot_ok = (slot_valid && eng->pr_tls_done && eng->wake_pipe[1] >= 0) ? 1 : 0;
     if (!slot_ok || !init || init_len <= 0) {
         nl_log(NL_LOG_WARN,
                "proxy: TLS tunnel start rejected (slot_ok=%d init_len=%d)",
                slot_ok, init_len);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         if (cfd >= 0) { send_http_error(cfd, 502, "Bad Gateway"); close(cfd); }
         if (ufd > 0) close(ufd);
-        if (slot_ok) { eng->pr_fd_client[idx] = -1; eng->pr_fd_upstream[idx] = 0; pr_free_slot(eng, idx); }
+        if (slot_valid) {
+            eng->pr_fd_client[idx] = -1;
+            eng->pr_fd_upstream[idx] = 0;
+            pr_free_slot(eng, idx);
+        }
         return 0;
     }
 
@@ -2595,12 +2627,8 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     }
     if (!a) {
         nl_log(NL_LOG_ERROR, "proxy: TLS tunnel argument allocation failed (slot %d)", idx);
-        send_http_error(cfd, 502, "Bad Gateway");
-        close(cfd);
-        close(ufd);
-        eng->pr_fd_client[idx] = -1;
-        eng->pr_fd_upstream[idx] = 0;
-        pr_free_slot(eng, idx);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
+        pr_mac_proxy_fail(eng, idx, 1);
         return 0;
     }
     memcpy(a->init, init, (size_t)init_len);
@@ -2610,38 +2638,42 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
     pr_tls_owner_t* owner = nl_px_tls_owner_create(eng, idx);
     if (!owner) {
         nl_log(NL_LOG_ERROR, "proxy: TLS tunnel owner allocation failed (slot %d)", idx);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         free(a->init);
         free(a);
-        send_http_error(cfd, 502, "Bad Gateway");
-        close(cfd);
-        close(ufd);
-        eng->pr_fd_client[idx] = -1;
-        eng->pr_fd_upstream[idx] = 0;
-        pr_free_slot(eng, idx);
+        pr_mac_proxy_fail(eng, idx, 1);
         return 0;
     }
     a->owner = owner;
     if (eng->pr_tls_hdl) eng->pr_tls_hdl[idx] = owner;
     a->cfd = cfd;
     a->ufd = ufd;
+    a->tls_conn = tls_conn;
+    a->is_h2 = is_h2;
     snprintf(a->host, sizeof(a->host), "%s", host ? host : "");
 
-    // 引擎不再监听客户端 fd；fd 由隧道线程最终 close（close 自动 detach kqueue）
+    /* 引擎不再监听两端 fd（kqueue close 自动 detach；这里显式摘除）。 */
     struct kevent dev;
     EV_SET(&dev, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
+    if (ufd > 0) {
+        EV_SET(&dev, ufd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
+        EV_SET(&dev, ufd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
+    }
     eng->pr_state[idx] = PR_ST_ACTIVE | PR_ST_TLS;
+    if (eng->pr_tls_nb) eng->pr_tls_nb[idx] = NULL;
 
     if (!pr_tunnel_thread_try_acquire(eng)) {
         nl_log(NL_LOG_WARN, "proxy: TLS tunnel thread limit reached (slot %d)", idx);
         if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
         nl_px_tls_owner_destroy(owner);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         free(a->init);
         free(a);
         send_http_error(cfd, 503, "Service Unavailable");
-        close(cfd);
-        close(ufd);
-        pr_free_slot(eng, idx);
+        pr_mac_proxy_fail(eng, idx, 0);
         return 0;
     }
     pthread_t th;
@@ -2650,15 +2682,130 @@ static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cf
         __atomic_sub_fetch(&eng->pr_tls_threads, 1, __ATOMIC_ACQ_REL);
         if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx] == owner) eng->pr_tls_hdl[idx] = NULL;
         nl_px_tls_owner_destroy(owner);
+        if (tls_conn) pr_tls_conn_free(tls_conn);
         free(a->init);
         free(a);
-        send_http_error(cfd, 502, "Bad Gateway");
-        close(cfd);
-        close(ufd);
-        pr_free_slot(eng, idx);
+        pr_mac_proxy_fail(eng, idx, 1);
         return 0;
     }
     pthread_detach(th);
+    eng->pr_phase[idx] = PRM_PHASE_NORMAL;
+    eng->pr_hdr_len[idx] = 0;
+    return 1;
+}
+
+static int pr_tls_start_tunnel_macos(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd,
+                                     const char* host, const char* init, int init_len) {
+    return pr_tls_start_tunnel_macos_ex(eng, idx, cfd, ufd, host, init, init_len, NULL, 0);
+}
+
+/* 非阻塞握手完成后的移交。返回 1 已接管（成功或已失败回收）。 */
+static int pr_tls_hs_handoff_macos(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd,
+                                   int is_h2, void* tls_conn) {
+    if (!eng || idx < 0 || idx >= eng->cap || !tls_conn) {
+        pr_tls_conn_free(tls_conn);
+        return 0;
+    }
+    if (eng->pr_tls_nb) eng->pr_tls_nb[idx] = NULL;
+    int init_len = (eng->pr_hdr_len) ? eng->pr_hdr_len[idx] : 0;
+    const char* init = (eng->pr_hbuf_out) ? eng->pr_hbuf_out[idx] : NULL;
+    (void)pr_tls_start_tunnel_macos_ex(eng, idx, cfd, ufd, "", init, init_len,
+                                       tls_conn, is_h2);
+    return 1;
+}
+
+static void pr_tls_hs_fail_macos(nl_web_macos_engine_t* eng, int idx) {
+    pr_mac_proxy_fail(eng, idx, 1);
+}
+
+/* 推进一轮非阻塞握手：done -> 移交；WANT -> 按方向挂 kqueue；错误 -> 502。 */
+static void pr_tls_hs_step_macos(nl_web_macos_engine_t* eng, int idx, int ufd) {
+    nl_px_tls_api api;
+    void* conn = eng->pr_tls_nb ? eng->pr_tls_nb[idx] : NULL;
+    if (!conn) return;
+    if (!nl_px_tls_contract_get(&api) || !api.conn_handshake || !api.conn_free) {
+        nl_log(NL_LOG_ERROR,
+               "proxy: TLS non-blocking handshake unavailable at runtime (slot %d)", idx);
+        pr_tls_hs_fail_macos(eng, idx);
+        return;
+    }
+    int want = 0;
+    int r = api.conn_handshake(conn, ufd, &want);
+    if (r == 1) {
+        const char* alpn = api.conn_alpn ? api.conn_alpn(conn) : NULL;
+        int is_h2 = (alpn && strcmp(alpn, "h2") == 0) ? 1 : 0;
+        if (eng->pr_tls_nb) eng->pr_tls_nb[idx] = NULL;   /* 所有权转交 handoff */
+        (void)pr_tls_hs_handoff_macos(eng, idx, eng->pr_fd_client[idx], ufd, is_h2, conn);
+        return;
+    }
+    if (r == 0) {
+        struct kevent uev;
+        EV_SET(&uev, ufd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
+        int rc = kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
+        if (rc != 0) {
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS handshake kqueue ADD READ failed (slot %d, fd %d)",
+                   idx, ufd);
+            pr_tls_hs_fail_macos(eng, idx);
+            return;
+        }
+        struct kevent wev;
+        if (want == 2)
+            EV_SET(&wev, ufd, EVFILT_WRITE, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
+        else
+            EV_SET(&wev, ufd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        if (kevent(eng->kqfd, &wev, 1, NULL, 0, NULL) != 0 && want == 2) {
+            nl_log(NL_LOG_WARN,
+                   "proxy: TLS handshake kqueue ADD WRITE failed (slot %d, fd %d)",
+                   idx, ufd);
+            pr_tls_hs_fail_macos(eng, idx);
+            return;
+        }
+        return;
+    }
+    nl_log(NL_LOG_WARN,
+           "proxy: TLS handshake failed in event loop (slot %d, ufd %d)", idx, ufd);
+    pr_tls_hs_fail_macos(eng, idx);
+}
+
+/* kqueue 事件入口：只处理上游 fd 的握手事件。 */
+static void pr_tls_hs_event_macos(nl_web_macos_engine_t* eng, int idx, int is_up,
+                                  const struct kevent* kev) {
+    if (!is_up) return;
+    if (kev && (kev->flags & (EV_ERROR | EV_EOF))) {
+        nl_log(NL_LOG_WARN,
+               "proxy: TLS handshake upstream hangup/error (slot %d, flags=0x%x)",
+               idx, (unsigned)kev->flags);
+        pr_tls_hs_fail_macos(eng, idx);
+        return;
+    }
+    pr_tls_hs_step_macos(eng, idx, eng->pr_fd_upstream[idx]);
+}
+
+/* 尝试用事件循环推进 HTTPS 上游 TLS 握手；返回 1 已进入 PRM_PHASE_TLS_HS，
+ * 0 表示不可用/初始化失败，由调用方回退原阻塞隧道线程路径。 */
+static int pr_tls_begin_macos(nl_web_macos_engine_t* eng, int idx, int cfd, int ufd,
+                              const char* host, const char* init, int init_len) {
+    if (!eng || !init || init_len <= 0 || !eng->pr_tls_nb || eng->pr_tls_nb[idx])
+        return 0;
+    nl_px_tls_api api;
+    if (!nl_px_tls_contract_get(&api) ||
+        !api.conn_wrap_nb || !api.conn_handshake || !api.conn_alpn || !api.conn_free)
+        return 0;
+    void* nb = api.conn_wrap_nb(ufd, host, NULL);
+    if (!nb) return 0;
+
+    eng->pr_tls_nb[idx] = nb;
+    eng->pr_hdr_len[idx] = init_len;
+
+    /* 握手期间摘除客户端读事件；上游 fd 由 step 按 want 方向注册 */
+    struct kevent dev;
+    EV_SET(&dev, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
+    eng->pr_state[idx] = PR_ST_ACTIVE;
+    eng->pr_phase[idx] = PRM_PHASE_TLS_HS;
+    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    pr_tls_hs_step_macos(eng, idx, ufd);
     return 1;
 }
 
@@ -3680,8 +3827,11 @@ static void pr_mac_proxy_established(nl_web_macos_engine_t* eng, int idx, int nf
             build_n += (int)req_body_len;
         }
     }
-    // HTTPS 上游：整条连接移交 TLS 隧道线程（握手与双向收发都在线程内）
+    // HTTPS 上游：优先事件循环非阻塞握手，完成后再移交 TLS 隧道线程中继
     if (route_proto == NL_PROXY_HTTPS) {
+        if (pr_tls_begin_macos(eng, idx, eng->pr_fd_client[idx], nfdu, up_host,
+                               ubuf, build_n))
+            return;
         (void)pr_tls_start_tunnel_macos(eng, idx, eng->pr_fd_client[idx], nfdu, up_host,
                                         ubuf, build_n);
         eng->pr_hdr_len[idx] = 0;
@@ -4261,6 +4411,9 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->pr_last_active_ms = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
     // TLS/H2 隧道所有权句柄数组（迁移时随槽位转移）
     eng->pr_tls_hdl = (pr_tls_owner_t**)calloc((size_t)cap, sizeof(pr_tls_owner_t*));
+    eng->pr_tls_nb  = (void**)calloc((size_t)cap, sizeof(void*));
+    // HTTPS 上游隧道完成标记（隧道线程写，引擎 kqueue 读）
+    eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
     // 第204轮：请求 body 待消费余量（DRAIN 阶段记账）
     eng->pr_req_drain = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
     // 日志：已收到过完整请求标记（关闭时区分空连接 vs 正常 keep-alive 结束）
@@ -4277,13 +4430,12 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
         !eng->pr_hbuf_out || !eng->pr_up_buf ||
         !eng->pr_hdr_len || !eng->pr_remain || !eng->free ||
         !eng->pr_up || !eng->pr_up_key || !eng->pr_last_active_ms ||
-        !eng->pr_req_drain || !eng->pr_seen || !eng->pr_tls_hdl ||
-        !eng->pr_phase || !eng->pr_dns_req) {
+        !eng->pr_req_drain || !eng->pr_seen || !eng->pr_tls_hdl || !eng->pr_tls_nb ||
+        !eng->pr_tls_done || !eng->pr_phase || !eng->pr_dns_req) {
         close(eng->kqfd); eng->kqfd = -1;
         return;
     }
-    // HTTPS 上游隧道：完成标记数组 + 唤醒管道（隧道线程写，引擎 kqueue 读）
-    eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
+    // HTTPS 上游隧道：唤醒管道（隧道线程写，引擎 kqueue 读）
     /* wake_pipe 跨线程可见（scaler/迁移源线程读写端），初始化与 pipe 结果
      * 经原子 store 发布，读侧一律原子 load（第104轮 TSan 竞争修复） */
     __atomic_store_n(&eng->wake_pipe[0], -1, __ATOMIC_RELAXED);
@@ -4445,6 +4597,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             int cfd = eng->pr_fd_client[idx];
             int ufd = eng->pr_fd_upstream[idx];
             if (cfd <= 0) continue;
+            if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
+
+            /* TLS 非阻塞握手：只处理上游方向，完成后移交隧道线程 */
+            if (eng->pr_phase[idx] == PRM_PHASE_TLS_HS) {
+                pr_tls_hs_event_macos(eng, idx, is_up, &events[i]);
+                continue;
+            }
 
             /* 第134轮：异步解析/建连中的槽位走专用收口（在通用 EV_ERROR 之前） */
             if (eng->pr_phase[idx] != PRM_PHASE_NORMAL) {
@@ -5111,8 +5270,12 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                             build_n += (int)req_body_len;
                         }
                     }
-                    // HTTPS 上游：整条连接移交 TLS 隧道线程（握手与双向收发都在线程内）
+                    // HTTPS 上游：优先事件循环非阻塞握手，完成后再移交 TLS 隧道线程中继
                     if (r->protocol == NL_PROXY_HTTPS) {
+                        if (pr_tls_begin_macos(eng, idx, cfd, nfdu, up_host,
+                                               ubuf, build_n)) {
+                            continue;
+                        }
                         (void)pr_tls_start_tunnel_macos(eng, idx, cfd, nfdu, up_host,
                                                         ubuf, build_n);
                         *hlen = 0;
@@ -5287,6 +5450,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     free(eng->pr_req_drain);   eng->pr_req_drain = NULL;   // 第204轮
     free(eng->pr_seen);        eng->pr_seen = NULL;
     free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
+    if (eng->pr_tls_nb) {
+        for (int i = 0; i < eng->cap; i++) {
+            if (eng->pr_tls_nb[i]) pr_tls_conn_free(eng->pr_tls_nb[i]);
+        }
+        free(eng->pr_tls_nb);
+        eng->pr_tls_nb = NULL;
+    }
     if (eng->pr_tls_hdl) {
         int threads_left = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);
         for (int i = 0; i < eng->cap; i++) {
