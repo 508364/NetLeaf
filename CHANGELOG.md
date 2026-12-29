@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-4l（2026-12-29）
+
+### LinkAgg 宿主池响应发送限时化
+
+- `src/linkagg/netleaf_linkagg_core.c`：宿主连接响应/错误应答发送改用 `nl_ipc_send_timeout(...,500)`；请求数据按 `NL_LAGG_IO_CHUNK` 分块发送，每块发送前检查 `server->running`，对端不读或服务停止时最多阻塞约 500ms 即退出，不再拖住 `nl_lagg_stop` 的线程 join。
+- 错误应答发送失败时跳出宿主连接循环（避免继续读/写已失效连接）。
+- 验证：`LinkAggPullTest` 通过；MinGW 对 LinkAgg 核心 `-fsyntax-only` 通过；glibc、musl 全量 `ctest` 各 22 项通过（110.97s / 111.00s）。
+- 版本号：`3.1.2-12/29-4l`。
+
 ## v3.1.2-12/29-4k（2026-12-29）
 
 ### Windows 命名管道 IPC 限时接口与 LinkAgg 跨平台去阻塞

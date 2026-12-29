@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/29-4l（2026-12-29）
+
+- **LinkAgg 宿主池响应发送限时化**：响应/错误应答改用 `nl_ipc_send_timeout(...,500)`，数据分块发送并检查 running，避免慢宿主卡住 stop。
+
 ### v3.1.2-12/29-4k（2026-12-29）
 
 - **Windows 命名管道 IPC 去阻塞**：accept/connect/send/recv 限时接口用 overlapped I/O 实现；LinkAgg 全平台改用 500ms 超时 accept/读，停止路径不再依赖自连接唤醒或 BYE。
@@ -634,6 +638,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/29-4l | 2026-12-29 | LinkAgg 宿主池响应/错误应答改用限时 IPC 发送，数据分块并检查 running，避免慢宿主阻塞 stop；LinkAggPullTest 通过 |
 | 3.1.2-12/29-4k | 2026-12-29 | Windows 命名管道 IPC 实现限时 accept/connect/send/recv（overlapped I/O）；LinkAgg 停止路径全平台移除自连接唤醒/BYE；跨平台 IPC 超时回归测试 |
 | 3.1.2-12/29-4j | 2026-12-29 | 平台扩展专属源码迁入 src/<平台>/<扩展名>/ 目录（ipc/lazy/encoding/sysinfo/https）；CMake 与文档引用同步更新 |
 | 3.1.2-12/29-4i | 2026-12-29 | 服务端 running 标志全项目原子化；新增 LifecycleStressTest 反复启停回归；glibc/musl 全量测试各 22 项通过（4h 合并验证） |

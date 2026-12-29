@@ -1085,8 +1085,26 @@ static int nl_lagg_reader_exact(nl_lagg_reader_t* r, void* dst, size_t n) {
     return 0;
 }
 
+#define NL_LAGG_IPC_SEND_TIMEOUT_MS 500
+
+/* 宿主连接发送限时化：对端不读时最多等待 500ms，避免宿主线程卡在 send 拖住 stop。 */
 static int nl_lagg_ipc_send_str(void* conn, const char* s) {
-    return nl_ipc_send(conn, s, strlen(s));
+    return nl_ipc_send_timeout(conn, s, strlen(s), NL_LAGG_IPC_SEND_TIMEOUT_MS);
+}
+
+static int nl_lagg_ipc_send_data(nl_lagg_server_t* server, void* conn,
+                                 const void* data, size_t len) {
+    const char* p = (const char*)data;
+    size_t off = 0;
+    while (off < len) {
+        if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
+        size_t chunk = len - off;
+        if (chunk > NL_LAGG_IO_CHUNK) chunk = NL_LAGG_IO_CHUNK;
+        if (nl_ipc_send_timeout(conn, p + off, chunk, NL_LAGG_IPC_SEND_TIMEOUT_MS) != 0)
+            return -1;
+        off += chunk;
+    }
+    return 0;
 }
 
 static void nl_lagg_pool_conn_handle(nl_lagg_server_t* server, void* conn) {
@@ -1103,18 +1121,18 @@ static void nl_lagg_pool_conn_handle(nl_lagg_server_t* server, void* conn) {
         char cmd[32], endpoint[512];
         int timeout_ms = 0;
         if (sscanf(line, "%31s %511s %d", cmd, endpoint, &timeout_ms) < 2) {
-            nl_lagg_ipc_send_str(conn, "ERR BADLINE\n");
+            if (nl_lagg_ipc_send_str(conn, "ERR BADLINE\n") != 0) break;
             continue;
         }
         if (strcmp(cmd, "FETCH") != 0) {
-            nl_lagg_ipc_send_str(conn, "ERR BADCMD\n");
+            if (nl_lagg_ipc_send_str(conn, "ERR BADCMD\n") != 0) break;
             continue;
         }
         if (timeout_ms < 0) timeout_ms = 0;
 
         nl_lagg_request_t* req = nl_lagg_pull(server, endpoint, timeout_ms);
         if (!req) {
-            nl_lagg_ipc_send_str(conn, "NONE\n");
+            if (nl_lagg_ipc_send_str(conn, "NONE\n") != 0) break;
             continue;
         }
 
@@ -1124,7 +1142,8 @@ static void nl_lagg_pool_conn_handle(nl_lagg_server_t* server, void* conn) {
         nl_lagg_request_get_id(req, &id);
         char head[128];
         snprintf(head, sizeof(head), "ITEM %llu %zu\n", (unsigned long long)id, len);
-        if (nl_lagg_ipc_send_str(conn, head) != 0 || (len > 0 && nl_ipc_send(conn, data, len) != 0)) {
+        if (nl_lagg_ipc_send_str(conn, head) != 0 ||
+            (len > 0 && nl_lagg_ipc_send_data(server, conn, data, len) != 0)) {
             nl_lagg_request_free(req);
             break;
         }

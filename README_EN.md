@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/29-4l | 2026-12-29 | LinkAgg host-pool response/error sends now use timed IPC (500ms) and chunked writes with running checks, so a slow host no longer stalls stop |
 | 3.1.2-12/29-4k | 2026-12-29 | Windows named-pipe IPC now implements timed accept/connect/send/recv via overlapped I/O; LinkAgg stop path no longer needs self-connect wake/BYE on any platform; cross-platform IPC timeout regression tests |
 | 3.1.2-12/29-4j | 2026-12-29 | Moved platform-specific extension sources into `src/<platform>/<extension>/` (ipc/lazy/encoding/sysinfo/https); CMake and doc references updated |
 | 3.1.2-12/29-4i | 2026-12-29 | Server `running` flags atomically accessed across HTTP/HTTP2, WebSocket, LinkAgg, legacy servers/Web engine, QUIC, MQTT, Windows worker pool; added LifecycleStressTest for repeated start/stop; full ctest passes (includes 4h) |
