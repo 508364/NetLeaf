@@ -587,6 +587,49 @@ int main(void) {
         }
     }
 
+    /* ---- 5. 停止时中止等待宿主响应的前端连接，不再等 pull timeout+重试 ---- */
+    {
+        nl_lagg_server_t* s3 = NULL;
+        int port3 = 18975;
+        for (int i = 0; i < 5 && !s3; i++) {
+            s3 = nl_lagg_create(port3 + i);
+            if (s3) {
+                if (nl_lagg_start(s3) == NL_LINKAGG_OK) { port3 = port3 + i; break; }
+                nl_lagg_destroy(s3);
+                s3 = NULL;
+            }
+        }
+        if (!s3) {
+            printf("FAIL: stop server start\n");
+            failures++;
+        } else {
+            nl_lagg_set_pull_timeout(s3, 5000, 1);
+            (void)nl_lagg_add_ipc_backend(s3, "stop.a", 1);
+            test_sock_t sc = connect_client(port3);
+            if (sc == TEST_SOCK_INVALID || send_request(sc, "/stop") != 0) {
+                printf("FAIL: stop test client connect/send\n");
+                failures++;
+            } else {
+                test_sleep_ms(200);   /* 等连接线程进入等待宿主响应 */
+                double t0 = test_now_ms();
+                nl_lagg_stop(s3);
+                double dt = test_now_ms() - t0;
+                if (dt > 2500.0) {
+                    printf("FAIL: nl_lagg_stop waited %.0fms (expected < 2500ms)\n", dt);
+                    failures++;
+                }
+                char buf[512];
+                (void)read_all(sc, buf, sizeof(buf));
+                if (strstr(buf, "503") == NULL) {
+                    printf("FAIL: stop-aborted client expected 503, got: %s\n", buf);
+                    failures++;
+                }
+                test_close(sc);
+            }
+            nl_lagg_destroy(s3);
+        }
+    }
+
     nl_lagg_destroy(server);
 
     if (failures == 0) {

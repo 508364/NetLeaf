@@ -694,14 +694,20 @@ static int nl_lagg_wait_for_response(nl_lagg_request_t* req, int timeout_ms, int
     int responded = 0;
     NL_LAGG_MUTEX_LOCK(&req->mutex);
     for (int attempt = 0; attempt <= retries && !req->responded && !req->aborted; attempt++) {
+        if (req->server && !__atomic_load_n(&req->server->running, __ATOMIC_RELAXED))
+            break;
         long long start = nl_lagg_now_ms();
         while (!req->responded && !req->aborted) {
+            if (req->server && !__atomic_load_n(&req->server->running, __ATOMIC_RELAXED))
+                break;
             long long elapsed = nl_lagg_now_ms() - start;
             if (elapsed >= timeout_ms) break;
             int slice = timeout_ms - (int)elapsed;
             if (slice > 100) slice = 100;
             nl_lagg_cond_timedwait(&req->cond, &req->mutex, slice > 0 ? slice : 1);
         }
+        if (req->server && !__atomic_load_n(&req->server->running, __ATOMIC_RELAXED))
+            break;
     }
     responded = req->responded;
     NL_LAGG_MUTEX_UNLOCK(&req->mutex);

@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/29-5g（2026-12-29）
+
+### LinkAgg 停止时中止等待宿主响应
+
+- `src/linkagg/netleaf_linkagg_core.c`：`nl_lagg_wait_for_response` 在等待循环及重试轮次中检查 `req->server->running`，服务停止时立即结束等待（不再等 pull timeout+重试，缩短 `nl_lagg_stop` 等待在途连接的时间）；未响应请求按原有失败路径回 503 并回收。
+- `test/test_linkagg_pull.c` 新增停止回归：拉取型后端与 5000ms pull timeout 下客户端请求等待宿主响应时调用 `nl_lagg_stop`，断言 2500ms 内返回且客户端收到 503。
+- 验证：`LinkAggPullTest` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/29-5g`。
+
 ## v3.1.2-12/29-5f（2026-12-29）
 
 ### LinkAgg 前端连接非阻塞空闲超时 I/O
