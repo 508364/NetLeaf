@@ -134,3 +134,6 @@ venv_*/
 # Packet captures & key dumps（抓包/密钥转储，禁止上传）
 *.bin
 test/aioquic_1rtt_secrets.txt
+
+# 7b 调试构建（core dump 定位用，不入库）
+build-dbg/
