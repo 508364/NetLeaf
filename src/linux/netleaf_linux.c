@@ -2447,6 +2447,9 @@ typedef struct {
     char**    pr_tls_pend;      // [idx] -> 待写缓冲（懒分配 16KB）
     int*      pr_tls_pend_len;  // [idx] -> 待写有效长度
     int*      pr_tls_pend_off;  // [idx] -> 已写偏移
+    // 7b：h2 上游事件中继会话（NETLEAF_WEB_TLS_EVENT=1 且 ALPN=h2）。
+    // 非 NULL 时该槽走 h2 步进出路径（pr_tls_h2_step），否则走字节中继。
+    nl_px_h2u_ev_t** pr_tls_h2ev;  // [idx] -> h2 事件化会话
     int       wake_pipe[2];     // [0]=读端（注册 epoll），[1]=隧道线程写端
     volatile int pr_tls_threads; // 存活隧道线程数（拆卸时等待归零）
     // 第133轮：域名异步解析线程（getaddrinfo 移出引擎线程）
@@ -2979,6 +2982,12 @@ static void pr_free_slot(nl_web_engine_t* eng, int idx) {
     }
     if (eng->pr_tls_pend_len) eng->pr_tls_pend_len[idx] = 0;
     if (eng->pr_tls_pend_off) eng->pr_tls_pend_off[idx] = 0;
+    /* 7b：h2 事件化会话（不关 fd、不释放 tls_conn——fd 由本函数调用方
+     * 或 pr_tls_relay_close 处理，tls_conn 已在上方释放） */
+    if (eng->pr_tls_h2ev && eng->pr_tls_h2ev[idx]) {
+        nl_px_h2u_ev_destroy(eng->pr_tls_h2ev[idx]);
+        eng->pr_tls_h2ev[idx] = NULL;
+    }
     if (eng->pr_tls_hdl && eng->pr_tls_hdl[idx]) {
         nl_px_tls_owner_destroy(eng->pr_tls_hdl[idx]);
         eng->pr_tls_hdl[idx] = NULL;
@@ -3433,6 +3442,142 @@ static int pr_tls_relay_step(nl_web_engine_t* eng, int idx) {
     return 0;
 }
 
+/* ------------------------------------------------------------
+ * 7b：h2 上游事件中继（NETLEAF_WEB_TLS_EVENT=1 且 ALPN=h2）。
+ * 公共层 nl_px_h2u_ev 步进出驱动 H2 交换；响应就绪后还原的
+ * HTTP/1.1 字节走与 6i 相同的 remain/EPOLLOUT 补发路径写回客户端。
+ * 上游关注按 step 返回的 WANT 方向挂；客户端只在响应写回期关注。
+ * ------------------------------------------------------------ */
+static int pr_tls_h2_step(nl_web_engine_t* eng, int idx) {
+    nl_px_h2u_ev_t* ev = eng->pr_tls_h2ev ? eng->pr_tls_h2ev[idx] : NULL;
+    int cfd = eng->pr_fd_client[idx];
+    int ufd = eng->pr_fd_upstream[idx];
+    if (!ev || cfd < 0 || ufd <= 0) { pr_tls_relay_close(eng, idx); return 1; }
+
+    /* 1) 响应余量补发（慢客户端） */
+    while (eng->pr_remain[idx] > 0) {
+        ssize_t w = send(cfd, eng->pr_up_buf[idx],
+                         (size_t)eng->pr_remain[idx], MSG_NOSIGNAL);
+        if (w > 0) {
+            if (w < eng->pr_remain[idx])
+                memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
+                        (size_t)(eng->pr_remain[idx] - w));
+            eng->pr_remain[idx] -= (int)w;
+            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        pr_tls_relay_close(eng, idx);
+        return 1;
+    }
+
+    /* 2) 推进 H2 交换（余量未排空不推进，防响应覆写） */
+    if (eng->pr_remain[idx] == 0) {
+        int rc = nl_px_h2u_ev_step(ev);
+        if (rc == NL_PX_H2U_EV_DONE) {
+            size_t rlen = 0;
+            const char* resp = nl_px_h2u_ev_response(ev, &rlen);
+            if (!resp || rlen == 0 || rlen > PR_PROXY_BUF_SZ) {
+                /* 响应超 up_buf：直接尽力写回后关闭（大响应罕见路径） */
+                if (resp && rlen > 0) {
+                    size_t off = 0;
+                    while (off < rlen) {
+                        ssize_t w = send(cfd, resp + off, rlen - off, MSG_NOSIGNAL);
+                        if (w <= 0) break;
+                        off += (size_t)w;
+                    }
+                }
+                pr_tls_relay_close(eng, idx);
+                return 1;
+            }
+            /* DONE 一次性消费：响应搬入 up_buf 后（remain>0 期间 §2 不
+             * 再推进 step），ev 保留到 relay_close 由 free_slot 统一销毁，
+             * 避免销毁后仍有在途 epoll 事件触达野会话。 */
+            memcpy(eng->pr_up_buf[idx], resp, rlen);
+            eng->pr_remain[idx] = (int)rlen;
+            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+            /* 立即首发一轮 */
+            while (eng->pr_remain[idx] > 0) {
+                ssize_t w = send(cfd, eng->pr_up_buf[idx],
+                                 (size_t)eng->pr_remain[idx], MSG_NOSIGNAL);
+                if (w > 0) {
+                    if (w < eng->pr_remain[idx])
+                        memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
+                                (size_t)(eng->pr_remain[idx] - w));
+                    eng->pr_remain[idx] -= (int)w;
+                    continue;
+                }
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                pr_tls_relay_close(eng, idx);
+                return 1;
+            }
+            if (eng->pr_remain[idx] == 0) {
+                pr_tls_relay_close(eng, idx);   /* 响应发完即关（Connection: close） */
+                return 1;
+            }
+        } else if (rc == NL_PX_H2U_EV_ERR) {
+            send_http_error(cfd, 502, "Bad Gateway");
+            pr_tls_relay_close(eng, idx);
+            return 1;
+        } else {
+            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+        }
+        /* 按 WANT 方向挂上游关注（DONE 且 remain>0 时不再挂：交换已完成，
+         * 只等客户端排空——挂上游只会引来迟到事件错走字节中继路径） */
+        if (eng->pr_remain[idx] == 0) {
+            struct epoll_event uev;
+            memset(&uev, 0, sizeof(uev));
+            uev.events = EPOLLRDHUP |
+                         ((rc == NL_PX_H2U_EV_WANT_WRITE) ? EPOLLOUT : EPOLLIN);
+            uev.data.u64 = pr_ev_pack(idx, 1, ufd);
+            if (epoll_ctl(eng->epfd, EPOLL_CTL_MOD, ufd, &uev) != 0)
+                epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
+        } else {
+            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL);
+        }
+    }
+
+    /* 3) 客户端关注：余量>0 只挂 EPOLLOUT，否则摘除（h2 交换期不读客户端） */
+    struct epoll_event cev;
+    memset(&cev, 0, sizeof(cev));
+    if (eng->pr_remain[idx] > 0) {
+        cev.events = EPOLLOUT;
+        cev.data.u64 = pr_ev_pack(idx, 0, cfd);
+        if (epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &cev) != 0)
+            epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &cev);
+    } else {
+        epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
+    }
+    return 0;
+}
+
+/* 进入 h2 事件中继。返回 1=已接管，0=未接管（无副作用，回退线程）。 */
+static int pr_tls_h2_start(nl_web_engine_t* eng, int idx, int cfd, int ufd,
+                           void* tls_conn, const char* init, int init_len) {
+    nl_px_tls_api api;
+    if (!nl_px_tls_contract_get(&api) ||
+        !api.conn_read || !api.conn_write || !api.conn_free)
+        return 0;
+    if (!eng->pr_tls_h2ev || !eng->pr_tls_nb) return 0;
+    if (!eng->pr_up_buf[idx])
+        eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
+    if (!eng->pr_up_buf[idx]) return 0;
+    nl_px_h2u_ev_t* ev = nl_px_h2u_ev_create(ufd, tls_conn, &api, init, init_len, 60000);
+    if (!ev) return 0;
+    eng->pr_tls_h2ev[idx] = ev;
+    eng->pr_tls_nb[idx] = tls_conn;   /* 所有权转引擎（pr_free_slot 统一释放） */
+    eng->pr_remain[idx] = 0;
+    eng->pr_phase[idx] = PR_PHASE_TLS_RELAY;
+    eng->pr_role[idx] = PR_ROLE_PROXY;
+    eng->pr_state[idx] = PR_ST_ACTIVE | (eng->pr_state[idx] & PR_ST_SEEN);
+    eng->pr_hdr_len[idx] = 0;
+    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    (void)cfd;
+    nl_log(NL_LOG_INFO, "Web: TLS h2 relay event mode (slot %d, ufd %d)", idx, ufd);
+    (void)pr_tls_h2_step(eng, idx);
+    return 1;
+}
+
 /* 进入事件中继。返回 1=已接管（成功或已失败回收），0=未接管（无任何
  * 副作用，调用方回退线程路径）。失败回退只发生在写出任何字节之前。 */
 static int pr_tls_relay_start(nl_web_engine_t* eng, int idx, int cfd, int ufd,
@@ -3483,6 +3628,10 @@ static int pr_tls_hs_handoff_linux(nl_web_engine_t* eng, int idx, int cfd, int u
      * 返回 1=已接管；0=无副作用，继续下方线程路径。 */
     if (!is_h2 && init && init_len > 0 && pr_tls_relay_enabled() &&
         pr_tls_relay_start(eng, idx, cfd, ufd, tls_conn, init, init_len))
+        return 1;
+    /* 7b：h2 上游事件中继（opt-in）——ALPN=h2 时走公共层步进出交换。 */
+    if (is_h2 && init && init_len > 0 && pr_tls_relay_enabled() &&
+        pr_tls_h2_start(eng, idx, cfd, ufd, tls_conn, init, init_len))
         return 1;
 
     pr_tls_tunnel_arg_linux_t* a = (pr_tls_tunnel_arg_linux_t*)calloc(1, sizeof(*a));
@@ -6370,6 +6519,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_tls_pend = (char**)calloc((size_t)cap, sizeof(char*));
     eng->pr_tls_pend_len = (int*)calloc((size_t)cap, sizeof(int));
     eng->pr_tls_pend_off = (int*)calloc((size_t)cap, sizeof(int));
+    // 7b：h2 上游事件中继会话数组
+    eng->pr_tls_h2ev = (nl_px_h2u_ev_t**)calloc((size_t)cap, sizeof(nl_px_h2u_ev_t*));
     // 第133轮：在途域名解析任务数组（每槽位至多一个）
     eng->pr_dns_req = (struct pr_dns_job**)calloc((size_t)cap, sizeof(struct pr_dns_job*));
     for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
@@ -6384,6 +6535,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         !eng->pr_use_chunked ||
         !eng->pr_last_active_ms || !eng->pr_tls_hdl || !eng->pr_tls_nb ||
         !eng->pr_tls_pend || !eng->pr_tls_pend_len || !eng->pr_tls_pend_off ||
+        !eng->pr_tls_h2ev ||
         !eng->pr_dns_req) {
         close(eng->epfd); eng->epfd = -1;
         return;
@@ -6517,6 +6669,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                         int64_t ts = eng->pr_last_active_ms[si];
                         if (ts <= 0 || (now_ms - ts) >= 60000)
                             pr_tls_relay_close(eng, si);
+                        else if (eng->pr_tls_h2ev && eng->pr_tls_h2ev[si])
+                            (void)pr_tls_h2_step(eng, si);   /* 7b */
                         else
                             (void)pr_tls_relay_step(eng, si);
                         continue;
@@ -6646,6 +6800,8 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             if (eng->pr_phase[idx] == PR_PHASE_TLS_RELAY) {
                 if (events[i].events & (EPOLLHUP | EPOLLERR))
                     pr_tls_relay_close(eng, idx);
+                else if (eng->pr_tls_h2ev && eng->pr_tls_h2ev[idx])
+                    (void)pr_tls_h2_step(eng, idx);   /* 7b：h2 步进出 */
                 else
                     (void)pr_tls_relay_step(eng, idx);
                 continue;
@@ -7013,6 +7169,11 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             free(eng->pr_tls_pend[i]);
             eng->pr_tls_pend[i] = NULL;
         }
+        /* 7b：h2 事件会话随槽位释放（fd/tls_conn 由本段与 nb 清理段处理） */
+        if (eng->pr_tls_h2ev && eng->pr_tls_h2ev[i]) {
+            nl_px_h2u_ev_destroy(eng->pr_tls_h2ev[i]);
+            eng->pr_tls_h2ev[i] = NULL;
+        }
         if (eng->pr_state[i] & PR_ST_ACTIVE) {
             if (eng->pr_state[i] & PR_ST_TLS) {
                 /* fd 由隧道线程关闭，这里只清槽位，避免 close 已关闭/复用的 fd */
@@ -7110,6 +7271,12 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_tls_pend = NULL;
     free(eng->pr_tls_pend_len); eng->pr_tls_pend_len = NULL;
     free(eng->pr_tls_pend_off); eng->pr_tls_pend_off = NULL;
+    if (eng->pr_tls_h2ev) {
+        for (int i = 0; i < eng->cap; i++)
+            if (eng->pr_tls_h2ev[i]) nl_px_h2u_ev_destroy(eng->pr_tls_h2ev[i]);
+        free(eng->pr_tls_h2ev);
+    }
+    eng->pr_tls_h2ev = NULL;
     free(eng->pr_dns_req);     eng->pr_dns_req = NULL;
     if (eng->pr_tls_hdl) {
         int threads_left = __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE);

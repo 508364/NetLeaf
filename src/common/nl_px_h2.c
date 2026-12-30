@@ -1818,6 +1818,440 @@ static const char* nl_h2_reason(int status) {
     }
 }
 
+/* ============================================================
+ * 7b：上游 H2 交换 —— 事件化步进出实现
+ *
+ * 与 nl_px_h2_upstream_run 同一份帧语义，但把整段顺序流程拆成
+ * 显式状态机；TLS 读写只做非阻塞 conn_read/conn_write，WANT 时
+ * 把"正在做什么"记在状态里，下次 step 从断点继续。
+ *
+ * 状态：
+ *   S_PREFACE   写预流+本端 SETTINGS（写缓冲 outq 续发）
+ *   S_SETTINGS  读对端 SETTINGS（帧级增量：9 字节头 + payload）
+ *   S_HEADERS   写请求 HEADERS/CONTINUATION（编码一次入 outq）
+ *   S_BODY      按窗口写 DATA（窗口耗尽转读帧推进）
+ *   S_RESP      读响应帧直到 END_STREAM
+ *   S_DONE      还原 HTTP/1.1 响应到 resp 缓冲
+ *
+ * 写路径统一走 outq（动态缓冲 + 偏移）：conn_write WANT 时保留余量，
+ * 返回 WANT_WRITE；读路径统一走 inq（帧头/载荷两段增量）。
+ * dispatch 内的即时回帧（SETTINGS ACK/PING ACK/WINDOW_UPDATE）也入
+ * outq——因此 dispatch 改为"只累积不写"，由 step 统一排空 outq。
+ * ============================================================ */
+
+/* 事件化会话：复用 nl_h2u 的帧/窗口/hpack 状态，另加 IO 断点 */
+struct nl_px_h2u_ev {
+    nl_h2u u;                 /* 帧逻辑状态（api/conn/up_fd/窗口/hpack/响应累积） */
+    nl_px_tls_api api_copy;   /* api 按值拷贝：调用方的栈上 api 在其返回后失效
+                               * （实测传栈地址时函数指针槽被栈复用写坏→SIGBUS）*/
+    int state;
+    /* 写缓冲（预流/SETTINGS/HEADERS/DATA/ACK 全部排队于此） */
+    char* outq; size_t out_len, out_cap, out_off;
+    /* 读缓冲：帧头 9 字节 + 载荷（<=16384）增量收 */
+    uint8_t in_hdr[9]; size_t in_hdr_got;
+    size_t in_pay_got; struct nl_h2_frame_header in_h;
+    int in_phase;             /* 0=收头 1=收载荷 */
+    /* 请求（initial 拷贝，body 指针指向 req_buf 内） */
+    char* req_buf; size_t req_len;
+    nl_h2u_req req;
+    size_t body_sent;
+    int got_settings;
+    /* 响应还原缓冲 */
+    char* resp; size_t resp_len;
+    int failed;
+};
+
+#define H2EV_PREFACE  0
+#define H2EV_SETTINGS 1
+#define H2EV_HEADERS  2
+#define H2EV_BODY     3
+#define H2EV_RESP     4
+#define H2EV_DONE     5
+
+/* outq 追加（失败返回 -1） */
+static int nl_h2ev_out(nl_px_h2u_ev_t* ev, const void* p, size_t n) {
+    if (ev->out_len + n > ev->out_cap) {
+        size_t nc = ev->out_cap ? ev->out_cap : 4096;
+        while (nc < ev->out_len + n) nc *= 2;
+        char* nb = (char*)realloc(ev->outq, nc);
+        if (!nb) return -1;
+        ev->outq = nb; ev->out_cap = nc;
+    }
+    memcpy(ev->outq + ev->out_len, p, n);
+    ev->out_len += n;
+    return 0;
+}
+
+static int nl_h2ev_out_frame(nl_px_h2u_ev_t* ev, uint8_t type, uint8_t flags,
+                             uint32_t sid, const void* payload, size_t len) {
+    uint8_t hdr[9];
+    struct nl_h2_frame_header h;
+    h.length = (uint32_t)len;
+    h.type = type;
+    h.flags = flags;
+    h.stream_id = sid & 0x7FFFFFFFu;
+    h2_frame_header_write(hdr, &h);
+    if (nl_h2ev_out(ev, hdr, 9) != 0) return -1;
+    if (len > 0 && nl_h2ev_out(ev, payload, len) != 0) return -1;
+    return 0;
+}
+
+/* 排空 outq：非阻塞 conn_write；WANT 返回 2，错误 -1，排空 0 */
+static int nl_h2ev_flush(nl_px_h2u_ev_t* ev) {
+    while (ev->out_off < ev->out_len) {
+        int w = ev->u.api->conn_write(ev->u.conn, ev->outq + ev->out_off,
+                                      (int)(ev->out_len - ev->out_off));
+        if (w > 0) { ev->out_off += (size_t)w; continue; }
+        if (w == 0) return 2;   /* WANT_WRITE */
+        return -1;
+    }
+    ev->out_len = ev->out_off = 0;
+    return 0;
+}
+
+/* dispatch 的"只累积不写"版：与 nl_h2u_dispatch 同语义，但即时回帧
+ * （SETTINGS ACK / PING ACK / WINDOW_UPDATE）改入 outq。返回 0 正常、-1 错误。 */
+static int nl_h2ev_dispatch(nl_px_h2u_ev_t* ev, const struct nl_h2_frame_header* h,
+                            const uint8_t* p, size_t n) {
+    nl_h2u* u = &ev->u;
+    uint32_t sid = h->stream_id & 0x7FFFFFFFu;
+    switch (h->type) {
+    case H2_TYPE_SETTINGS:
+        if (!(h->flags & H2_FLAG_ACK)) {
+            if (nl_h2u_apply_settings(u, p, n) != 0) return -1;
+            if (nl_h2ev_out_frame(ev, H2_TYPE_SETTINGS, H2_FLAG_ACK, 0, NULL, 0) != 0)
+                return -1;
+            ev->got_settings = 1;
+        }
+        return 0;
+    case H2_TYPE_PING:
+        if (n == 8 && !(h->flags & H2_FLAG_ACK))
+            if (nl_h2ev_out_frame(ev, H2_TYPE_PING, H2_FLAG_ACK, 0, p, 8) != 0)
+                return -1;
+        return 0;
+    case H2_TYPE_WINDOW_UPDATE: {
+        if (n != 4) return -1;
+        uint32_t inc = (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                        ((uint32_t)p[2] << 8) | (uint32_t)p[3]) & 0x7FFFFFFFu;
+        if (inc == 0) return 0;
+        if (sid == 0) {
+            u->conn_window += (int)inc;
+            if (u->conn_window < 0 || u->conn_window > 0x7FFFFFFF) u->conn_window = 0x7FFFFFFF;
+        } else {
+            u->stream_window += (int)inc;
+            if (u->stream_window < 0 || u->stream_window > 0x7FFFFFFF) u->stream_window = 0x7FFFFFFF;
+        }
+        return 0;
+    }
+    case H2_TYPE_RST_STREAM:
+        return -1;
+    case H2_TYPE_GOAWAY:
+        if (!u->resp_done) return -1;
+        return 0;
+    case H2_TYPE_DATA: {
+        size_t off = 0, dlen = n;
+        if (h->flags & H2_FLAG_PADDED) {
+            if (n < 1) return -1;
+            size_t pad = p[0];
+            off = 1;
+            if (pad + 1 > n) return -1;
+            dlen = n - 1 - pad;
+        }
+        if (u->blen + dlen > NL_H2_MAX_BODY) return -1;
+        if (nl_h2_buf_append(&u->body, &u->blen, &u->bcap, p + off, dlen) != 0)
+            return -1;
+        if (dlen > 0) {
+            uint8_t inc[4] = { 0, 0, (uint8_t)((dlen >> 8) & 0xFF), (uint8_t)(dlen & 0xFF) };
+            if (nl_h2ev_out_frame(ev, H2_TYPE_WINDOW_UPDATE, 0, 0, inc, 4) != 0) return -1;
+            if (nl_h2ev_out_frame(ev, H2_TYPE_WINDOW_UPDATE, 0, sid, inc, 4) != 0) return -1;
+        }
+        if (h->flags & H2_FLAG_END_STREAM) u->resp_done = 1;
+        return 0;
+    }
+    case H2_TYPE_HEADERS: {
+        if (u->pend_sid != 0) return -1;
+        size_t start = 0, end = n;
+        if (h->flags & H2_FLAG_PADDED) {
+            if (n < 1) return -1;
+            size_t pad = (size_t)p[0];
+            start = 1;
+            if (start + pad > end) return -1;
+            end -= pad;
+        }
+        if (h->flags & H2_FLAG_PRIORITY) {
+            if (end < start + 5) return -1;
+            start += 5;
+        }
+        if (end < start) return -1;
+        if (h->flags & H2_FLAG_END_STREAM) u->resp_done = 1;
+        if (h->flags & H2_FLAG_END_HEADERS)
+            return nl_h2u_decode(u, p + start, end - start);
+        u->pend_len = 0;
+        u->pend_sid = sid;
+        return nl_h2_buf_append(&u->pend, &u->pend_len, &u->pend_cap,
+                                p + start, end - start);
+    }
+    case H2_TYPE_CONTINUATION:
+        if (u->pend_sid == 0 || sid != u->pend_sid) return -1;
+        if (nl_h2_buf_append(&u->pend, &u->pend_len, &u->pend_cap, p, n) != 0)
+            return -1;
+        if (u->pend_len > NL_H2_MAX_BLOCK) return -1;
+        if (h->flags & H2_FLAG_END_HEADERS) {
+            u->pend_sid = 0;
+            int r = nl_h2u_decode(u, u->pend, u->pend_len);
+            u->pend_len = 0;
+            return r;
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* 增量收一帧：返回 1=完整帧已就绪（in_h/fbuf），2=WANT_READ，-1=错误/EOF */
+static int nl_h2ev_read_frame(nl_px_h2u_ev_t* ev) {
+    nl_h2u* u = &ev->u;
+    for (;;) {
+        if (ev->in_phase == 0) {
+            while (ev->in_hdr_got < 9) {
+                int r = u->api->conn_read(u->conn, ev->in_hdr + ev->in_hdr_got,
+                                          (int)(9 - ev->in_hdr_got));
+                if (r > 0) { ev->in_hdr_got += (size_t)r; continue; }
+                if (r == 0) return 2;
+                return -1;
+            }
+            h2_frame_header_read(ev->in_hdr, &ev->in_h);
+            if (ev->in_h.length > 16384) return -1;
+            ev->in_pay_got = 0;
+            ev->in_phase = 1;
+            if (ev->in_h.length == 0) { ev->in_phase = 0; ev->in_hdr_got = 0; return 1; }
+        }
+        while (ev->in_pay_got < ev->in_h.length) {
+            int r = u->api->conn_read(u->conn, u->fbuf + ev->in_pay_got,
+                                      (int)(ev->in_h.length - ev->in_pay_got));
+            if (r > 0) { ev->in_pay_got += (size_t)r; continue; }
+            if (r == 0) return 2;
+            return -1;
+        }
+        ev->in_phase = 0; ev->in_hdr_got = 0;
+        return 1;
+    }
+}
+
+nl_px_h2u_ev_t* nl_px_h2u_ev_create(intptr_t upstream_fd, void* tls_conn,
+                                    const nl_px_tls_api* api,
+                                    const char* initial, int initial_len,
+                                    int idle_timeout_ms) {
+    if (!api || !tls_conn || !api->conn_read || !api->conn_write ||
+        !initial || initial_len <= 0) return NULL;
+    nl_px_h2u_ev_t* ev = (nl_px_h2u_ev_t*)calloc(1, sizeof(*ev));
+    if (!ev) return NULL;
+    ev->u.up_fd = upstream_fd;
+    ev->u.conn = tls_conn;
+    ev->api_copy = *api;      /* 深拷贝函数表，与栈帧生命周期解耦 */
+    ev->u.api = &ev->api_copy;
+    ev->u.idle_ms = idle_timeout_ms > 0 ? idle_timeout_ms : NL_H2_DEFAULT_IDLE;
+    ev->u.conn_window = 65535;
+    ev->u.stream_window = 65535;
+    ev->u.max_frame = 16384;
+    ev->req_buf = (char*)malloc((size_t)initial_len);
+    ev->u.fbuf = (uint8_t*)malloc(16384);
+    if (!ev->req_buf || !ev->u.fbuf) { nl_px_h2u_ev_destroy(ev); return NULL; }
+    memcpy(ev->req_buf, initial, (size_t)initial_len);
+    ev->req_len = (size_t)initial_len;
+    if (nl_h2u_parse_req(ev->req_buf, ev->req_len, &ev->req) != 0) {
+        nl_px_h2u_ev_destroy(ev); return NULL;
+    }
+    hpack_init(&ev->u.dec);
+    hpack_init(&ev->u.enc);
+    ev->u.enc.max_dynamic_table_size = 0;
+    ev->state = H2EV_PREFACE;
+    return ev;
+}
+
+void nl_px_h2u_ev_destroy(nl_px_h2u_ev_t* ev) {
+    if (!ev) return;
+    free(ev->outq);
+    free(ev->req_buf);
+    free(ev->req.hdrs);
+    free(ev->resp);
+    free(ev->u.fbuf);
+    free(ev->u.hdrs);
+    free(ev->u.body);
+    free(ev->u.pend);
+    hpack_free(&ev->u.dec);
+    hpack_free(&ev->u.enc);
+    free(ev);
+}
+
+const char* nl_px_h2u_ev_response(nl_px_h2u_ev_t* ev, size_t* len) {
+    if (!ev || ev->state != H2EV_DONE || !ev->resp) { if (len) *len = 0; return NULL; }
+    if (len) *len = ev->resp_len;
+    return ev->resp;
+}
+
+/* 编码请求 HEADERS（+CONTINUATION）入 outq。0 成功 -1 失败 */
+static int nl_h2ev_encode_headers(nl_px_h2u_ev_t* ev) {
+    nl_h2u* u = &ev->u;
+    nl_h2u_req* req = &ev->req;
+    size_t cap = NL_H2_MAX_HDR;
+    uint8_t* block = (uint8_t*)malloc(cap);
+    if (!block) return -1;
+    size_t off = 0;
+    int n = hpack_encode_header(&u->enc, block + off, cap - off, ":method",
+                                req->method[0] ? req->method : "GET");
+    if (n <= 0) { free(block); return -1; }
+    off += (size_t)n;
+    n = hpack_encode_header(&u->enc, block + off, cap - off, ":scheme", "https");
+    if (n <= 0) { free(block); return -1; }
+    off += (size_t)n;
+    n = hpack_encode_header(&u->enc, block + off, cap - off, ":authority",
+                            req->host[0] ? req->host : "localhost");
+    if (n <= 0) { free(block); return -1; }
+    off += (size_t)n;
+    n = hpack_encode_header(&u->enc, block + off, cap - off, ":path",
+                            req->path[0] ? req->path : "/");
+    if (n <= 0) { free(block); return -1; }
+    off += (size_t)n;
+    size_t p = 0;
+    char name[MAX_HEADER_NAME], value[MAX_HEADER_VALUE];
+    while (p < req->hlen) {
+        int rr = nl_h2_next_header(req->hdrs, req->hlen, &p, name, sizeof(name),
+                                   value, sizeof(value));
+        if (rr <= 0) break;
+        if (nl_h2_skip_req_header(name)) continue;
+        n = hpack_encode_header(&u->enc, block + off, cap - off, name, value);
+        if (n > 0) off += (size_t)n;
+    }
+    int end_stream = (req->blen == 0) ? H2_FLAG_END_STREAM : 0;
+    size_t first = off < (size_t)u->max_frame ? off : (size_t)u->max_frame;
+    if (nl_h2ev_out_frame(ev, H2_TYPE_HEADERS,
+                          (uint8_t)((first < off ? 0 : H2_FLAG_END_HEADERS) | end_stream),
+                          1, block, first) != 0) {
+        free(block); return -1;
+    }
+    size_t sent_h = first;
+    while (sent_h < off) {
+        size_t take = off - sent_h;
+        if (take > 16384) take = 16384;
+        int last = (sent_h + take >= off);
+        if (nl_h2ev_out_frame(ev, H2_TYPE_CONTINUATION,
+                              last ? H2_FLAG_END_HEADERS : 0, 1,
+                              block + sent_h, take) != 0) {
+            free(block); return -1;
+        }
+        sent_h += take;
+    }
+    free(block);
+    return 0;
+}
+
+/* 还原 HTTP/1.1 响应到 ev->resp */
+static int nl_h2ev_build_response(nl_px_h2u_ev_t* ev) {
+    nl_h2u* u = &ev->u;
+    int status = u->status > 0 ? u->status : 502;
+    char head[512];
+    int hn = snprintf(head, sizeof(head),
+                      "HTTP/1.1 %d %s\r\nContent-Length: %zu\r\nConnection: close\r\n",
+                      status, nl_h2_reason(status), u->blen);
+    if (hn <= 0) return -1;
+    size_t total = (size_t)hn + u->hlen + 2 + u->blen;
+    ev->resp = (char*)malloc(total);
+    if (!ev->resp) return -1;
+    size_t off = 0;
+    memcpy(ev->resp + off, head, (size_t)hn); off += (size_t)hn;
+    if (u->hlen) { memcpy(ev->resp + off, u->hdrs, u->hlen); off += u->hlen; }
+    memcpy(ev->resp + off, "\r\n", 2); off += 2;
+    if (u->blen) { memcpy(ev->resp + off, u->body, u->blen); off += u->blen; }
+    ev->resp_len = off;
+    return 0;
+}
+
+int nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev) {
+    if (!ev) return NL_PX_H2U_EV_ERR;
+    if (ev->failed) return NL_PX_H2U_EV_ERR;
+    if (ev->state == H2EV_DONE) return NL_PX_H2U_EV_DONE;
+    nl_h2u* u = &ev->u;
+
+    for (;;) {
+        /* 先排空写队列（任何状态都可能积压 ACK/窗口更新/请求帧） */
+        int fr = nl_h2ev_flush(ev);
+        if (fr == 2) return NL_PX_H2U_EV_WANT_WRITE;
+        if (fr < 0) { ev->failed = 1; return NL_PX_H2U_EV_ERR; }
+
+        switch (ev->state) {
+        case H2EV_PREFACE: {
+            static const char pre[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            if (nl_h2ev_out(ev, pre, sizeof(pre) - 1) != 0 ||
+                nl_h2ev_out_frame(ev, H2_TYPE_SETTINGS, 0, 0, NULL, 0) != 0) {
+                ev->failed = 1; return NL_PX_H2U_EV_ERR;
+            }
+            ev->state = H2EV_SETTINGS;
+            continue;   /* 回到顶部排空 */
+        }
+        case H2EV_SETTINGS:
+        case H2EV_RESP: {
+            int rr = nl_h2ev_read_frame(ev);
+            if (rr == 2) return NL_PX_H2U_EV_WANT_READ;
+            if (rr < 0) { ev->failed = 1; return NL_PX_H2U_EV_ERR; }
+            if (nl_h2ev_dispatch(ev, &ev->in_h, u->fbuf, ev->in_h.length) != 0) {
+                ev->failed = 1; return NL_PX_H2U_EV_ERR;
+            }
+            if (ev->state == H2EV_SETTINGS) {
+                if (ev->got_settings) {
+                    if (nl_h2ev_encode_headers(ev) != 0) {
+                        ev->failed = 1; return NL_PX_H2U_EV_ERR;
+                    }
+                    ev->state = H2EV_HEADERS;
+                }
+            } else if (u->resp_done) {
+                if (nl_h2ev_build_response(ev) != 0) {
+                    ev->failed = 1; return NL_PX_H2U_EV_ERR;
+                }
+                ev->state = H2EV_DONE;
+                return NL_PX_H2U_EV_DONE;
+            }
+            continue;   /* 排空 dispatch 产生的回帧后继续读 */
+        }
+        case H2EV_HEADERS:
+            /* HEADERS 已入 outq，顶部 flush 排空后进入 body */
+            ev->state = H2EV_BODY;
+            continue;
+        case H2EV_BODY: {
+            if (ev->req.blen == 0 || ev->body_sent >= ev->req.blen || u->resp_done) {
+                ev->state = H2EV_RESP;
+                continue;
+            }
+            int avail = u->conn_window < u->stream_window ? u->conn_window : u->stream_window;
+            if (avail <= 0) {
+                /* 窗口耗尽：读帧推进（可能拿到响应/窗口更新） */
+                int rr = nl_h2ev_read_frame(ev);
+                if (rr == 2) return NL_PX_H2U_EV_WANT_READ;
+                if (rr < 0) { ev->failed = 1; return NL_PX_H2U_EV_ERR; }
+                if (nl_h2ev_dispatch(ev, &ev->in_h, u->fbuf, ev->in_h.length) != 0) {
+                    ev->failed = 1; return NL_PX_H2U_EV_ERR;
+                }
+                continue;
+            }
+            size_t take = ev->req.blen - ev->body_sent;
+            if (take > (size_t)avail) take = (size_t)avail;
+            if (take > (size_t)u->max_frame) take = (size_t)u->max_frame;
+            int last = (ev->body_sent + take >= ev->req.blen);
+            if (nl_h2ev_out_frame(ev, H2_TYPE_DATA, last ? H2_FLAG_END_STREAM : 0,
+                                  1, ev->req.body + ev->body_sent, take) != 0) {
+                ev->failed = 1; return NL_PX_H2U_EV_ERR;
+            }
+            u->conn_window -= (int)take;
+            u->stream_window -= (int)take;
+            ev->body_sent += take;
+            continue;   /* 排空 DATA 后继续 */
+        }
+        default:
+            ev->failed = 1; return NL_PX_H2U_EV_ERR;
+        }
+    }
+}
+
 int nl_px_h2_upstream_run(intptr_t client_fd, intptr_t upstream_fd,
                           void* tls_conn, const nl_px_tls_api* api,
                           const char* initial, int initial_len,

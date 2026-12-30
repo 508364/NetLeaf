@@ -364,6 +364,48 @@ int main(void) {
         }
     }
 
+    /* g. h2 上游（ALPN=h2）事件中继：7b 步进出路径
+     *（DISABLE_UPSTREAM_H2 置 0 而非 unsetenv：nlh_env_on 只认 '1'/'y'，
+     *  unsetenv 会改 environ，与引擎线程的 getenv 并发不安全） */
+    {
+        setenv("NETLEAF_DISABLE_UPSTREAM_H2", "0", 1);
+        int c = open_client(web_port);
+        expect("g: h2 客户端建连", c >= 0);
+        char buf[8192];
+        size_t n = 0;
+        if (c >= 0) {
+            expect("g: 发送 GET /hello（h2 上游）", send_get(c, "/hello") == 0);
+            n = recv_all_slow(c, buf, sizeof(buf) - 1, 0);
+            buf[n] = '\0';
+            close(c);
+        }
+        expect("g: h2 事件中继 200 + body",
+               n > 0 && strstr(buf, "200") && strstr(buf, "relay-upstream-ok"));
+        expect("g: 日志确认 h2 事件模式", logs_contain("TLS h2 relay event mode"));
+        /* h2 大响应（验证 DATA 多帧 + 窗口更新路径） */
+        int c2 = open_client(web_port);
+        size_t n2 = 0;
+        if (c2 >= 0) {
+            expect("g: 发送 GET /big（h2）", send_get(c2, "/big") == 0);
+            char* big = (char*)malloc(BIG_SZ + 4096);
+            n2 = recv_all_slow(c2, big, BIG_SZ + 4096, 0);
+            int body_ok = 0;
+            if (n2 >= BIG_SZ) {
+                char* sep = strstr(big, "\r\n\r\n");
+                if (sep) {
+                    char* body = sep + 4;
+                    body_ok = (n2 - (size_t)(body - big)) >= BIG_SZ &&
+                              memcmp(body, g_big_body, BIG_SZ) == 0;
+                }
+            }
+            expect("g: h2 512KB 响应完整", body_ok);
+            free(big);
+            close(c2);
+        }
+        /* 恢复 http/1.1 保持后续（stop 用例）与既有语义 */
+        setenv("NETLEAF_DISABLE_UPSTREAM_H2", "1", 1);   /* 恢复 http/1.1 */
+    }
+
     /* f. 中继在途时 stop：及时返回、不挂死 */
     {
         int c = open_client(web_port);

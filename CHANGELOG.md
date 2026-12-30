@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7b（2026-12-30）
+
+### Web 引擎 h2 上游事件中继（Linux，opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/common/nl_px_h2.{h,c}`：新增上游 H2 交换步进出接口（`nl_px_h2u_ev_create/step/response/destroy`）——与 `nl_px_h2_upstream_run` 同一份帧语义（预流/SETTINGS/HEADERS/CONTINUATION/DATA 窗口推进/响应帧累积/HPACK 还原），拆成显式状态机；TLS 读写只做非阻塞 `conn_read/conn_write`，WANT 时返回方向由调用方挂事件。**关键修复**：`ev->u.api` 原指向调用方栈上 `nl_px_tls_api`，栈帧返回后被复用写坏函数指针（实测 `conn_read=0x4` → SIGBUS）——改为按值深拷贝 `api_copy`，与栈生命周期解耦（三平台公共层受益）。
+- `src/linux/netleaf_linux.c`：ALPN=h2 上游握手完成后不再移交隧道线程 `nl_px_h2_upstream_run`，改由引擎 epoll 事件驱动 `pr_tls_h2_step`（复用 6i 的 remain/EPOLLOUT 补发路径写回 HTTP/1.1 响应；DONE 一次性消费响应，remain>0 期间不再推进 step 且摘上游关注防迟到事件错走字节中继）；新增 `pr_tls_h2ev` 槽位数组（free_slot/退出清理/destroy 统一收口）。h2c 明文桥与默认线程模式不变。
+- `test/test_tls_relay_event.c`：g 用例新增（h2 上游 200+body、512KB 大响应多帧 DATA+窗口更新、日志确认事件模式；用 `setenv("0")` 而非 `unsetenv` 避免与引擎线程 getenv 并发改 environ），断言 20→26。
+- 验证：TlsRelayEventTest 26/26 ×5 连跑稳定（此前 SIGBUS/SIGSEGV 经 core dump + 双层插桩定位为 api 栈地址野指针）；公共层独立驱动程序验证 DONE 72 字节响应正确；glibc/musl 全量 `ctest` 各 25 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-7b`。
+
 ## v3.1.2-12/30-7a（2026-12-30）
 
 ### legacy worker 池反代建连限时化（三平台）

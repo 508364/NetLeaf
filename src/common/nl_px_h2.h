@@ -71,6 +71,36 @@ int nl_px_h2_upstream_run(intptr_t client_fd, intptr_t upstream_fd,
                           const char* initial, int initial_len,
                           int idle_timeout_ms);
 
+/*
+ * 上游 H2 交换 —— 事件化步进出接口（7b，opt-in 由平台决定）。
+ * 与 upstream_run 同一份帧逻辑（nl_h2u），但不阻塞：每次 step 推进
+ * 当前能推进的部分，WANT 时返回 WANT_READ/WANT_WRITE 由调用方挂事件。
+ *
+ * 生命周期：
+ *   nl_px_h2u_ev_create  解析 initial、建会话（不建连、不写 fd）；
+ *   nl_px_h2u_ev_step    推进；返回 NL_PX_H2U_EV_DONE/ERR/WANT_*；
+ *   nl_px_h2u_ev_response DONE 后取还原的 HTTP/1.1 响应（头+体连续缓冲）；
+ *   nl_px_h2u_ev_destroy 释放会话（不关 fd、不释放 tls_conn——所有权在平台）。
+ *
+ * step 内部对 TLS 会话只做非阻塞 conn_read/conn_write；对客户端 fd 的
+ * 响应写回不在 step 内做（平台拿 response 自行非阻塞写）。
+ */
+#define NL_PX_H2U_EV_DONE       0   /* 交换完成，response 可取 */
+#define NL_PX_H2U_EV_ERR      (-1)  /* 协议/内存/对端错误（平台回 502） */
+#define NL_PX_H2U_EV_WANT_READ  1   /* 等上游可读 */
+#define NL_PX_H2U_EV_WANT_WRITE 2   /* 等上游可写 */
+
+typedef struct nl_px_h2u_ev nl_px_h2u_ev_t;
+
+nl_px_h2u_ev_t* nl_px_h2u_ev_create(intptr_t upstream_fd, void* tls_conn,
+                                    const nl_px_tls_api* api,
+                                    const char* initial, int initial_len,
+                                    int idle_timeout_ms);
+int  nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev);
+/* DONE 后有效：返回完整 HTTP/1.1 响应（头+体），*len 为总长；ERR 返回 NULL */
+const char* nl_px_h2u_ev_response(nl_px_h2u_ev_t* ev, size_t* len);
+void nl_px_h2u_ev_destroy(nl_px_h2u_ev_t* ev);
+
 #ifdef __cplusplus
 }
 #endif
