@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7f（2026-12-30）
+
+### 性能/占用/体积专项（第一轮）
+
+- **热路径 stdout 收敛**（三平台，Linux/macOS 各 24 处 `printf` → `nl_log`）：路由注册/移除/更新、HTML/Vue/JSON 文件路由、redirect、`set_redirect_type` 警告——注册路径不再每次打到 stdout（多一次 IO 且不可控），统一进日志系统（级别过滤、文件落盘、callback 皆生效）。保留项：`nl_print_modules`（公开调试 API）、Windows encoding 转码输出（语义即打印）。
+- **体积/占用账本**（文档化决策依据）：`libnetleaf` 518KB（.text 261K / .rodata 19K / BSS 含 H2 huff 表 6K）；模块 SO 独立可选（vue/autoroute/autocomplete/errorpage/lang 等 ~72-79K each，不装即不占）；Linux 引擎 per-slot 常驻 ~269B（cap=ncpu×64≤4096 → 最坏 ~1MiB），hbuf 8K/hbuf_out 8K/up_buf 64K 均懒分配仅活跃连接产生；`-O2 + LTO` 已启用，无肥大符号（最大 `nl_web_proxy_engine` 12K 合理）。
+- **专项结论**：体积与内存本已三层收敛（Release flags/模块拆分/懒分配），无需为进一步压体积砍准确性——新 goal 口径以账本透明 + 移除无效 IO 为第一轮交付。
+- 验证：WebEngineTest 160/160、TlsRelayEventTest 26/26；glibc/musl 全量 25 项（见验证记录）；MinGW/clang 0 错误。
+- 版本号：`3.1.2-12/30-7f`。
+
 ## v3.1.2-12/30-7e（2026-12-30）
 
 ### Web 引擎 h2 上游事件中继 Windows IOCP 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）

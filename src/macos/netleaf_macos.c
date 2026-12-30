@@ -7498,7 +7498,7 @@ int nl_web_add_html_file(nl_web_server_t* server, const char* path, const char* 
     
     FILE* fp = fopen(abs_path, "rb");
     if (!fp) {
-        printf("Error: File not found: %s\n", abs_path);
+        nl_log(NL_LOG_ERROR, "Web: file route source not found: %s", abs_path);
         return NL_EFILE;
     }
     fclose(fp);
@@ -7524,7 +7524,7 @@ int nl_web_add_html_file(nl_web_server_t* server, const char* path, const char* 
     nl_route_hash_insert_simple(server, route);
     pthread_mutex_unlock(&server->mutex);
     
-    printf("Added HTML file route: %s -> %s (hot reload)\n", path, abs_path);
+    nl_log(NL_LOG_INFO, "Web: added HTML file route %s -> %s (hot reload)", path, abs_path);
     return NL_OK;
 }
 
@@ -7539,7 +7539,7 @@ int nl_web_add_vue_file(nl_web_server_t* server, const char* path, const char* f
     
     FILE* fp = fopen(abs_path, "rb");
     if (!fp) {
-        printf("Error: File not found: %s\n", abs_path);
+        nl_log(NL_LOG_ERROR, "Web: file route source not found: %s", abs_path);
         return NL_EFILE;
     }
     fclose(fp);
@@ -7565,7 +7565,7 @@ int nl_web_add_vue_file(nl_web_server_t* server, const char* path, const char* f
     nl_route_hash_insert_simple(server, route);
     pthread_mutex_unlock(&server->mutex);
     
-    printf("Added Vue file route: %s -> %s (hot reload)\n", path, abs_path);
+    nl_log(NL_LOG_INFO, "Web: added Vue file route %s -> %s (hot reload)", path, abs_path);
     return NL_OK;
 }
 
@@ -7580,7 +7580,7 @@ int nl_web_add_json_file(nl_web_server_t* server, const char* path, const char* 
     
     FILE* fp = fopen(abs_path, "rb");
     if (!fp) {
-        printf("Error: File not found: %s\n", abs_path);
+        nl_log(NL_LOG_ERROR, "Web: file route source not found: %s", abs_path);
         return NL_EFILE;
     }
     fclose(fp);
@@ -7606,7 +7606,7 @@ int nl_web_add_json_file(nl_web_server_t* server, const char* path, const char* 
     nl_route_hash_insert_simple(server, route);
     pthread_mutex_unlock(&server->mutex);
     
-    printf("Added JSON file route: %s -> %s (hot reload)\n", path, abs_path);
+    nl_log(NL_LOG_INFO, "Web: added JSON file route %s -> %s (hot reload)", path, abs_path);
     return NL_OK;
 }
 
@@ -7635,7 +7635,7 @@ void nl_web_add_redirect_302(nl_web_server_t* server, const char* path, const ch
     }
     pthread_mutex_unlock(&server->mutex);
     
-    printf("Added redirect: %s -> %s (302)\n", path, target_url);
+    nl_log(NL_LOG_INFO, "Web: added redirect %s -> %s (302)", path, target_url);
 }
 
 /* 第206轮：注册 WebSocket 端点（HTTP/WS 同端口）。路径精确匹配（查表时剥
@@ -7670,7 +7670,7 @@ int nl_web_add_ws(nl_web_server_t* server, const char* path,
 void nl_web_set_redirect_type(nl_web_server_t* server, nl_redirect_type_t type) {
     if (!server) return;
     if (type != NL_REDIRECT_PERMANENT && type != NL_REDIRECT_TEMPORARY) {
-        printf("nl_web_set_redirect_type: invalid type %d, keeping %d\n",
+        nl_log(NL_LOG_WARN, "Web: set_redirect_type invalid %d, keeping %d",
                (int)type, (int)server->redirect_type);
         return;
     }
@@ -7776,7 +7776,7 @@ static int nl_web_add_proxy_common(nl_web_server_t* server, const char* path,
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
         pthread_mutex_unlock(&server->mutex);
-        printf("Added proxy route: %s -> %s%s%s (%d)\n", path, route->upstream,
+        nl_log(NL_LOG_INFO, "Web: added proxy route %s -> %s%s%s (%d)", path, route->upstream,
                up_uri[0] ? " " : "", up_uri[0] ? up_uri : "", port);
         return NL_OK;
     }
@@ -7874,7 +7874,7 @@ int nl_web_add_route(nl_web_server_t* server, const char* path, const char* cont
         server->routes = route;
         nl_route_hash_insert_simple(server, route);
         pthread_mutex_unlock(&server->mutex);
-        printf("Added route: %s\n", path);
+        nl_log(NL_LOG_INFO, "Web: added route %s", path);
         return NL_OK;
     }
     pthread_mutex_unlock(&server->mutex);
@@ -7925,7 +7925,7 @@ int nl_web_remove_route(nl_web_server_t* server, const char* path) {
             // 路由已删除，重建 hash 表以剔除指向已释放 route 的指针
             nl_route_hash_rebuild(server);
             pthread_mutex_unlock(&server->mutex);
-            printf("Removed route: %s\n", path);
+            nl_log(NL_LOG_INFO, "Web: removed route %s", path);
             return NL_OK;
         }
         pp = &(*pp)->next;
@@ -7988,7 +7988,7 @@ int nl_web_update_route(nl_web_server_t* server, const char* path, const char* c
                 }
             }
             pthread_mutex_unlock(&server->mutex);
-            printf("Updated route: %s\n", path);
+            nl_log(NL_LOG_INFO, "Web: updated route %s", path);
             return NL_OK;
         }
         route = route->next;
