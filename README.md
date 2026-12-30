@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
+- **LinkAgg 池服务宿主连接事件化（POSIX，opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 时跨进程 FETCH/RESP 数据池宿主连接零线程（pool reactor owner 状态机：增量行解析、空池 tick 重试、写缓冲续发、在途 stop 立即收尾）；Windows 命名管道保持线程。新增 `LinkAggPoolEventTest`（35 断言）固化回归。
 - **Web 引擎 TLS 中继事件化 macOS 同构**：`NETLEAF_WEB_TLS_EVENT=1` 在 macOS kqueue 引擎同构落地（读/写独立 filter、EV_EOF 排空后判定）；防忙等/扫描重试/60s 关闭与 Linux 6i 同口径；h2 仍线程桥、默认不变。
 - **Web 引擎 TLS 中继事件化（Linux，opt-in）**：`NETLEAF_WEB_TLS_EVENT=1` 时 HTTPS 上游（http/1.1）握手后双向中继进引擎 epoll 状态机（零隧道线程）；慢客户端/慢上游余量挂 EPOLLOUT 补发，防水平触发忙等；h2 仍线程桥、默认线程模式不变。新增 `TlsRelayEventTest`（20 断言）固化回归。
 - **LinkAgg 前端事件化（opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 启用 reactor 前端——accept/读/写全在 owner 线程，拉取型后端零线程等待宿主响应（100ms tick 回送）；HTTP 后端仍线程转发；stop 立即唤醒并补发 503。新增 `LinkAggPullEventTest` 固化事件模式回归。

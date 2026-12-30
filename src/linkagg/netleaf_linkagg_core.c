@@ -1762,6 +1762,329 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_accept_thread) {
 }
 
 // ------------------------------------------------------------------
+// 6k：池服务宿主连接事件化（NETLEAF_LINKAGG_EVENT=1 且 POSIX）。
+// pool 线程即 reactor owner：监听 fd accept 回调建宿主连接状态机，
+// FETCH/RESP 协议逐行增量推进，不再每宿主连接建线程。
+//   - 读：增量 recv 入行缓冲，凑满一行才解析（FETCH → 非阻塞取池）；
+//   - 取池：nl_lagg_pool_try_take（0 超时非阻塞版 pull，复用同一扫描）；
+//     空池挂 WAIT_ITEM，100ms tick 重试直到 FETCH 自带 timeout 到期回 NONE；
+//   - 写：ITEM 头+数据 / NONE / ERR 全部走写缓冲 + WRITE 关注续发；
+//   - RESP：按长度收齐 payload 后 nl_lagg_request_respond（与线程版同语义）；
+//   - stop：nl_reactor_stop 唤醒 owner，收尾释放持有请求并关全部连接。
+// Windows 命名管道句柄不是 reactor fd，保持线程模式（ fe_event_mode 同理
+// 只影响前端；池事件模式由 pool_event_mode 单独判定）。
+// ------------------------------------------------------------------
+#ifndef _WIN32
+#include "ipc/netleaf_ipc_internal.h"
+
+typedef struct nl_lagg_pool_ev {
+    nl_lagg_server_t* server;
+    nl_ipc_conn_t* conn;            // 底层连接（owner 独占；close 走 nl_ipc_close_nowait）
+    int fd;                         // conn->sock_fd 缓存（reactor 注册用）
+    // 行缓冲（增量读）
+    char line[NL_LAGG_IPC_LINE_MAX];
+    size_t line_len;
+    // 状态机
+    int phase;                      // PE_LINE / PE_WAIT_ITEM / PE_RESP_LINE / PE_PAYLOAD / PE_WRITE
+    char endpoint[512];
+    long long fetch_deadline;       // WAIT_ITEM 截止（FETCH timeout）
+    nl_lagg_request_t* req;         // 已取到的请求（宿主引用）
+    uint64_t req_id;
+    char* payload; size_t payload_len; size_t payload_got;
+    // 写缓冲
+    char* wbuf; size_t wlen; size_t woff;
+    long long last_ms;
+    struct nl_lagg_pool_ev* next;
+} nl_lagg_pool_ev_t;
+
+#define PE_LINE       0   // 等 FETCH/BYE 行
+#define PE_WAIT_ITEM  1   // 池空，tick 重试取池
+#define PE_RESP_LINE  2   // ITEM 已发，等 RESP/DROP/BYE 行
+#define PE_PAYLOAD    3   // 收 RESP payload
+#define PE_WRITE      4   // 写缓冲续发中
+
+// 非阻塞取池：与 nl_lagg_pull 同一扫描逻辑，timeout=0（不等待）。
+static nl_lagg_request_t* nl_lagg_pool_try_take(nl_lagg_server_t* server,
+                                                const char* endpoint) {
+    return nl_lagg_pull(server, endpoint, 0);
+}
+
+static void nl_lagg_pe_close(nl_lagg_pool_ev_t* c) {
+    nl_lagg_server_t* s = c->server;
+    nl_reactor_del(s->pool_reactor, (nl_reactor_fd_t)c->fd);
+    if (c->req) { nl_lagg_request_free(c->req); c->req = NULL; }
+    free(c->payload);
+    free(c->wbuf);
+    if (c->conn) nl_ipc_close_nowait(c->conn);
+    nl_lagg_pool_ev_t** pp = &s->pool_evs;
+    while (*pp && *pp != c) pp = &(*pp)->next;
+    if (*pp) *pp = c->next;
+    s->pool_ev_count--;
+    free(c);
+}
+
+// 进入写阶段：buf 所有权转交（写完自动回到 next_phase）
+static void nl_lagg_pe_start_write(nl_lagg_pool_ev_t* c, char* buf, size_t len,
+                                   int next_phase) {
+    free(c->wbuf);
+    c->wbuf = buf; c->wlen = len; c->woff = 0;
+    c->phase = PE_WRITE;
+    c->payload_got = (size_t)next_phase;   // 复用字段暂存写完后继阶段
+    c->last_ms = nl_lagg_now_ms();
+    if (nl_reactor_mod(c->server->pool_reactor, (nl_reactor_fd_t)c->fd,
+                       NL_REACTOR_WRITE) != NL_REACTOR_OK) {
+        nl_lagg_pe_close(c); return;
+    }
+}
+
+static void nl_lagg_pe_send_str(nl_lagg_pool_ev_t* c, const char* s, int next_phase) {
+    size_t n = strlen(s);
+    char* b = (char*)malloc(n ? n : 1);
+    if (!b) { nl_lagg_pe_close(c); return; }
+    memcpy(b, s, n);
+    nl_lagg_pe_start_write(c, b, n, next_phase);
+}
+
+// 取到请求：构造 ITEM 头 + 数据一次性写缓冲
+static void nl_lagg_pe_serve_item(nl_lagg_pool_ev_t* c, nl_lagg_request_t* req) {
+    size_t len = 0;
+    const void* data = nl_lagg_request_get_data(req, &len);
+    uint64_t id = 0;
+    nl_lagg_request_get_id(req, &id);
+    char head[128];
+    int hn = snprintf(head, sizeof(head), "ITEM %llu %zu\n",
+                      (unsigned long long)id, len);
+    if (hn <= 0) { nl_lagg_request_free(req); nl_lagg_pe_close(c); return; }
+    char* buf = (char*)malloc((size_t)hn + len);
+    if (!buf) { nl_lagg_request_free(req); nl_lagg_pe_close(c); return; }
+    memcpy(buf, head, (size_t)hn);
+    if (len > 0) memcpy(buf + hn, data, len);
+    c->req = req; c->req_id = id;
+    nl_lagg_pe_start_write(c, buf, (size_t)hn + len, PE_RESP_LINE);
+}
+
+// 一行就绪（phase 决定语义）。返回 1=连接已关闭。
+static int nl_lagg_pe_on_line(nl_lagg_pool_ev_t* c) {
+    nl_lagg_server_t* s = c->server;
+    const char* line = c->line;
+    if (strcmp(line, "BYE") == 0) { nl_lagg_pe_close(c); return 1; }
+    if (c->phase == PE_LINE) {
+        char cmd[32], endpoint[512];
+        int timeout_ms = 0;
+        if (sscanf(line, "%31s %511s %d", cmd, endpoint, &timeout_ms) < 2 ||
+            strcmp(cmd, "FETCH") != 0) {
+            nl_lagg_pe_send_str(c, "ERR BADLINE\n", PE_LINE);
+            return 0;
+        }
+        if (timeout_ms < 0) timeout_ms = 0;
+        nl_lagg_copy_str(c->endpoint, sizeof(c->endpoint), endpoint);
+        nl_lagg_request_t* req = nl_lagg_pool_try_take(s, endpoint);
+        if (req) { nl_lagg_pe_serve_item(c, req); return 0; }
+        c->phase = PE_WAIT_ITEM;
+        c->fetch_deadline = nl_lagg_now_ms() + timeout_ms;
+        nl_reactor_mod(s->pool_reactor, (nl_reactor_fd_t)c->fd, 0);  // 等待期间不关注
+        return 0;
+    }
+    if (c->phase == PE_RESP_LINE) {
+        char cmd2[32];
+        unsigned long long rid = 0;
+        size_t rlen = 0;
+        if (sscanf(line, "%31s %llu %zu", cmd2, &rid, &rlen) < 3 ||
+            (uint64_t)rid != c->req_id || rlen > NL_LAGG_MAX_RESPONSE_BYTES) {
+            nl_lagg_pe_close(c); return 1;   // 协议错序：与线程版一致断开
+        }
+        if (strcmp(cmd2, "DROP") == 0) {
+            nl_lagg_request_free(c->req); c->req = NULL;
+            c->phase = PE_LINE;
+            nl_reactor_mod(s->pool_reactor, (nl_reactor_fd_t)c->fd, NL_REACTOR_READ);
+            return 0;
+        }
+        if (strcmp(cmd2, "RESP") != 0) { nl_lagg_pe_close(c); return 1; }
+        if (rlen == 0) {
+            nl_lagg_request_respond(c->req, NULL, 0);
+            c->req = NULL;   /* respond 已消耗宿主引用（与线程版一致，不再 free） */
+            c->phase = PE_LINE;
+            nl_reactor_mod(s->pool_reactor, (nl_reactor_fd_t)c->fd, NL_REACTOR_READ);
+            return 0;
+        }
+        c->payload = (char*)malloc(rlen);
+        if (!c->payload) { nl_lagg_pe_close(c); return 1; }
+        c->payload_len = rlen; c->payload_got = 0;
+        c->phase = PE_PAYLOAD;
+        return 0;
+    }
+    nl_lagg_pe_close(c); return 1;
+}
+
+// 可读回调：增量读 → 行/payload 推进
+static void nl_lagg_pe_on_read(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, uint32_t ev) {
+    (void)r; (void)fd;
+    nl_lagg_pool_ev_t* c = (nl_lagg_pool_ev_t*)ud;
+    nl_lagg_server_t* s = c->server;
+    if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED) || (ev & NL_REACTOR_ERROR)) {
+        nl_lagg_pe_close(c); return;
+    }
+    /* WRITE 关注下内核可写事件也会投递到同一 watch（dispatch 不分方向）：
+     * 无 READ 位直接返回，由 on_write 处理，避免 recv EAGAIN 空转。 */
+    if (!(ev & NL_REACTOR_READ)) return;
+    for (;;) {
+        char buf[NL_LAGG_IO_CHUNK];
+        ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            c->last_ms = nl_lagg_now_ms();
+            size_t off = 0;
+            while (off < (size_t)n) {
+                if (c->phase == PE_PAYLOAD) {
+                    size_t take = c->payload_len - c->payload_got;
+                    if (take > (size_t)n - off) take = (size_t)n - off;
+                    memcpy(c->payload + c->payload_got, buf + off, take);
+                    c->payload_got += take; off += take;
+                    if (c->payload_got >= c->payload_len) {
+                        nl_lagg_request_respond(c->req, c->payload, c->payload_len);
+                        c->req = NULL;   /* respond 已消耗宿主引用，不再 free */
+                        free(c->payload); c->payload = NULL;
+                        c->payload_len = c->payload_got = 0;
+                        c->phase = PE_LINE;
+                    }
+                    continue;
+                }
+                // 行模式：逐字节凑行（协议行 ≤512，开销可忽略）
+                char ch = buf[off++];
+                if (ch == '\n') {
+                    while (c->line_len > 0 &&
+                           (c->line[c->line_len - 1] == '\r' || c->line[c->line_len - 1] == ' '))
+                        c->line_len--;
+                    c->line[c->line_len] = '\0';
+                    c->line_len = 0;
+                    if (nl_lagg_pe_on_line(c)) return;   // 连接已关
+                    continue;
+                }
+                if (c->line_len + 1 >= sizeof(c->line)) { nl_lagg_pe_close(c); return; }
+                c->line[c->line_len++] = ch;
+            }
+            continue;   // 水平触发排空
+        }
+        if (n == 0) { nl_lagg_pe_close(c); return; }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+        nl_lagg_pe_close(c); return;
+    }
+}
+
+// 可写回调：续发写缓冲
+static void nl_lagg_pe_on_write(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, uint32_t ev) {
+    (void)r; (void)fd;
+    nl_lagg_pool_ev_t* c = (nl_lagg_pool_ev_t*)ud;
+    nl_lagg_server_t* s = c->server;
+    if ((ev & NL_REACTOR_ERROR) || !__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
+        nl_lagg_pe_close(c); return;
+    }
+    if (!(ev & NL_REACTOR_WRITE)) return;   // 同上：READ 事件不误入写路径
+    while (c->woff < c->wlen) {
+        ssize_t n = send(c->fd, c->wbuf + c->woff, c->wlen - c->woff, 0);
+        if (n > 0) { c->woff += (size_t)n; c->last_ms = nl_lagg_now_ms(); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        nl_lagg_pe_close(c); return;
+    }
+    int next = (int)c->payload_got;   // start_write 暂存的后继阶段
+    free(c->wbuf); c->wbuf = NULL; c->wlen = c->woff = 0;
+    c->payload_got = 0;
+    c->phase = next;
+    if (nl_reactor_mod(s->pool_reactor, (nl_reactor_fd_t)c->fd, NL_REACTOR_READ) != NL_REACTOR_OK) {
+        nl_lagg_pe_close(c); return;
+    }
+}
+
+/* 统一 IO 分派：reactor 每 fd 单回调。按当前阶段路由（写阶段只处理
+ * WRITE；其余只处理 READ），避免同一事件双路重入导致 use-after-free。
+ * 写完成重挂 READ 后水平触发会再投递，不丢数据。 */
+static void nl_lagg_pe_on_io(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, uint32_t ev) {
+    nl_lagg_pool_ev_t* c = (nl_lagg_pool_ev_t*)ud;
+    if (ev & NL_REACTOR_ERROR) { nl_lagg_pe_close(c); return; }
+    if (c->phase == PE_WRITE) {
+        if (ev & NL_REACTOR_WRITE) nl_lagg_pe_on_write(r, fd, ud, ev);
+        return;
+    }
+    if (ev & NL_REACTOR_READ) nl_lagg_pe_on_read(r, fd, ud, ev);
+}
+
+// accept 回调：建宿主连接状态机
+static void nl_lagg_pe_on_accept(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, uint32_t ev) {
+    (void)fd; (void)ev;
+    nl_lagg_server_t* s = (nl_lagg_server_t*)ud;
+    for (;;) {
+        void* conn = NULL;
+        if (nl_ipc_accept_timeout(s->pool_ipc, &conn, 0) != 0 || !conn) return;
+        if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) { nl_ipc_close_nowait(conn); return; }
+        nl_ipc_conn_t* ic = (nl_ipc_conn_t*)conn;
+        nl_lagg_set_nonblocking((nl_lagg_sock_t)ic->sock_fd, 1);
+        nl_lagg_pool_ev_t* c = (nl_lagg_pool_ev_t*)calloc(1, sizeof(*c));
+        if (!c) { nl_ipc_close_nowait(conn); continue; }
+        c->server = s; c->conn = ic; c->fd = ic->sock_fd;
+        c->phase = PE_LINE;
+        c->last_ms = nl_lagg_now_ms();
+        c->next = s->pool_evs; s->pool_evs = c; s->pool_ev_count++;
+        if (nl_reactor_add(r, (nl_reactor_fd_t)c->fd, NL_REACTOR_READ,
+                           nl_lagg_pe_on_io, c) != NL_REACTOR_OK) {
+            nl_lagg_pe_close(c);
+        }
+    }
+}
+
+// 周期 tick：WAIT_ITEM 重试取池 / 空闲超时 / 停止收尾
+static void nl_lagg_pe_tick(nl_reactor_t* r, void* ud) {
+    (void)r;
+    nl_lagg_server_t* s = (nl_lagg_server_t*)ud;
+    long long now = nl_lagg_now_ms();
+    int running = __atomic_load_n(&s->running, __ATOMIC_RELAXED);
+    nl_lagg_pool_ev_t* c = s->pool_evs;
+    while (c) {
+        nl_lagg_pool_ev_t* nx = c->next;
+        if (!running) { nl_lagg_pe_close(c); c = nx; continue; }
+        if (c->phase == PE_WAIT_ITEM) {
+            nl_lagg_request_t* req = nl_lagg_pool_try_take(s, c->endpoint);
+            if (req) {
+                nl_lagg_pe_serve_item(c, req);
+            } else if (now >= c->fetch_deadline) {
+                nl_lagg_pe_send_str(c, "NONE\n", PE_LINE);
+            }
+        } else if (now - c->last_ms >= NL_LAGG_RECV_TIMEOUT_MS * 10) {
+            nl_lagg_pe_close(c);   // 宿主连接空闲 30s 回收（线程版由对端/stop 收）
+        }
+        c = nx;
+    }
+    if (!running && s->pool_ev_count == 0) nl_reactor_stop(s->pool_reactor);
+}
+
+// 池事件线程入口（替代 nl_lagg_pool_accept_thread）
+NL_LAGG_THREAD_FN(nl_lagg_pool_event_entry) {
+    nl_lagg_server_t* s = (nl_lagg_server_t*)arg;
+    nl_ipc_t* ipc = s->pool_ipc;
+    if (nl_reactor_create(&s->pool_reactor, 64) != NL_REACTOR_OK) {
+        s->pool_reactor = NULL;
+        s->pool_event_mode = 0;
+        nl_lagg_pool_accept_thread(s);   // 回退线程模式
+        NL_LAGG_THREAD_RET;
+    }
+    nl_lagg_set_nonblocking((nl_lagg_sock_t)ipc->server_fd, 1);
+    if (nl_reactor_add(s->pool_reactor, (nl_reactor_fd_t)ipc->server_fd,
+                       NL_REACTOR_READ, nl_lagg_pe_on_accept, s) != NL_REACTOR_OK) {
+        nl_reactor_destroy(s->pool_reactor); s->pool_reactor = NULL;
+        s->pool_event_mode = 0;
+        nl_lagg_pool_accept_thread(s);
+        NL_LAGG_THREAD_RET;
+    }
+    (void)nl_reactor_call_every(s->pool_reactor, 100, nl_lagg_pe_tick, s);
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED) || s->pool_ev_count > 0) {
+        if (nl_reactor_run_once(s->pool_reactor, 200) == NL_REACTOR_STOPPED) break;
+    }
+    while (s->pool_evs) nl_lagg_pe_close(s->pool_evs);
+    nl_reactor_destroy(s->pool_reactor);
+    s->pool_reactor = NULL;
+    NL_LAGG_THREAD_RET;
+}
+#endif /* !_WIN32 */
+
+// ------------------------------------------------------------------
 // 公共 API：创建 / 启停 / 后端管理
 // ------------------------------------------------------------------
 static void nl_lagg_make_pool_endpoint(nl_lagg_server_t* server) {
@@ -1833,10 +2156,20 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
         nl_ipc_t* ipc = nl_ipc_create(server->pool_endpoint);
         if (ipc && nl_ipc_listen(ipc) == 0) {
             server->pool_ipc = ipc;
+#ifndef _WIN32
+            /* 6k：与前端同一开关联动（POSIX）；Windows 命名管道保持线程 */
+            server->pool_event_mode = nl_lagg_fe_event_enabled();
+            server->pool_thread = nl_lagg_thread_start(
+                server->pool_event_mode ? nl_lagg_pool_event_entry
+                                        : nl_lagg_pool_accept_thread, server);
+#else
+            server->pool_event_mode = 0;
             server->pool_thread = nl_lagg_thread_start(nl_lagg_pool_accept_thread, server);
+#endif
             if (server->pool_thread == NL_LAGG_THREAD_INVALID) {
                 nl_ipc_destroy(ipc);
                 server->pool_ipc = NULL;
+                server->pool_event_mode = 0;
             } else {
                 server->pool_thread_valid = 1;
             }
@@ -1870,6 +2203,11 @@ NL_LINKAGG_API void nl_lagg_stop(nl_lagg_server_t* server) {
     if (server->fe_event_mode && server->fe_reactor) {
         nl_reactor_stop(server->fe_reactor);   // 立即唤醒 owner；tick 兜底关连接
     }
+#ifndef _WIN32
+    if (server->pool_event_mode && server->pool_reactor) {
+        nl_reactor_stop(server->pool_reactor); // 6k：立即唤醒池 owner
+    }
+#endif
     if (server->accept_thread_valid) {
         nl_lagg_thread_join(server->accept_thread);
         server->accept_thread_valid = 0;

@@ -149,6 +149,13 @@ struct nl_lagg_server {
     int fe_event_mode;                  // 1=事件模式
     struct nl_lagg_fe_conn* fe_conns;   // owner 线程私有连接表（无锁）
     int fe_conn_count;                  // 事件模式活跃连接数（owner 线程写）
+
+    // 6k：池服务宿主连接事件化（NETLEAF_LINKAGG_EVENT=1 且 POSIX；Windows
+    // 命名管道无 reactor fd 语义，保持线程模式）。pool 线程即 reactor owner。
+    struct nl_reactor* pool_reactor;    // 池 reactor（NULL=线程模式）
+    int pool_event_mode;                // 1=事件模式
+    struct nl_lagg_pool_ev* pool_evs;   // owner 线程私有宿主连接表（无锁）
+    int pool_ev_count;                  // 事件模式宿主连接数（owner 线程写）
 };
 
 // ------------------------------------------------------------------

@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6k（2026-12-30）
+
+### LinkAgg 池服务宿主连接事件化（POSIX，opt-in：NETLEAF_LINKAGG_EVENT=1）
+
+- `src/linkagg/netleaf_linkagg_core.c`：池服务（跨进程 FETCH/RESP 数据池协议）宿主连接不再每连接建线程——pool 线程即 reactor owner，监听 fd accept 回调建宿主连接状态机（`PE_LINE/PE_WAIT_ITEM/PE_RESP_LINE/PE_PAYLOAD/PE_WRITE`）：
+  - 增量读行缓冲凑行解析；FETCH 空池挂 WAIT_ITEM（摘关注），100ms tick 非阻塞重试取池（`nl_lagg_pull(...,0)`），FETCH 自带 timeout 到期回 NONE；
+  - ITEM 头+数据 / NONE / ERR 全走写缓冲 + WRITE 关注续发；RESP 按长度收齐 payload 后 `nl_lagg_request_respond`（respond 消耗宿主引用，不再二次 free——修复调试中发现的 double free）；DROP 走既有 abort 语义；
+  - reactor 每 fd 单回调，统一 `nl_lagg_pe_on_io` 按阶段路由 READ/WRITE（写阶段只处理 WRITE，防双路重入 use-after-free）；
+  - stop：`nl_reactor_stop` 立即唤醒 owner，收尾释放持有请求并关全部连接；reactor 创建失败自动回退线程模式；宿主连接空闲 30s 回收。
+- Windows 命名管道句柄非 reactor fd，池保持线程模式（`pool_event_mode` 单独判定，与前端开关联动但平台受限）。
+- `test/test_linkagg_pool_event.c` + `test/CMakeLists.txt`：新增 `LinkAggPoolEventTest`（35 断言：空池 NONE / ITEM+RESP 端到端 / 宿主连接复用 / 晚到请求 tick 重试 / DROP→503 / 4 宿主并发 / 在途 stop <3s），全量变 25 项。
+- 验证：LinkAggPoolEventTest 35/35；默认与事件模式 LinkAggPullTest 全通过；glibc/musl 全量 `ctest` 各 25 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6k`。
+
 ## v3.1.2-12/30-6j（2026-12-30）
 
 ### Web 引擎 TLS 中继事件化 macOS 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）

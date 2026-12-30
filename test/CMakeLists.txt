@@ -88,6 +88,15 @@ add_test(NAME LinkAggPullTest COMMAND test_linkagg_pull)
     set_tests_properties(LinkAggPullEventTest PROPERTIES
         ENVIRONMENT "NETLEAF_LINKAGG_EVENT=1" TIMEOUT 60)
 
+# 6k：池服务宿主连接事件化端到端回归（POSIX；Windows 命名管道保持线程）
+if(NOT WIN32)
+    add_executable(test_linkagg_pool_event test_linkagg_pool_event.c)
+    target_link_libraries(test_linkagg_pool_event PRIVATE
+        netleaf_core ${NL_TEST_LANG_LINKS} netleaf_ipc netleaf_linkagg)
+    add_test(NAME LinkAggPoolEventTest COMMAND test_linkagg_pool_event)
+    set_tests_properties(LinkAggPoolEventTest PROPERTIES TIMEOUT 90)
+endif()
+
 # ----------------------------------------------------------------
 # 4. test_variable_substitution — 变量替换回归测试（v2.4.0）
 # ----------------------------------------------------------------
