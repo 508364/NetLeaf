@@ -498,6 +498,8 @@ static void nl_server_on_accept(nl_server_t* server) {
             }
             LeaveCriticalSection(&server->conn_lock);
             if (idx < 0) {
+                nl_log(NL_LOG_WARN,
+                       "Windows: nl_server connection slots exhausted — new client rejected");   /* 7g */
                 closesocket(new_client);   // 槽位耗尽，直接拒绝
             }
         }
@@ -3983,6 +3985,9 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
             }
             if (!completion_ok) {
                 // 监听 AcceptEx 失败：立即关闭坏 socket，下方全量补投
+                nl_log(NL_LOG_ERROR,
+                       "Windows: AcceptEx failed (gle=%lu, pending slot=%d) — re-posting all",
+                       GetLastError(), k);   /* 7g：Accept 链路断损必须可见 */
                 if (new_client != INVALID_SOCKET) closesocket(new_client);
             } else if (new_client != INVALID_SOCKET) {
                 /* 第98轮：AcceptEx 顺带返回本/对端地址 —— 地址缓冲为 local+remote
@@ -4014,6 +4019,10 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
                     EnterCriticalSection(&s->pr_accept_cs);   // paused 写同步于 post 的读
                     s->pr_accept_paused = 1;
                     LeaveCriticalSection(&s->pr_accept_cs);
+                    /* 7g：背压暂停可观测（WARN 级；pending 连接继续排队而非关闭） */
+                    nl_log(NL_LOG_WARN,
+                           "Windows: ring full — accept paused (pending=%d)",
+                           s->pr_pending_client != INVALID_SOCKET ? 1 : 0);
                     return;
                 }
                 pr_iocp_ctx_t* cctx = pr_adopt_client_locked(s, idx, new_client);

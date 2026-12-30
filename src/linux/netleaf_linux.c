@@ -5037,6 +5037,12 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
             if (!eng->ring_full) {
                 eng->ring_full = 1;
                 __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
+                /* 7g：背压触发可观测（节流首次，恢复由 pr_free_slot 无需记；
+                 * WARN 级——容量不足是部署期信号，重试风暴会刷屏） */
+                nl_log(NL_LOG_WARN,
+                       "Linux: engine %d ring full (cap=%d, overload=%d) — listen paused, connections stay in kernel backlog",
+                       eng->idx, eng->cap,
+                       (int)__atomic_load_n(&eng->overload, __ATOMIC_RELAXED));
                 epoll_ctl(eng->epfd, EPOLL_CTL_DEL, listen_fd, NULL);
             }
             return;
@@ -5049,7 +5055,16 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         struct sockaddr_storage pss;
         socklen_t psl = sizeof(pss);
         int cfd = accept4(listen_fd, (struct sockaddr*)&pss, &psl, SOCK_NONBLOCK);
-        if (cfd < 0) break;
+        if (cfd < 0) {
+            int ae = errno;
+            /* 7g：EAGAIN 是常态（水平触发排空）；其余（EMFILE/ENOMEM 等）
+             * 置之不理会让 accept 永久静默失败（fd 耗尽即死）——必须可见。 */
+            if (ae != EAGAIN && ae != EWOULDBLOCK && ae != EINTR)
+                nl_log(NL_LOG_ERROR,
+                       "Linux: engine %d accept4 failed: %s (errno=%d) — accept stalled for this pass",
+                       eng->idx, strerror(ae), ae);
+            break;
+        }
         __atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);  /* scaler 跨线程读，原子 */
         set_tcp_nodelay(cfd, 1);
         set_send_timeout(cfd, NL_SEND_TIMEOUT_MS);   /* 第108轮：切阻塞发送路径护栏 */
@@ -5057,6 +5072,10 @@ static void pr_engine_accept_all(nl_web_engine_t* eng, int listen_fd) {
         if (idx < 0) {
             /* 理论不可达（上方已按 count/free_top 拦截）；兜底：记扩容信号并关闭 */
             __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
+            /* 7g：不可达路径也可见（防御性诊断，出现即状态机 bug） */
+            nl_log(NL_LOG_WARN,
+                   "Linux: engine %d accept overflow after backpressure gate (fd closed) — unreachable, report if seen",
+                   eng->idx);
             close(cfd);
             continue;
         }
@@ -7857,6 +7876,9 @@ static int web_worker_accept(nl_web_server_t* server) {
     int rc = poll(&pfd, 1, 200);
     if (rc <= 0) return -1;              /* 超时/出错：回循环头检查 running */
         int c = accept4(server->sock, NULL, NULL, 0);
+        if (c < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            nl_log(NL_LOG_ERROR, "Linux: web accept4 failed: %s (errno=%d)",
+                   strerror(errno), errno);   /* 7g：EMFILE 等静默即死，必须可见 */
         if (c >= 0) {
             /* 与 nl_server 路径（第205轮）/engine（第211轮）对齐：web worker 池
          * 此前漏关 Nagle，keep-alive 连接上响应分段发送时第二段被扣住等

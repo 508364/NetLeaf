@@ -418,6 +418,10 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
+- **错误日志补强**：背压触发（ring full/accept paused，三平台 WARN）、accept 链断损（EMFILE 等静默即死点，`accept4`/`AcceptEx` ERROR+errno）、槽耗尽拒绝、不可达路径防御诊断——只补 ERROR/WARN 诊断缺口，不加热路径高频行，不回退 7f 的 printf 收敛。
+
+### v3.1.2（2026-12-30）
+
 - **性能/占用/体积专项（第一轮）**：三平台 24 处注册路径 `printf` 收敛为 `nl_log`（少一次 stdout IO、纳入级别过滤/落盘）；产出体积/占用账本（核心库 518KB、per-slot ~269B、模块 SO 可选、-O2+LTO 已开）——后续优化以此为基线。
 
 ### v3.1.2（2026-12-30）

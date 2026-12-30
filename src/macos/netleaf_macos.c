@@ -5958,6 +5958,11 @@ static void pr_engine_accept_all(nl_web_macos_engine_t* eng, int listen_fd) {
             if (!eng->ring_full) {
                 eng->ring_full = 1;
                 __atomic_add_fetch(&eng->overload, 1, __ATOMIC_RELAXED);
+                /* 7g：背压触发可观测（WARN 级，容量不足是部署期信号） */
+                nl_log(NL_LOG_WARN,
+                       "macOS: engine %d ring full (cap=%d, overload=%d) — listen paused, connections stay in kernel backlog",
+                       eng->idx, eng->cap,
+                       (int)__atomic_load_n(&eng->overload, __ATOMIC_RELAXED));
                 struct kevent dev;
                 EV_SET(&dev, listen_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
                 kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
@@ -5969,7 +5974,15 @@ static void pr_engine_accept_all(nl_web_macos_engine_t* eng, int listen_fd) {
         struct sockaddr_storage pss;
         socklen_t psl = sizeof(pss);
         int cfd = accept(listen_fd, (struct sockaddr*)&pss, &psl);
-        if (cfd < 0) break;
+        if (cfd < 0) {
+            int ae = errno;
+            /* 7g：EAGAIN 常态；EMFILE/ENOMEM 静默会让 accept 永久失败——可见。 */
+            if (ae != EAGAIN && ae != EWOULDBLOCK && ae != EINTR)
+                nl_log(NL_LOG_ERROR,
+                       "macOS: engine %d accept failed: %s (errno=%d) — accept stalled for this pass",
+                       eng->idx, strerror(ae), ae);
+            break;
+        }
         __atomic_add_fetch(&eng->accept_total, 1, __ATOMIC_RELAXED);  /* scaler 跨线程读，原子 */
         int cf = fcntl(cfd, F_GETFL, 0);
         fcntl(cfd, F_SETFL, cf | O_NONBLOCK);

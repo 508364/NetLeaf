@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7g（2026-12-30）
+
+### 错误日志补强（新增口径第一轮："适当添加日志和报错"）
+
+- **背压触发可观测**（三平台 WARN，仅首次触发记、恢复不刷屏）：Linux/macOS 引擎 ring full（含 cap/overload 计数，连接留在内核 backlog 而非 RST）；Windows ring full accept paused。
+- **accept 失败可见**（EMFILE 静默即死修复）：Linux/macOS 引擎与 legacy `accept4` 非 EAGAIN 错误记 ERROR（strerror+errno，"accept stalled for this pass"）；Windows `AcceptEx` 失败记 ERROR（gle+pending 槽位号，随后自动补投）；Windows `nl_server` 槽耗尽拒绝记 WARN。
+- **不可达路径防御性诊断**：Linux 背压门后仍 alloc 失败（出现即状态机 bug，"report if seen"）。
+- 准绳：只补 ERROR/WARN 级诊断缺口（用户可感知面：背压/accept 链断损/资源耗尽），不加热路径高频行、不用 printf（7f 收敛不回退）。
+- 验证：WebEngineTest 160/160、TlsRelayEventTest 26/26、LinkAggPoolEventTest 35/35；MinGW/clang 0 错误；glibc/musl 全量 25 项（见验证记录）。
+- 版本号：`3.1.2-12/30-7g`。
+
 ## v3.1.2-12/30-7f（2026-12-30）
 
 ### 性能/占用/体积专项（第一轮）

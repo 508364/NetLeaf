@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-30)
 
+- **Error logging round 1**: backpressure now observable (ring full / accept paused, WARN on first trigger, all platforms), accept-chain breakage logged (EMFILE-style silent-death points in `accept4`/`AcceptEx` with errno/gle), slot-exhaustion rejection, defensive diagnostics on unreachable paths — ERROR/WARN diagnostic gaps only, no hot-path chatter, no rollback of 7f
 - **Perf/footprint/size round 1**: 24 registration-path `printf`s on all platforms moved to `nl_log` (drops one stdout IO per call, now level-filtered/sinkable); published the size/footprint ledger (core 518KB, ~269B per slot, optional module SOs, -O2+LTO) as the baseline for future optimization
 - **Web engine h2 upstream event relay on Windows IOCP (opt-in)**: reuses the 7b shared step-out state machine on IOCP — h2 relay is now eventized on all three platforms (7b/7c/7e); remainder flush/probe reuse 7d primitives; MinGW syntax check clean (no Windows hardware)
 - **Web engine TLS relay eventization on Windows IOCP (opt-in)**: reuses IOCP primitives (MSG_PEEK probes driving conn_read/client-readable, WSASend remainder flush, want=2 shortens GQCS wait) for the same relay semantics — TLS relay is now eventized on all three platforms; MinGW syntax check clean (no Windows hardware)
