@@ -1,5 +1,17 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-5l（2026-12-30）
+
+### 协议/模块层同类 static 竞争排查修复：懒初始化一次性化 + IPC 开关原子化
+
+- 延续 5i–5k 排查 `src/linkagg`、`src/mqtt`、`src/ipc`：
+  - `netleaf_linkagg_core.c`：全局 ID 注册表互斥量 `g_id_mutex` 的 check-then-init 无同步，多线程并发首次 `nl_lagg_create`/`nl_lagg_mutex_lock` 会双重初始化互斥量（POSIX 未定义行为）。改为 Windows `INIT_ONCE` / POSIX `pthread_once` 一次性初始化。`nl_lagg_net_init` 的 winsock 懒初始化同样改 `INIT_ONCE`（失败也标记已执行，保持只试一次语义）。
+  - `netleaf_mqtt.c` / `netleaf_mqtt_server.c`：`nl_mqtt_init_sock` / `nl_mqtt_server_init_sock` 的 `static ws_started` 无同步，Windows 下多线程并发首次调用重复 `WSAStartup`；改 `INIT_ONCE`。
+  - `netleaf_ipc.c`：`g_ipc_enabled` / `g_ipc_available` 由配置线程写、业务线程读，全部读写改 `__atomic_*`（RELAXED），默认可用性判断语义不变。
+  - 确认已有保护不改：HPACK 霍夫曼树构建（CAS 状态机 + 独占构建）、lang 计数器（注册路径持锁）。
+- 验证：`LinkAggPullTest`、`MqttServerLoopbackTest`、`ModulesTest`、`LifecycleStressTest` 通过；MinGW 对 LinkAgg/MQTT 客户端/服务端 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-5l`。
+
 ## v3.1.2-12/30-5k（2026-12-30）
 
 ### 公共层同类 static 竞争排查修复：日志颜色缓存与编码模块标志原子化

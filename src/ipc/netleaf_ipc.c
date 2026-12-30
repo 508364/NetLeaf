@@ -7,6 +7,7 @@
 #include <ctype.h>
 
 // Module state
+/* TSan 同类修复（5l）：开关由配置线程写、业务线程读，改原子访问。 */
 static int g_ipc_enabled = 0;
 /* -1 表示"未显式设置"，此时按平台能力给出默认可用性 */
 static int g_ipc_available = -1;
@@ -51,39 +52,40 @@ void nl_ipc_enable_ex(const char* enable_str) {
     if (!enable_str) return;
     const char* s = enable_str;
     if (strncasecmp_custom(s, "true", 4) == 0) {
-        g_ipc_enabled = 1;
-        g_ipc_available = 1;
+        __atomic_store_n(&g_ipc_enabled, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 1, __ATOMIC_RELAXED);
     } else if (strncasecmp_custom(s, "false", 5) == 0) {
-        g_ipc_enabled = 0;
-        g_ipc_available = 0;
+        __atomic_store_n(&g_ipc_enabled, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 0, __ATOMIC_RELAXED);
     } else if (strncasecmp_custom(s, "on", 2) == 0 || strncasecmp_custom(s, "yes", 3) == 0) {
-        g_ipc_enabled = 1;
-        g_ipc_available = 1;
+        __atomic_store_n(&g_ipc_enabled, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 1, __ATOMIC_RELAXED);
     } else if (strncasecmp_custom(s, "off", 3) == 0 || strncasecmp_custom(s, "no", 2) == 0) {
-        g_ipc_enabled = 0;
-        g_ipc_available = 0;
+        __atomic_store_n(&g_ipc_enabled, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 0, __ATOMIC_RELAXED);
     } else if (s[0] == '1') {
-        g_ipc_enabled = 1;
-        g_ipc_available = 1;
+        __atomic_store_n(&g_ipc_enabled, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 1, __ATOMIC_RELAXED);
     } else if (s[0] == '0') {
-        g_ipc_enabled = 0;
-        g_ipc_available = 0;
+        __atomic_store_n(&g_ipc_enabled, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ipc_available, 0, __ATOMIC_RELAXED);
     }
 }
 
 int nl_ipc_is_enabled(void) {
-    return g_ipc_enabled;
+    return __atomic_load_n(&g_ipc_enabled, __ATOMIC_RELAXED);
 }
 
 void nl_ipc_enable(int enable) {
-    g_ipc_enabled = enable;
-    g_ipc_available = (enable != 0);
+    __atomic_store_n(&g_ipc_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ipc_available, enable ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 int nl_ipc_is_available(void) {
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__) || defined(__ANDROID__)
     /* 默认可用（模块本就是平台自带实现）；仅当显式关闭时才返回 0 */
-    return g_ipc_available < 0 ? 1 : g_ipc_available;
+    int av = __atomic_load_n(&g_ipc_available, __ATOMIC_RELAXED);
+    return av < 0 ? 1 : av;
 #else
     return 0;
 #endif

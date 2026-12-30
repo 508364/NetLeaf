@@ -130,16 +130,26 @@ static int nl_lagg_cond_timedwait(nl_lagg_cond_t* c, nl_lagg_mutex_t* m, int tim
 // ------------------------------------------------------------------
 // Socket 适配
 // ------------------------------------------------------------------
+#ifdef _WIN32
+/* TSan 同类修复（5l）：static started 无同步，多线程并发首次调用会重复
+ * WSAStartup 并竞争标志；改 INIT_ONCE 线程安全一次性初始化。 */
+static INIT_ONCE g_lagg_wsa_once = INIT_ONCE_STATIC_INIT;
+static LONG g_lagg_wsa_rc = 0;
+static BOOL CALLBACK nl_lagg_wsa_init_cb(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
+    WSADATA wsa;
+    g_lagg_wsa_rc = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) ? 0 : -1;
+    return TRUE;   /* 失败也标记已执行，保持原"只试一次"语义 */
+}
+#endif
 static int nl_lagg_net_init(void) {
 #ifdef _WIN32
-    static int started = 0;
-    if (!started) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return -1;
-        started = 1;
-    }
-#endif
+    PVOID ctx = NULL;
+    (void)InitOnceExecuteOnce(&g_lagg_wsa_once, nl_lagg_wsa_init_cb, NULL, &ctx);
+    return (int)g_lagg_wsa_rc;
+#else
     return 0;
+#endif
 }
 
 static void nl_lagg_set_nonblocking(nl_lagg_sock_t s, int enable) {
@@ -385,12 +395,31 @@ static long long nl_lagg_parse_content_length(const char* headers, size_t len) {
 static nl_lagg_mutex_t g_id_mutex;
 static int g_id_mutex_initialized = 0;
 
-void nl_lagg_init_global_mutex(void) {
-    if (!g_id_mutex_initialized) {
-        NL_LAGG_MUTEX_INIT(&g_id_mutex);
-        g_id_mutex_initialized = 1;
-    }
+/* TSan 同类修复（5l）：原 check-then-init 无同步，多线程并发首次
+ * nl_lagg_create/mutex_lock 会双重初始化互斥量（POSIX 下未定义行为）。
+ * 改为一次性初始化：Windows 用 INIT_ONCE；POSIX 用 pthread_once。 */
+#ifdef _WIN32
+static INIT_ONCE g_id_mutex_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK nl_lagg_id_mutex_init_cb(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
+    NL_LAGG_MUTEX_INIT(&g_id_mutex);
+    g_id_mutex_initialized = 1;
+    return TRUE;
 }
+void nl_lagg_init_global_mutex(void) {
+    PVOID ctx = NULL;
+    (void)InitOnceExecuteOnce(&g_id_mutex_once, nl_lagg_id_mutex_init_cb, NULL, &ctx);
+}
+#else
+static pthread_once_t g_id_mutex_once = PTHREAD_ONCE_INIT;
+static void nl_lagg_id_mutex_init_cb(void) {
+    NL_LAGG_MUTEX_INIT(&g_id_mutex);
+    __atomic_store_n(&g_id_mutex_initialized, 1, __ATOMIC_RELEASE);
+}
+void nl_lagg_init_global_mutex(void) {
+    (void)pthread_once(&g_id_mutex_once, nl_lagg_id_mutex_init_cb);
+}
+#endif
 
 void nl_lagg_mutex_lock(nl_lagg_mutex_t* m) {
     nl_lagg_init_global_mutex();

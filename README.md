@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-5l（2026-12-30）
+
+- **协议/模块层同类 static 竞争修复**：LinkAgg 全局 ID 互斥量改 `pthread_once`/`INIT_ONCE` 一次性初始化（原 check-then-init 并发双重初始化）；LinkAgg/MQTT 客户端/服务端 winsock 懒初始化改 `INIT_ONCE`；IPC 开关/可用性读写改原子。HPACK 霍夫曼构建与 lang 计数器确认已有保护。
+
 ### v3.1.2-12/30-5k（2026-12-30）
 
 - **公共层同类 static 竞争修复**：日志颜色缓存 `cached` 改原子读 + CAS 发布（无锁日志路径多线程首次并发）；编码模块标志 `g_encoding_module_loaded` init/cleanup/查询改原子访问。`hook_done`/`g_debug_mode`/TLS 契约探测确认已有锁或原子保护，无需改动。
@@ -678,6 +682,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-5l | 2026-12-30 | Protocol/module static race sweep: LinkAgg global ID mutex via pthread_once/INIT_ONCE; LinkAgg+MQTT winsock lazy init via INIT_ONCE; IPC enable/available flags atomized |
 | 3.1.2-12/30-5k | 2026-12-30 | Common-layer static race sweep: log color cache atomized (atomic load + CAS publish); encoding module flag atomic init/cleanup/query; hook_done/debug/TLS-probe confirmed already guarded |
 | 3.1.2-12/30-5j | 2026-12-30 | Same-root-cause static race sweep: Linux legacy reject-log counters atomized; Windows init_winsock switched to INIT_ONCE thread-safe one-time init |
 | 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression |
