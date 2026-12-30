@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6c（2026-12-30）
+
+### 剩余扩展同类 static 竞争排查修复：vue/autocomplete/autoroute 标志原子化
+
+- 同根因排查收尾，覆盖 `src/vue`、`src/autocomplete`、`src/autoroute`（tls/tls3/optimize/encoding/android 目录扫描无可变 static）：
+  - `netleaf_vue.c`：`g_initialized` init/shutdown 改原子 store(RELEASE)，幂等语义不变。
+  - `netleaf_autocomplete.c`：`g_autocomplete_available`/`g_autocomplete_enabled` 改原子（init 先置 enabled/mask、最后 RELEASE 发布 available）；`g_feature_mask` 的 `|=`/`&=` 是读-改-写，新增 CAS 循环助手 `autocomplete_mask_or/andnot`，并发位更新不丢失；查询改原子读。
+  - `netleaf_autoroute.c`：available/enabled 改原子，init 幂等置位、available 最后 RELEASE 发布。
+- 验证：`ModulesTest`、`AllModulesTest`、`LifecycleStressTest` 通过；MinGW 对三个扩展 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6c`。
+
 ## v3.1.2-12/30-6b（2026-12-30）
 
 ### 核心注册表/扩展开关同类 static 竞争排查修复

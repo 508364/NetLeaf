@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-6c（2026-12-30）
+
+- **剩余扩展同类竞争修复收尾**：vue/autocomplete/autoroute 的 available/enabled/initialized 标志改原子；autocomplete `feature_mask` 读-改-写改 CAS 循环，并发位更新不丢失。全仓可变 static 排查至此闭环。
+
 ### v3.1.2-12/30-6b（2026-12-30）
 
 - **核心注册表/扩展开关同类竞争修复**：Windows 注册表互斥量改 `INIT_ONCE` 一次性初始化（原 check-then-init 并发双重初始化）；模块 lazy 全局开关与 errorpage available/enabled 标志改原子访问。
@@ -686,6 +690,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-6c | 2026-12-30 | Final static race sweep: vue/autocomplete/autoroute flags atomized; autocomplete feature_mask read-modify-write via CAS loop; repo-wide mutable-static audit closed |
 | 3.1.2-12/30-6b | 2026-12-30 | Core registry/extension-flag static race sweep: Windows registry mutex via INIT_ONCE; module lazy global switch and errorpage available/enabled flags atomized |
 | 3.1.2-12/30-6a | 2026-12-30 | Protocol/module static race sweep: LinkAgg global ID mutex via pthread_once/INIT_ONCE; LinkAgg+MQTT winsock lazy init via INIT_ONCE; IPC enable/available flags atomized |
 | 3.1.2-12/30-5k | 2026-12-30 | Common-layer static race sweep: log color cache atomized (atomic load + CAS publish); encoding module flag atomic init/cleanup/query; hook_done/debug/TLS-probe confirmed already guarded |

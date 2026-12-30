@@ -15,6 +15,7 @@
 
 static char g_default_version[64] = "3.4.0";
 static nl_vue_cdn_type_t g_default_cdn = NL_VUE_CDN_UNPKG;
+/* TSan 同类修复（6c）：init/shutdown 与查询跨线程，标志改原子。 */
 static int g_initialized = 0;
 static char* g_local_vue_path = NULL;
 static char* g_local_vue_content = NULL;
@@ -64,13 +65,12 @@ static char* strcasestr_wrapper(const char* haystack, const char* needle, size_t
 }
 
 int nl_vue_init(void) {
-    if (g_initialized) return 0;
-    g_initialized = 1;
+    __atomic_store_n(&g_initialized, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
 void nl_vue_shutdown(void) {
-    g_initialized = 0;
+    __atomic_store_n(&g_initialized, 0, __ATOMIC_RELEASE);
     if (g_local_vue_path) {
         free(g_local_vue_path);
         g_local_vue_path = NULL;

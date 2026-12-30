@@ -15,9 +15,22 @@
 // Module State
 // =========================================
 
+/* TSan 同类修复（6c）：加载/配置线程写、业务线程读，标志改原子；
+ * feature_mask 的 |=/&= 是读-改-写，用 CAS 循环保证不丢并发位更新。 */
 static int g_autocomplete_available = 0;
 static int g_autocomplete_enabled = 0;
 static int g_feature_mask = NL_AUTOCOMPLETE_FEATURE_ALL;
+
+static void autocomplete_mask_or(int bits) {
+    int cur = __atomic_load_n(&g_feature_mask, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&g_feature_mask, &cur, cur | bits, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+static void autocomplete_mask_andnot(int bits) {
+    int cur = __atomic_load_n(&g_feature_mask, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&g_feature_mask, &cur, cur & ~bits, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 static char g_default_encoding[32] = "UTF-8";
 
 // =========================================
@@ -60,17 +73,17 @@ static int parse_enable_value(const char* value) {
 // =========================================
 
 int nl_autocomplete_is_available(void) {
-    return g_autocomplete_available;
+    return __atomic_load_n(&g_autocomplete_available, __ATOMIC_RELAXED);
 }
 
 int nl_autocomplete_init(void) {
-    if (!g_autocomplete_available) {
-        g_autocomplete_available = 1;
-        g_autocomplete_enabled = 1;
-        g_feature_mask = NL_AUTOCOMPLETE_FEATURE_ALL;
+    if (!__atomic_load_n(&g_autocomplete_available, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_autocomplete_enabled, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_feature_mask, NL_AUTOCOMPLETE_FEATURE_ALL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_autocomplete_available, 1, __ATOMIC_RELEASE);
         NL_AUTOCOMPLETE_REGISTER_LANG();
     }
-    return g_autocomplete_available;
+    return __atomic_load_n(&g_autocomplete_available, __ATOMIC_RELAXED);
 }
 
 const char* nl_autocomplete_version(void) {
@@ -96,15 +109,15 @@ nl_extension_info_t* nl_autocomplete_get_extension_info(void) {
 // =========================================
 
 void nl_autocomplete_enable_ex(const char* enable_str) {
-    g_autocomplete_enabled = parse_enable_value(enable_str);
+    __atomic_store_n(&g_autocomplete_enabled, parse_enable_value(enable_str), __ATOMIC_RELAXED);
 }
 
 void nl_autocomplete_enable(int enable) {
-    g_autocomplete_enabled = enable ? 1 : 0;
+    __atomic_store_n(&g_autocomplete_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 int nl_autocomplete_is_enabled(void) {
-    return g_autocomplete_enabled;
+    return __atomic_load_n(&g_autocomplete_enabled, __ATOMIC_RELAXED);
 }
 
 // =========================================
@@ -114,22 +127,22 @@ int nl_autocomplete_is_enabled(void) {
 void nl_autocomplete_enable_feature_ex(nl_autocomplete_feature_t feature, const char* enable_str) {
     int enable = parse_enable_value(enable_str);
     if (enable) {
-        g_feature_mask |= feature;
+        autocomplete_mask_or((int)feature);
     } else {
-        g_feature_mask &= ~feature;
+        autocomplete_mask_andnot((int)feature);
     }
 }
 
 void nl_autocomplete_enable_feature(nl_autocomplete_feature_t feature) {
-    g_feature_mask |= feature;
+    autocomplete_mask_or((int)feature);
 }
 
 void nl_autocomplete_disable_feature(nl_autocomplete_feature_t feature) {
-    g_feature_mask &= ~feature;
+    autocomplete_mask_andnot((int)feature);
 }
 
 int nl_autocomplete_is_feature_enabled(nl_autocomplete_feature_t feature) {
-    return (g_feature_mask & feature) != 0;
+    return (__atomic_load_n(&g_feature_mask, __ATOMIC_RELAXED) & (int)feature) != 0;
 }
 
 // =========================================

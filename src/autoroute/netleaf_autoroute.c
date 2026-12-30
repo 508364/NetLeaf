@@ -15,6 +15,7 @@
 // Module State
 // =========================================
 
+/* TSan 同类修复（6c）：加载/配置线程写、业务线程读，标志改原子。 */
 static int g_autoroute_available = 0;
 static int g_autoroute_enabled = 0;
 static nl_route_matcher_t* g_global_matcher = NULL;
@@ -59,17 +60,17 @@ static int parse_enable_value(const char* value) {
 // =========================================
 
 int nl_autoroute_is_available(void) {
-    return g_autoroute_available;
+    return __atomic_load_n(&g_autoroute_available, __ATOMIC_RELAXED);
 }
 
 int nl_autoroute_init(void) {
-    if (!g_autoroute_available) {
-        g_autoroute_available = 1;
-        g_autoroute_enabled = 1;
+    if (!__atomic_load_n(&g_autoroute_available, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_autoroute_enabled, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_autoroute_available, 1, __ATOMIC_RELEASE);
         g_global_matcher = nl_route_matcher_create();
         NL_AUTOROUTE_REGISTER_LANG();
     }
-    return g_autoroute_available;
+    return __atomic_load_n(&g_autoroute_available, __ATOMIC_RELAXED);
 }
 
 const char* nl_autoroute_version(void) {
@@ -95,15 +96,15 @@ nl_extension_info_t* nl_autoroute_get_extension_info(void) {
 // =========================================
 
 void nl_autoroute_enable_ex(const char* enable_str) {
-    g_autoroute_enabled = parse_enable_value(enable_str);
+    __atomic_store_n(&g_autoroute_enabled, parse_enable_value(enable_str), __ATOMIC_RELAXED);
 }
 
 void nl_autoroute_enable(int enable) {
-    g_autoroute_enabled = enable ? 1 : 0;
+    __atomic_store_n(&g_autoroute_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 int nl_autoroute_is_enabled(void) {
-    return g_autoroute_enabled;
+    return __atomic_load_n(&g_autoroute_enabled, __ATOMIC_RELAXED);
 }
 
 // =========================================
