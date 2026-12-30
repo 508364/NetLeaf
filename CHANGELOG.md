@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7c（2026-12-30）
+
+### Web 引擎 h2 上游事件中继 macOS 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/macos/netleaf_macos.c`：与 Linux 7b 同构复用公共层 `nl_px_h2u_ev_*` 步进出——ALPN=h2 上游交换在引擎 kqueue 推进，零隧道线程：
+  - `pr_tls_h2_start/step_mac`：复用 6j 的 `pr_tls_relay_filt`（READ/WRITE 独立 filter 挂摘）与 remain/WRITE 补发路径；DONE 一次性消费响应；remain>0 期间不推进且摘上游关注（与 7b 同口径，含同源坑规避——api 由 ev 深拷贝）。
+  - 新增 `pr_tls_h2ev` 槽位数组（free_slot/退出清理/destroy 统一收口）；事件分发与每 ~500ms 扫描按 h2ev 判空走专用 step；迁移天然排除（phase != NORMAL 不迁）。
+- 验证：clang 桩头（`/tmp/macsdk` + sendfile 桩）`-fsyntax-only` 0 错误（无 macOS 真机，运行时验证欠账与 5d/6j 同口径）；Linux 侧 TlsRelayEventTest 26/26 不回归；glibc/musl 全量 `ctest` 各 25 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-7c`。
+
 ## v3.1.2-12/30-7b（2026-12-30）
 
 ### Web 引擎 h2 上游事件中继（Linux，opt-in：NETLEAF_WEB_TLS_EVENT=1）

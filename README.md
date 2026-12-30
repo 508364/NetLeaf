@@ -418,6 +418,10 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
+- **Web 引擎 h2 上游事件中继 macOS 同构**：复用 7b 公共层步进出在 kqueue 引擎落地（`pr_tls_relay_filt` 挂摘、DONE 一次性消费与 Linux 同口径）；clang 桩头语法检查通过（无真机）。
+
+### v3.1.2（2026-12-30）
+
 - **Web 引擎 h2 上游事件中继（Linux，opt-in）**：`NETLEAF_WEB_TLS_EVENT=1` 时 ALPN=h2 的 HTTPS 上游交换也进引擎事件循环（公共层步进出状态机：预流/SETTINGS/DATA 窗口/响应还原，零隧道线程）；修复公共层 TLS API 表栈地址悬垂（deep copy）；`TlsRelayEventTest` 新增 h2 用例（20→26 断言，含 512KB 大响应）。
 - **legacy worker 池反代建连限时化（三平台）**：`nl_proxy_connect_upstream` 统一走公共层限时建连（非阻塞 connect + 5s 总预算、多候选回退；Windows select 限时），挂起上游不再把 worker 卡到内核 TCP 超时；回环重试仅对非回环目标（防预算翻倍）。WebEngineTest 新增 legacy 限时用例（154→160 断言）。
 - **LinkAgg 池服务宿主连接事件化（POSIX，opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 时跨进程 FETCH/RESP 数据池宿主连接零线程（pool reactor owner 状态机：增量行解析、空池 tick 重试、写缓冲续发、在途 stop 立即收尾）；Windows 命名管道保持线程。新增 `LinkAggPoolEventTest`（35 断言）固化回归。
