@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6e（2026-12-30）
+
+### HTTP 客户端明文收发非阻塞化（与 TLS 分支同口径）
+
+- `src/http/netleaf_http_tls_common.inc.c`：`nlh_client_send`/`nlh_client_recv` 的明文分支原为阻塞 send/recv（依赖 SO_SNDTIMEO/SO_RCVTIMEO 单次语义）。改为切非阻塞 + 总预算（io_timeout_ms，默认 30s）等待可写/可读，与 TLS 分支同口径；send 保持"循环发完返回 0"、recv 保持"返回字节数/0=EOF/负=错误"契约；EINTR 视为可重试。
+- `src/{linux,macos,windows}/https/netleaf_http_tls_*.c`：新增 `NL_HTTPS_IO_WOULDBLOCK()` 平台宏（POSIX：EAGAIN/EWOULDBLOCK/EINTR；Windows：WSAEWOULDBLOCK/WSAEINTR）。
+- 验证：`HttpsWsTest` 43/43、`AllModulesTest` 通过；MinGW 对 Windows https 后端、clang+stub 对 macOS 引擎语法检查通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6e`。
+
 ## v3.1.2-12/30-6d（2026-12-30）
 
 ### LinkAgg 前端 I/O stop 感知：停止时立即结束读等待/转发/发送

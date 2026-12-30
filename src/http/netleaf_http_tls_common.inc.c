@@ -83,10 +83,18 @@ static int nlh_client_send(nl_http_client_t* client, const char* data, size_t le
         }
         return 0;
     }
+    /* 明文（6e）：与 TLS 分支同口径——非阻塞 send + 总预算等待可写，
+     * 不再依赖 SO_SNDTIMEO 的单次语义；慢对端按 io_timeout 预算失败。 */
+    (void)NL_HTTPS_SET_NONBLOCK(client->sock, 1);
+    long long pdeadline = NL_HTTPS_NOW_MS() + (timeout_ms > 0 ? timeout_ms : 30000);
     while (off < len) {
         int n = NL_HTTPS_SEND(client->sock, data + off, len - off);
-        if (n <= 0) return -1;
-        off += (size_t)n;
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0) return -1;
+        if (!NL_HTTPS_IO_WOULDBLOCK()) return -1;
+        int wait_ms = (int)(pdeadline - NL_HTTPS_NOW_MS());
+        if (wait_ms <= 0) return -1;
+        if (NL_HTTPS_WAIT_WRITABLE(client->sock, wait_ms) <= 0) return -1;
     }
     return 0;
 }
@@ -113,7 +121,17 @@ static int nlh_client_recv(nl_http_client_t* client, char* buf, size_t len,
             }
         }
     }
-    return NL_HTTPS_RECV(client->sock, buf, len);
+    /* 明文（6e）：非阻塞 recv + 总预算等待可读；0=EOF、负=超时/错误，契约不变。 */
+    (void)NL_HTTPS_SET_NONBLOCK(client->sock, 1);
+    long long rdeadline = NL_HTTPS_NOW_MS() + (timeout_ms > 0 ? timeout_ms : 30000);
+    for (;;) {
+        int n = NL_HTTPS_RECV(client->sock, buf, len);
+        if (n >= 0) return n;
+        if (!NL_HTTPS_IO_WOULDBLOCK()) return -1;
+        int wait_ms = (int)(rdeadline - NL_HTTPS_NOW_MS());
+        if (wait_ms <= 0) return -1;
+        if (NL_HTTPS_WAIT_READABLE(client->sock, wait_ms) <= 0) return -1;
+    }
 }
 
 /* 第206轮：流式裸收发导出（WS/自定义协议；复用上面两个阻塞收发函数）。 */

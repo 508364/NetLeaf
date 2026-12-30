@@ -78,6 +78,8 @@ static inline int nlh_https_wait_writable(NL_HTTPS_SOCK s, int timeout_ms) {
 }
 #define NL_HTTPS_SET_NONBLOCK(s, on)  nlh_https_set_nonblock((s), (on))
 #define NL_HTTPS_CONNECT_PENDING()    nlh_https_connect_pending()
+/* 6e：明文非阻塞收发的可重试判定（EAGAIN/EWOULDBLOCK/EINTR） */
+#define NL_HTTPS_IO_WOULDBLOCK()      (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 #define NL_HTTPS_NOW_MS()             nlh_https_now_ms()
 #define NL_HTTPS_WAIT_WRITABLE(s, ms) nlh_https_wait_writable((s), (ms))
 static inline int nlh_https_wait_readable(NL_HTTPS_SOCK s, int timeout_ms) {

@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-6e（2026-12-30）
+
+- **HTTP 客户端明文收发非阻塞化**：明文 send/recv 改非阻塞 + io_timeout 总预算等待（与 TLS 分支同口径），不再依赖 SO_*TIMEO 单次语义；三平台新增 `NL_HTTPS_IO_WOULDBLOCK` 宏。
+
 ### v3.1.2-12/30-6d（2026-12-30）
 
 - **LinkAgg 前端 I/O stop 感知**：读请求/HTTP 转发/限时发送在等待切片后检查 `server->running`，停止时立即收尾（此前仅等宿主响应感知停止）；`LinkAggPullTest` 新增半截请求 stop 2s 内返回回归。
@@ -694,6 +698,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-6e | 2026-12-30 | HTTP client plaintext send/recv nonblocking with io_timeout budget (same policy as TLS branch); NL_HTTPS_IO_WOULDBLOCK macro on all three platforms |
 | 3.1.2-12/30-6d | 2026-12-30 | LinkAgg frontend I/O stop-aware: read/forward/send check server->running after each wait slice; half-request stop regression (<2s) added to LinkAggPullTest |
 | 3.1.2-12/30-6c | 2026-12-30 | Final static race sweep: vue/autocomplete/autoroute flags atomized; autocomplete feature_mask read-modify-write via CAS loop; repo-wide mutable-static audit closed |
 | 3.1.2-12/30-6b | 2026-12-30 | Core registry/extension-flag static race sweep: Windows registry mutex via INIT_ONCE; module lazy global switch and errorpage available/enabled flags atomized |
