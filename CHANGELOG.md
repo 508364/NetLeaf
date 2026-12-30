@@ -1,5 +1,17 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6j（2026-12-30）
+
+### Web 引擎 TLS 中继事件化 macOS 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/macos/netleaf_macos.c`：与 Linux 6i 同构——HTTPS 上游（ALPN http/1.1）握手完成后双向中继由引擎 kqueue 状态机推进（新增 `PRM_PHASE_TLS_RELAY`），零隧道线程：
+  - 会话存 `pr_tls_nb[idx]`（`pr_free_slot` 统一释放）；新增 `pr_tls_pend/pend_len/pend_off` 槽位数组（懒分配 16KB）；上游→客户端余量复用 `pr_up_buf + pr_remain`；双向各至多一个在途块。
+  - kqueue 差异适配：读/写独立 filter（`EVFILT_READ/WRITE` 各自 ADD/DELETE，`pr_tls_relay_filt` 统一挂摘）；`EV_EOF` 不直接关（可能带未读数据），进 step 排空后按 recv/`MSG_PEEK` 判定；`EV_ERROR` 直接收口。
+  - 防忙等语义与 6i 一致：remain>0 客户端只挂 WRITE、上游全摘；pend>0 客户端全摘、上游 WRITE 仅本轮有进展才挂；每 ~500ms 扫描重试 WANT 余量，60s 无进展整体关闭。
+  - 迁移天然排除中继槽（phase != NORMAL 不迁）；退出清理覆盖中继槽；h2 仍线程桥；默认线程模式不变。
+- 验证：clang 桩头（`/tmp/macsdk` + sendfile 桩）`-fsyntax-only` 0 错误（本机无 macOS 真机，运行时验证欠账与 5d 同口径）；Linux 侧 TlsRelayEventTest 20/20 不受影响；glibc/musl 全量 `ctest` 各 24 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6j`。
+
 ## v3.1.2-12/30-6i（2026-12-30）
 
 ### Web 引擎 TLS 中继事件化（Linux，opt-in：NETLEAF_WEB_TLS_EVENT=1）
