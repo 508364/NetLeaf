@@ -522,11 +522,14 @@ static void* listener_thread(void* arg) {
                          * 路径判断，启用 worker_pool 时上限完全失效）。入队前拒绝，
                          * 不占队列槽、不入池，靠 TCP backlog 自然背压。 */
                         if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
+                            /* TSan 同类修复（5j）：static 是每进程一份，多 server
+                             * accept 线程并发自增构成竞争；改原子自增，节流语义不变 */
                             static unsigned long reject_log_pool = 0;
-                            if ((++reject_log_pool % 1000) == 1) {
+                            unsigned long rl = __atomic_add_fetch(&reject_log_pool, 1, __ATOMIC_RELAXED);
+                            if ((rl % 1000) == 1) {
                                 nl_log_localized(NL_LOG_WARN, NL_LOGMSG_CONN_LIMIT,
                                                  "Linux: connection limit %d reached, rejecting new connections (total %lu)",
-                                                 NL_SERVER_MAX_CONNECTIONS, reject_log_pool);
+                                                 NL_SERVER_MAX_CONNECTIONS, rl);
                             }
                             close(client_fd);
                             continue;
@@ -572,11 +575,13 @@ static void* listener_thread(void* arg) {
                         /* 达到上限：立即拒绝，不占 fd、不入事件队列，
                          * 靠 TCP backlog 自然背压（第4b轮） */
                         if (server->active_count >= NL_SERVER_MAX_CONNECTIONS) {
+                            /* 同上：多 server legacy accept 线程并发自增，改原子 */
                             static unsigned long reject_log = 0;
-                            if ((++reject_log % 1000) == 1) {
+                            unsigned long rl = __atomic_add_fetch(&reject_log, 1, __ATOMIC_RELAXED);
+                            if ((rl % 1000) == 1) {
                                 nl_log_localized(NL_LOG_WARN, NL_LOGMSG_CONN_LIMIT,
                                                  "Linux: connection limit %d reached, rejecting new connections (total %lu)",
-                                                 NL_SERVER_MAX_CONNECTIONS, reject_log);
+                                                 NL_SERVER_MAX_CONNECTIONS, rl);
                             }
                             close(client_fd);
                             continue;

@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-5j（2026-12-30）
+
+- **同类 static 竞争排查修复**：Linux legacy 服务端两处连接上限拒绝日志计数器改原子自增（多 server accept 线程并发）；Windows `init_winsock` 改 `INIT_ONCE` 线程安全一次性初始化，消除并发首次 create/start 的重复 WSAStartup 与标志竞争。
+
 ### v3.1.2-12/30-5i（2026-12-30）
 
 - **修复 Web 引擎 scaler 速率快照数据竞争**：Linux/macOS `nl_web_engine_scaler` 的 `ac_prev` 从进程级 `static` 改为线程局部变量，消除同进程多 server 并发读写（TSan 2 个同根因 data race）；`LifecycleStressTest` 新增多 server auto scaler 并发回归。
@@ -670,6 +674,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-5j | 2026-12-30 | Same-root-cause static race sweep: Linux legacy reject-log counters atomized; Windows init_winsock switched to INIT_ONCE thread-safe one-time init |
 | 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression |
 | 3.1.2-12/29-5h | 2026-12-29 | Windows named-pipe nl_ipc_destroy skips blocking FlushFileBuffers (CancelIoEx + DisconnectNamedPipe + CloseHandle, same policy as nl_ipc_close_nowait) |
 | 3.1.2-12/29-5g | 2026-12-29 | LinkAgg 停止时中止等待宿主响应（nl_lagg_wait_for_response 检查 server->running，及时回 503）；LinkAggPullTest 新增停止耗时回归；glibc/musl 全量 ctest 22/22 |

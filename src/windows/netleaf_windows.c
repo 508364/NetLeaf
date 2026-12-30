@@ -153,17 +153,18 @@ struct nl_event_loop {
  * debug 模式、文件落盘/轮转统一由平台无关实现提供，
  * 本文件的业务日志调用点直接使用 nl_log*()。 */
 
+/* TSan 同类修复（5j）：原 static initialized 无同步，多线程并发首次
+ * create/start 会重复 WSAStartup 并竞争读写标志。改用 INIT_ONCE（与
+ * g_connectex_once 同模式），进程内恰好初始化一次且线程安全。 */
+static INIT_ONCE g_winsock_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK nl_winsock_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa_data;
+    return WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0 ? TRUE : FALSE;
+}
 static int init_winsock(void) {
-    static int initialized = 0;
-    static WSADATA wsa_data;
-    
-    if (!initialized) {
-        if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
-            return -1;
-        }
-        initialized = 1;
-    }
-    return 0;
+    PVOID ctx = NULL;
+    return InitOnceExecuteOnce(&g_winsock_once, nl_winsock_init_cb, NULL, &ctx) ? 0 : -1;
 }
 
 static int set_reuseaddr(SOCKET fd) {

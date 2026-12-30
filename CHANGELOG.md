@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-5j（2026-12-30）
+
+### 同类 static 竞争排查修复：拒绝日志计数器原子化 + Windows Winsock 一次性初始化
+
+- 顺着 5i 的 TSan 根因排查三平台引擎中其余函数内可变 static：
+  - `src/linux/netleaf_linux.c`：legacy `nl_server` 两处连接上限拒绝日志计数器 `reject_log` / `reject_log_pool` 为进程级 static，多 server 的 accept 线程并发 `++` 构成同类数据竞争（仅影响日志节流计数）。改为 `__atomic_add_fetch(RELAXED)` 自增并用本地值判节流与打印，语义不变。
+  - `src/windows/netleaf_windows.c`：`init_winsock()` 原用无同步的 `static int initialized`，多线程并发首次 create/start 会重复 `WSAStartup` 并竞争读写标志。改用 `INIT_ONCE` + `InitOnceExecuteOnce`（与 `g_connectex_once` 同模式），进程内线程安全恰好初始化一次。
+  - macOS 检查无同类可变 static；Windows `charset_module_loaded` 为模块装载路径单线程使用，不在本次范围。
+- 验证：glibc 构建通过；`LifecycleStressTest` 6/6、`AllModulesTest` 通过；MinGW 对 Windows 引擎 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-5j`。
+
 ## v3.1.2-12/30-5i（2026-12-30）
 
 ### 修复 Linux/macOS Web 引擎 scaler 速率快照的 TSan 数据竞争
