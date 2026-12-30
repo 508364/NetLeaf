@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6h（2026-12-30）
+
+### LinkAgg 前端事件化（opt-in：NETLEAF_LINKAGG_EVENT=1）
+
+- `src/linkagg/netleaf_linkagg_core.c`：新增前端 reactor 事件模式（默认仍每连接线程，兼容既有语义）。accept 线程即 reactor owner：accept/增量读请求/回响应全部在 owner 线程回调，前端连接不再创建线程。
+  - 拉取型后端：请求入池后连接挂 WAIT_RESP 状态（摘除 socket 关注），100ms 周期 tick 检查 responded/aborted/超时重试；宿主 respond 后下一 tick 回送（≤100ms 延迟换零线程等待）；超时重试与 503/健康标记语义与线程版一致。
+  - HTTP 后端：转发是阻塞限时流程，仍交独立线程（避免阻塞 owner），请求数据所有权转交。
+  - 写响应走 WRITE 关注续发；读/写空闲 3s 超时；连接上限 `NETLEAF_LINKAGG_MAX_CONNS` 同口径；stop 时 `nl_reactor_stop` 立即唤醒 owner，tick 对等待连接补发 503 后关闭，`active_conns` 归零后线程退出。
+  - reactor 创建/注册失败自动回退线程模式。
+- `src/linkagg/netleaf_linkagg_internal.h`：server 增加 fe_reactor/fe_event_mode/fe_conns/fe_conn_count（owner 线程私有表，无锁）。
+- `test/CMakeLists.txt`：新增 `LinkAggPullEventTest`（同一套断言 + NETLEAF_LINKAGG_EVENT=1），事件模式固化进 ctest。
+- 验证：默认模式与事件模式 `test_linkagg_pull` 全通过（含停止/半截请求回归）；事件模式 `LifecycleStressTest` 6/6；MinGW 语法检查通过；glibc/musl 全量 `ctest` 各 23 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6h`。
+
 ## v3.1.2-12/30-6g（2026-12-30）
 
 ### QUIC 扩展 RNG 懒初始化同类竞争修复（已停支持模块的同根因收尾）

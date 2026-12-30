@@ -142,6 +142,13 @@ struct nl_lagg_server {
     nl_lagg_on_connect_cb on_connect;
     nl_lagg_on_disconnect_cb on_disconnect;
     void* user_data;
+
+    // 6h：前端事件化（NETLEAF_LINKAGG_EVENT=1 启用；默认仍每连接线程）。
+    // reactor 由 accept 线程独占运行（owner），连接状态机回调均在 owner 线程。
+    struct nl_reactor* fe_reactor;      // 前端 reactor（NULL=线程模式）
+    int fe_event_mode;                  // 1=事件模式
+    struct nl_lagg_fe_conn* fe_conns;   // owner 线程私有连接表（无锁）
+    int fe_conn_count;                  // 事件模式活跃连接数（owner 线程写）
 };
 
 // ------------------------------------------------------------------

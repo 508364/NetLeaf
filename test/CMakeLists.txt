@@ -83,6 +83,10 @@ if(WIN32)
     target_link_libraries(test_linkagg_pull PRIVATE ${NL_TEST_SYS_LIBS})
 endif()
 add_test(NAME LinkAggPullTest COMMAND test_linkagg_pull)
+    # 6h：前端事件化模式回归（NETLEAF_LINKAGG_EVENT=1，同一套断言）
+    add_test(NAME LinkAggPullEventTest COMMAND test_linkagg_pull)
+    set_tests_properties(LinkAggPullEventTest PROPERTIES
+        ENVIRONMENT "NETLEAF_LINKAGG_EVENT=1" TIMEOUT 60)
 
 # ----------------------------------------------------------------
 # 4. test_variable_substitution — 变量替换回归测试（v2.4.0）

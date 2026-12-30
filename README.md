@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-6h（2026-12-30）
+
+- **LinkAgg 前端事件化（opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 启用 reactor 前端——accept/读/写全在 owner 线程，拉取型后端零线程等待宿主响应（100ms tick 回送）；HTTP 后端仍线程转发；stop 立即唤醒并补发 503。新增 `LinkAggPullEventTest` 固化事件模式回归。
+
 ### v3.1.2-12/30-6g（2026-12-30）
 
 - **QUIC RNG 懒初始化竞争修复**：quictls 握手与 h3 连接 ID 生成的 RNG check-then-init 改一次性初始化/CAS 抢建（已停支持模块的同根因收尾）；基线对照确认 QuicTlsTest 两项失败为既有问题。
@@ -706,6 +710,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-6h | 2026-12-30 | LinkAgg frontend eventization (opt-in NETLEAF_LINKAGG_EVENT=1): reactor owner-thread accept/read/write, zero-thread pull waits via 100ms tick, HTTP backends stay threaded; LinkAggPullEventTest added |
 | 3.1.2-12/30-6g | 2026-12-30 | QUIC RNG lazy-init race fix (discontinued module, same-root-cause closure): quictls via pthread_once/INIT_ONCE, h3 conn-id via CAS build state machine; baseline-confirmed pre-existing QuicTlsTest failures unrelated |
 | 3.1.2-12/30-6f | 2026-12-30 | Legacy nl_client socket options NL_OPT_RCVTIMEO_MS/SNDTIMEO_MS on all platforms (ms; 0=blocking default); AllModulesTest 200ms recv-timeout regression |
 | 3.1.2-12/30-6e | 2026-12-30 | HTTP client plaintext send/recv nonblocking with io_timeout budget (same policy as TLS branch); NL_HTTPS_IO_WOULDBLOCK macro on all three platforms |
