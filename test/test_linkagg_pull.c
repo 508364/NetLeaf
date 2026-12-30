@@ -74,6 +74,8 @@ static double test_now_ms(void) {
 #endif
 }
 
+static double now_ms_delta(double t0) { return test_now_ms() - t0; }
+
 /* 临时设置/清除连接上限环境变量（传 NULL 清除） */
 static void set_max_conns_env(const char* v) {
 #ifdef _WIN32
@@ -627,6 +629,45 @@ int main(void) {
                 test_close(sc);
             }
             nl_lagg_destroy(s3);
+        }
+    }
+
+    /* ---- 6. 停止时中止前端读等待（6d）：半截请求的连接不再等满 3s 空闲预算 ---- */
+    {
+        nl_lagg_server_t* s4 = NULL;
+        int port4 = 18980;
+        for (int i = 0; i < 5 && !s4; i++) {
+            s4 = nl_lagg_create(port4 + i);
+            if (s4) {
+                if (nl_lagg_start(s4) == NL_LINKAGG_OK) { port4 = port4 + i; break; }
+                nl_lagg_destroy(s4);
+                s4 = NULL;
+            }
+        }
+        if (!s4) {
+            printf("FAIL: read-stop server start\n");
+            failures++;
+        } else {
+            (void)nl_lagg_add_ipc_backend(s4, "rd.a", 1);
+            test_sock_t rc = connect_client(port4);
+            if (rc == TEST_SOCK_INVALID) {
+                printf("FAIL: read-stop client connect\n");
+                failures++;
+            } else {
+                /* 只发半截头（无 \r\n\r\n），连接线程停在读等待 */
+                const char* partial = "GET /half HTTP/1.1\r\nHost: x\r\n";
+                (void)send(rc, partial, (int)strlen(partial), 0);
+                test_sleep_ms(200);
+                double t0 = test_now_ms();
+                nl_lagg_stop(s4);
+                double dt = now_ms_delta(t0);
+                if (dt > 2000.0) {
+                    printf("FAIL: stop with half-request waited %.0fms (expected < 2000ms)\n", dt);
+                    failures++;
+                }
+                test_close(rc);
+            }
+            nl_lagg_destroy(s4);
         }
     }
 

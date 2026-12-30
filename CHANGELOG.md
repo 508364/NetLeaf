@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6d（2026-12-30）
+
+### LinkAgg 前端 I/O stop 感知：停止时立即结束读等待/转发/发送
+
+- `src/linkagg/netleaf_linkagg_core.c`：`nl_lagg_read_request` / `nl_lagg_forward_http` / `nl_lagg_send_all_timeout` 增加 `server` 参数（可为 NULL 保持独立可用），在每次等待切片后检查 `server->running`，停止时立即结束循环收尾；转发在 connect 前也先检查停止。此前 5g 只让"等宿主响应"感知停止，前端读半截请求/慢后端转发仍会等满 3s/5s 空闲预算才退出，拖慢 `nl_lagg_stop` 的 active_conns 归零。`nl_lagg_send_status`（accept 拒绝路径无 server 上下文）传 NULL 保持原语义。
+- `test/test_linkagg_pull.c`：新增第 6 段回归——客户端只发半截请求头（无 \r\n\r\n）使连接线程停在读等待，`nl_lagg_stop` 断言 2000ms 内返回（修复前需等满 3s）。
+- 验证：`LinkAggPullTest`（含新回归）、`LifecycleStressTest` 通过；MinGW 对 LinkAgg 核心 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6d`。
+
 ## v3.1.2-12/30-6c（2026-12-30）
 
 ### 剩余扩展同类 static 竞争排查修复：vue/autocomplete/autoroute 标志原子化

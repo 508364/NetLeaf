@@ -189,8 +189,9 @@ static void nl_lagg_set_timeouts(nl_lagg_sock_t s, int recv_ms, int send_ms) {
 
 /* 空闲超时预算的非阻塞发送：每有进展刷新截止时间，无进展达到预算返回 -1，
  * 不再依赖阻塞 send 可能失控的 SO_SNDTIMEO 语义。返回 0 成功，-1 失败/超时。 */
-static int nl_lagg_send_all_timeout(nl_lagg_sock_t s, const void* data, size_t len,
-                                    int timeout_ms) {
+/* stop 感知（6d）：等待可写切片后检查 server->running；server 可为 NULL。 */
+static int nl_lagg_send_all_timeout(nl_lagg_server_t* server, nl_lagg_sock_t s,
+                                    const void* data, size_t len, int timeout_ms) {
     const char* p = (const char*)data;
     size_t sent = 0;
     long long deadline = nl_lagg_now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
@@ -213,6 +214,7 @@ static int nl_lagg_send_all_timeout(nl_lagg_sock_t s, const void* data, size_t l
 #endif
         if (!would_block) return -1;
         if (nl_px_wait_fd((intptr_t)s, NL_PX_WANT_WRITE, (int)remain) <= 0) return -1;
+        if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     }
     return 0;
 }
@@ -787,7 +789,10 @@ static void nl_lagg_abort_request(nl_lagg_server_t* server, nl_lagg_request_t* r
 // ------------------------------------------------------------------
 // 前端 HTTP：读取请求 / 转发到 HTTP 后端 / 拉取型后端入池
 // ------------------------------------------------------------------
-static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_len) {
+/* stop 感知（6d）：等待切片后检查 server->running，停止时立即结束读取，
+ * 不再等满空闲预算；server 可为 NULL（保持独立可用）。 */
+static int nl_lagg_read_request(nl_lagg_server_t* server, nl_lagg_sock_t s,
+                                char** out_buf, size_t* out_len) {
     size_t cap = NL_LAGG_IO_CHUNK * 2;
     char* buf = (char*)malloc(cap);
     if (!buf) return -1;
@@ -799,6 +804,7 @@ static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_le
      * 阻塞对端不再无限占用连接线程。 */
     long long deadline = nl_lagg_now_ms() + NL_LAGG_RECV_TIMEOUT_MS;
     while (1) {
+        if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
         if (total + 1 >= cap) {
             if (cap >= NL_LAGG_MAX_REQUEST_LIMIT) break;
             size_t ncap = cap * 2;
@@ -823,8 +829,8 @@ static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_le
             int slice = (int)(remain > 500 ? 500 : remain);
             if (nl_px_wait_fd((intptr_t)s, NL_PX_WANT_READ, slice) <= 0) {
                 if (nl_lagg_now_ms() >= deadline) break;
-                continue;
             }
+            if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
             continue;
         }
         total += (size_t)n;
@@ -864,13 +870,15 @@ static int nl_lagg_read_request(nl_lagg_sock_t s, char** out_buf, size_t* out_le
 }
 
 // 转发请求到 HTTP 后端的监听端口，并把响应流式回传给客户端
-static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, size_t len,
-                                nl_lagg_sock_t client) {
+/* stop 感知（6d）：转发循环每次等待后检查 server->running，停止时立即收尾。 */
+static int nl_lagg_forward_http(nl_lagg_server_t* server, nl_lagg_backend_t* backend,
+                                const char* data, size_t len, nl_lagg_sock_t client) {
+    if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) return -1;
     intptr_t fd = nl_lagg_connect_to(backend->host, backend->port, 3000);
     if (fd == -1) return -1;
     nl_lagg_sock_t bs = (nl_lagg_sock_t)fd;
 
-    if (nl_lagg_send_all_timeout(bs, data, len, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) {
+    if (nl_lagg_send_all_timeout(server, bs, data, len, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) {
         NL_LAGG_SOCK_CLOSE(bs);
         return -1;
     }
@@ -890,6 +898,7 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
     char chunk[NL_LAGG_IO_CHUNK];
     long long backend_deadline = nl_lagg_now_ms() + NL_LAGG_BACKEND_TIMEOUT_MS;
     while (1) {
+        if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
         int n = (int)recv(bs, chunk, sizeof(chunk), 0);
         if (n < 0) {
 #ifdef _WIN32
@@ -906,6 +915,7 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
                                   (int)(rem > 500 ? 500 : rem)) <= 0) {
                     if (nl_lagg_now_ms() >= backend_deadline) break;
                 }
+                if (server && !__atomic_load_n(&server->running, __ATOMIC_RELAXED)) break;
                 continue;
             }
             break;
@@ -928,7 +938,7 @@ static int nl_lagg_forward_http(nl_lagg_backend_t* backend, const char* data, si
             }
         }
 
-        if (nl_lagg_send_all_timeout(client, chunk, (size_t)n, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) break;
+        if (nl_lagg_send_all_timeout(server, client, chunk, (size_t)n, NL_LAGG_BACKEND_TIMEOUT_MS) != 0) break;
         relayed += (size_t)n;
         if (header_done && content_len >= 0 &&
             relayed >= header_bytes + (size_t)content_len) break;
@@ -943,7 +953,7 @@ static void nl_lagg_send_status(nl_lagg_sock_t s, int code, const char* reason) 
     int n = snprintf(buf, sizeof(buf),
                      "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                      code, reason ? reason : "");
-    if (n > 0) nl_lagg_send_all_timeout(s, buf, (size_t)n, NL_LAGG_RECV_TIMEOUT_MS);
+    if (n > 0) nl_lagg_send_all_timeout(NULL, s, buf, (size_t)n, NL_LAGG_RECV_TIMEOUT_MS);
 }
 
 // 拉取型后端：入池并等待宿主响应
@@ -996,7 +1006,7 @@ static void nl_lagg_dispatch_pull(nl_lagg_server_t* server, nl_lagg_backend_t* b
     if (free_after) nl_lagg_request_destroy(req);
 
     if (resp && resp_len > 0) {
-        nl_lagg_send_all_timeout(client, resp, resp_len, NL_LAGG_BACKEND_TIMEOUT_MS);
+        nl_lagg_send_all_timeout(server, client, resp, resp_len, NL_LAGG_BACKEND_TIMEOUT_MS);
     } else {
         nl_lagg_send_status(client, 502, "Bad Gateway");
     }
@@ -1018,13 +1028,13 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_thread) {
     nl_lagg_set_nonblocking(client, 1);
     char* request = NULL;
     size_t request_len = 0;
-    if (nl_lagg_read_request(client, &request, &request_len) == 0) {
+    if (nl_lagg_read_request(server, client, &request, &request_len) == 0) {
         nl_lagg_backend_t* backend = nl_lagg_select_backend(server);
         if (!backend) {
             free(request);
             nl_lagg_send_status(client, 503, "Service Unavailable");
         } else if (backend->type == NL_BACKEND_HTTP) {
-            if (nl_lagg_forward_http(backend, request, request_len, client) != 0) {
+            if (nl_lagg_forward_http(server, backend, request, request_len, client) != 0) {
                 nl_lagg_backend_mark_failed(server, backend);
                 nl_lagg_send_status(client, 502, "Bad Gateway");
             } else {

@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/30-6d | 2026-12-30 | LinkAgg frontend I/O stop-aware: read/forward/send check server->running after each wait slice; half-request stop regression (<2s) in LinkAggPullTest; MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6c | 2026-12-30 | Final static race sweep: vue/autocomplete/autoroute flags atomized; autocomplete feature_mask RMW via CAS loop; Modules/AllModules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6b | 2026-12-30 | Core registry/extension-flag static race sweep: Windows registry mutex via INIT_ONCE; module lazy global switch and errorpage available/enabled flags atomized; Modules/AllModules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6a | 2026-12-30 | Protocol/module static race sweep: LinkAgg global ID mutex via pthread_once/INIT_ONCE; LinkAgg+MQTT client/server winsock lazy init via INIT_ONCE; IPC enable/available flags atomized; LinkAgg/MQTT/Modules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
