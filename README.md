@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-5k（2026-12-30）
+
+- **公共层同类 static 竞争修复**：日志颜色缓存 `cached` 改原子读 + CAS 发布（无锁日志路径多线程首次并发）；编码模块标志 `g_encoding_module_loaded` init/cleanup/查询改原子访问。`hook_done`/`g_debug_mode`/TLS 契约探测确认已有锁或原子保护，无需改动。
+
 ### v3.1.2-12/30-5j（2026-12-30）
 
 - **同类 static 竞争排查修复**：Linux legacy 服务端两处连接上限拒绝日志计数器改原子自增（多 server accept 线程并发）；Windows `init_winsock` 改 `INIT_ONCE` 线程安全一次性初始化，消除并发首次 create/start 的重复 WSAStartup 与标志竞争。
@@ -674,6 +678,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-5k | 2026-12-30 | Common-layer static race sweep: log color cache atomized (atomic load + CAS publish); encoding module flag atomic init/cleanup/query; hook_done/debug/TLS-probe confirmed already guarded |
 | 3.1.2-12/30-5j | 2026-12-30 | Same-root-cause static race sweep: Linux legacy reject-log counters atomized; Windows init_winsock switched to INIT_ONCE thread-safe one-time init |
 | 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression |
 | 3.1.2-12/29-5h | 2026-12-29 | Windows named-pipe nl_ipc_destroy skips blocking FlushFileBuffers (CancelIoEx + DisconnectNamedPipe + CloseHandle, same policy as nl_ipc_close_nowait) |

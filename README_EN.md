@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/30-5k | 2026-12-30 | Common-layer static race sweep: log color cache atomized (atomic load + CAS publish on lock-free log paths); encoding module flag atomic init/cleanup/query; LogSystem/Modules/Lifecycle tests pass, MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-5j | 2026-12-30 | Same-root-cause static race sweep: Linux legacy reject-log counters atomized (__atomic_add_fetch); Windows init_winsock switched to INIT_ONCE thread-safe one-time init; MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression; glibc/musl ctest 22/22 (TSan runtime unavailable in this proot env, skipped 66) |
 | 3.1.2-12/29-5h | 2026-12-29 | Windows named-pipe nl_ipc_destroy skips blocking FlushFileBuffers (CancelIoEx + DisconnectNamedPipe + CloseHandle, same policy as nl_ipc_close_nowait); MinGW syntax check passed, glibc/musl ctest 22/22 |

@@ -1,5 +1,16 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-5k（2026-12-30）
+
+### 公共层同类 static 竞争排查修复：日志颜色缓存与编码模块标志原子化
+
+- 延续 5i/5j 的同根因排查，覆盖 `src/common`：
+  - `nl_logsys.c`：`nl__color_enabled()` 的 `static int cached` 在无锁日志路径（callback 分支、访问日志快路径）被多线程首次并发读写。改为原子缓存：ACQUIRE 读、探测幂等、CAS(RELEASE) 发布结果，避免撕裂读与竞争；探测逻辑（NO_COLOR/isatty/Windows VT）不变。
+  - `nl_encoding_common.c`：`g_encoding_module_loaded` 被 `nl_encoding_console_output` 等入口多线程并发 init/查询。init/cleanup 改原子 store(RELEASE)、查询改原子 load(ACQUIRE)，幂等置位语义不变。
+  - 排查确认无需改动：`nl_logsys` 的 `hook_done`（持 `nl__acc_lock`）、`g_debug_mode`（已原子）、`nl_proxy_core` 的 `g_tls_state/g_tls_api`（持自旋探测锁）。
+- 验证：glibc 构建通过；`LogSystemTest`、`ModulesTest`、`LifecycleStressTest` 6/6 通过；MinGW 对 `nl_logsys.c` `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-5k`。
+
 ## v3.1.2-12/30-5j（2026-12-30）
 
 ### 同类 static 竞争排查修复：拒绝日志计数器原子化 + Windows Winsock 一次性初始化

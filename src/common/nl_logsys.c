@@ -232,8 +232,13 @@ static const char* nl__level_color(nl_log_level_t level) {
 /* stderr 是否可着色：需是控制台且未设 NO_COLOR（https://no-color.org）。
  * 结果缓存（首次调用决定；Windows 首次顺带开启 VT 转义处理）。 */
 static int nl__color_enabled(void) {
+    /* TSan 同类修复（5k）：cached 是无锁路径上的进程级 static，多线程
+     * 首次并发日志会竞争读写。改原子缓存：-1=未探测；探测本身幂等
+     * （isatty/GetConsoleMode 只读或幂等设置），并发重复探测无害，
+     * 用 CAS 发布结果避免撕裂读。 */
     static int cached = -1;
-    if (cached >= 0) return cached;
+    int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (c >= 0) return c;
 
     int on = 0;
     if (!getenv("NO_COLOR")) {
@@ -250,7 +255,9 @@ static int nl__color_enabled(void) {
         on = isatty(STDERR_FILENO) ? 1 : 0;
 #endif
     }
-    cached = on;
+    int expect = -1;
+    (void)__atomic_compare_exchange_n(&cached, &expect, on, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     return on;
 }
 

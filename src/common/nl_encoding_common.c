@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* TSan 同类修复（5k）：console_output 等入口可被多线程并发调用，
+ * init/cleanup/查询对标志的读写改为原子（幂等置位，语义不变）。 */
 static int g_encoding_module_loaded = 0;
 
 int nl_encoding_needs_conversion(const char* input, size_t input_len) {
@@ -26,15 +28,11 @@ int nl_encoding_needs_conversion(const char* input, size_t input_len) {
 }
 
 void nl_encoding_module_init(void) {
-    if (!g_encoding_module_loaded) {
-        g_encoding_module_loaded = 1;
-    }
+    __atomic_store_n(&g_encoding_module_loaded, 1, __ATOMIC_RELEASE);
 }
 
 static void encoding_module_cleanup(void) {
-    if (g_encoding_module_loaded) {
-        g_encoding_module_loaded = 0;
-    }
+    __atomic_store_n(&g_encoding_module_loaded, 0, __ATOMIC_RELEASE);
 }
 
 static char* encoding_copy(const char* input, size_t len) {
@@ -187,7 +185,7 @@ NL_API char* nl_encoding_log_convert(const char* log, size_t log_len,
 }
 
 NL_API int nl_encoding_is_module_loaded(void) {
-    return g_encoding_module_loaded;
+    return __atomic_load_n(&g_encoding_module_loaded, __ATOMIC_ACQUIRE);
 }
 
 NL_API void nl_encoding_unload_module(void) {
