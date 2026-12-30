@@ -1731,6 +1731,164 @@ static void case_dns_async_proxy(void) {
     pthread_join(eth, NULL);
     engine_stop(up);
 }
+
+/* ------------------------------------------------------------------ */
+/* 7a：legacy worker 池反代建连限时（force_legacy_pool=1）。
+ * 旧实现阻塞 connect：挂起上游会把 worker 卡到内核 TCP 超时（分钟级）。
+ * 现走公共层 nl_px_connect_timeout（非阻塞 connect + 5s 预算）：
+ *   a. 挂起上游 5s 超时回 502（<8s）；
+ *   b. 拒绝连接快速 502（<1.5s）；
+ *   c. 正常反代仍 200（语义不变）。 */
+/* ------------------------------------------------------------------ */
+static void case_legacy_proxy_connect_timeout(void) {
+    printf("\n[用例] t. legacy worker 反代建连限时（7a）\n");
+    /* 挂起上游：占满 accept 队列让 connect 停在 EINPROGRESS */
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    expect("legacy: 创建挂起上游监听", ls >= 0);
+    if (ls < 0) return;
+    int yes = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in la;
+    memset(&la, 0, sizeof(la));
+    la.sin_family = AF_INET;
+    la.sin_port = 0;
+    la.sin_addr.s_addr = htonl(0x7F000001);
+    if (bind(ls, (struct sockaddr*)&la, sizeof(la)) != 0 || listen(ls, 1) != 0) {
+        nl_sock_close(ls);
+        expect("legacy: 挂起上游监听就绪", 0);
+        return;
+    }
+    socklen_t llen = sizeof(la);
+    getsockname(ls, (struct sockaddr*)&la, &llen);
+    int stall_up_port = (int)ntohs(la.sin_port);
+    int fill[8];
+    int nfill = 0;
+    for (int i = 0; i < 8; i++) {
+        int f = socket(AF_INET, SOCK_STREAM, 0);
+        if (f < 0) break;
+        int fl = fcntl(f, F_GETFL, 0);
+        if (fl >= 0) fcntl(f, F_SETFL, fl | O_NONBLOCK);
+        (void)connect(f, (struct sockaddr*)&la, sizeof(la));
+        fill[nfill++] = f;
+        nl_sleep_ms(20);
+    }
+    /* 拒绝端口：bind 后关闭 */
+    int refuse_port = 0;
+    int dead_ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (dead_ls >= 0) {
+        struct sockaddr_in da;
+        memset(&da, 0, sizeof(da));
+        da.sin_family = AF_INET;
+        da.sin_port = 0;
+        da.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(dead_ls, (struct sockaddr*)&da, sizeof(da)) == 0) {
+            socklen_t dl = sizeof(da);
+            getsockname(dead_ls, (struct sockaddr*)&da, &dl);
+            refuse_port = (int)ntohs(da.sin_port);
+        }
+        nl_sock_close(dead_ls);
+    }
+    /* 正常上游 */
+    int up_port = g_port++;
+    nl_web_server_t* up = engine_start(up_port, 1, 0);
+    if (!up) {
+        expect("legacy: start upstream", 0);
+        for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+        nl_sock_close(ls);
+        return;
+    }
+    nl_web_add_route(up, "/ok", "LEGACY-UP-OK", "text/plain");
+    nl_sleep_ms(50);
+
+    int port = g_port++;
+    nl_web_server_t* s = nl_web_create(port);
+    if (!s) {
+        expect("legacy: create proxy server", 0);
+        engine_stop(up);
+        for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+        nl_sock_close(ls);
+        return;
+    }
+    nl_web_force_legacy_pool(s, 1);
+    nl_web_set_worker_count(s, 2);
+    char target[64];
+    snprintf(target, sizeof(target), "http://127.0.0.1:%d", stall_up_port);
+    nl_web_add_proxy(s, "/stall", target);
+    if (refuse_port > 0) {
+        char rt[64];
+        snprintf(rt, sizeof(rt), "http://127.0.0.1:%d", refuse_port);
+        nl_web_add_proxy(s, "/refuse", rt);
+    }
+    snprintf(target, sizeof(target), "http://127.0.0.1:%d", up_port);
+    nl_web_add_proxy(s, "/ok", target);
+    if (nl_web_start(s) != 0) {
+        expect("legacy: start proxy server", 0);
+        nl_web_destroy(s);
+        engine_stop(up);
+        for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+        nl_sock_close(ls);
+        return;
+    }
+    nl_sleep_ms(150);
+
+    /* c. 正常反代 200（先验证语义不变） */
+    char buf[4096];
+    int n = http_exchange(port,
+        "GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    expect("legacy: 正常反代 200", n > 0 && strstr(buf, "LEGACY-UP-OK") != NULL);
+
+    /* b. 拒绝连接快速 502 */
+    if (refuse_port > 0) {
+        double t0 = nb_now_ms();
+        n = http_exchange(port,
+            "GET /refuse HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            buf, sizeof(buf));
+        double elapsed = nb_now_ms() - t0;
+        expect("legacy: 拒绝连接回 502", n > 0 && strstr(buf, "502 Bad Gateway") != NULL);
+        expect("legacy: 拒绝快速返回 (<1.5s)", elapsed < 1500.0);
+    }
+
+    /* a. 挂起上游：5s 建连预算超时回 502（阻塞版会卡分钟级） */
+    {
+        double t0 = nb_now_ms();
+        nl_sock_t st = socket(AF_INET, SOCK_STREAM, 0);
+        int got502 = 0;
+        if (st != NL_SOCK_INVALID) {
+            struct sockaddr_in pa;
+            memset(&pa, 0, sizeof(pa));
+            pa.sin_family = AF_INET;
+            pa.sin_port = htons((unsigned short)port);
+            pa.sin_addr.s_addr = htonl(0x7F000001);
+            if (connect(st, (struct sockaddr*)&pa, sizeof(pa)) == 0) {
+                struct timeval tv = {9, 0};
+                setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                const char* sreq = "GET /stall HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+                if (nl_sock_send(st, sreq, (int)strlen(sreq), 0) > 0) {
+                    char sbuf[4096];
+                    int sn = 0;
+                    sbuf[0] = '\0';
+                    while (sn < (int)sizeof(sbuf) - 1) {
+                        int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
+                        if (r <= 0) break;
+                        sn += r;
+                        sbuf[sn] = '\0';
+                    }
+                    got502 = strstr(sbuf, "502 Bad Gateway") != NULL;
+                }
+            }
+            nl_sock_close(st);
+        }
+        double elapsed = nb_now_ms() - t0;
+        expect("legacy: 挂起上游建连超时回 502", got502);
+        expect("legacy: 超时在预算内 (<8s)", elapsed < 8000.0);
+    }
+
+    engine_stop(s);
+    engine_stop(up);
+    for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
+    nl_sock_close(ls);
+}
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -1862,6 +2020,7 @@ int main(void) {
 #if defined(__linux__)
     case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
     case_dns_async_proxy();                /* 第133轮：域名异步解析 */
+    case_legacy_proxy_connect_timeout();   /* 7a：legacy worker 反代建连限时 */
 #endif
 
     printf("\n==== 汇总: %d 项, 通过 %d, 失败 %d ====\n",

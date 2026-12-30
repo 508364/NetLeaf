@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
+- **legacy worker 池反代建连限时化（三平台）**：`nl_proxy_connect_upstream` 统一走公共层限时建连（非阻塞 connect + 5s 总预算、多候选回退；Windows select 限时），挂起上游不再把 worker 卡到内核 TCP 超时；回环重试仅对非回环目标（防预算翻倍）。WebEngineTest 新增 legacy 限时用例（154→160 断言）。
 - **LinkAgg 池服务宿主连接事件化（POSIX，opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 时跨进程 FETCH/RESP 数据池宿主连接零线程（pool reactor owner 状态机：增量行解析、空池 tick 重试、写缓冲续发、在途 stop 立即收尾）；Windows 命名管道保持线程。新增 `LinkAggPoolEventTest`（35 断言）固化回归。
 - **Web 引擎 TLS 中继事件化 macOS 同构**：`NETLEAF_WEB_TLS_EVENT=1` 在 macOS kqueue 引擎同构落地（读/写独立 filter、EV_EOF 排空后判定）；防忙等/扫描重试/60s 关闭与 Linux 6i 同口径；h2 仍线程桥、默认不变。
 - **Web 引擎 TLS 中继事件化（Linux，opt-in）**：`NETLEAF_WEB_TLS_EVENT=1` 时 HTTPS 上游（http/1.1）握手后双向中继进引擎 epoll 状态机（零隧道线程）；慢客户端/慢上游余量挂 EPOLLOUT 补发，防水平触发忙等；h2 仍线程桥、默认线程模式不变。新增 `TlsRelayEventTest`（20 断言）固化回归。

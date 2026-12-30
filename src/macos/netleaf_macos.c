@@ -5910,37 +5910,16 @@ static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
         port = def_port;
     }
 
-    // 地址解析：AF_UNSPEC 同时支持 IPv4 / IPv6 字面量与域名
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-        if (getaddrinfo("127.0.0.1", portbuf, &hints, &res) != 0 || !res) return -1;
+    /* 7a：与 Linux 同构——公共层限时建连（非阻塞 connect + 5s 预算，
+     * 多候选回退），失败按本机回环再试一次（保持旧行为）。 */
+    int up_sock = nl_px_connect_timeout(host, port, 5);
+    if (up_sock < 0 && strcmp(host, "127.0.0.1") != 0 &&
+        strcmp(host, "localhost") != 0) {
+        /* 仅对非回环目标重试（回环重试同地址只会翻倍建连预算） */
+        up_sock = nl_px_connect_timeout("127.0.0.1", port, 5);
+        if (up_sock < 0) return -1;
     }
-
-    int up_sock = socket(res->ai_family, SOCK_STREAM, 0);
-    if (up_sock < 0) { freeaddrinfo(res); return -1; }
-
-    struct timeval tv;
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
-    setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (connect(up_sock, res->ai_addr, res->ai_addrlen) < 0) {
-        close(up_sock);
-        freeaddrinfo(res);
-        return -1;
-    }
-    freeaddrinfo(res);
+    if (up_sock < 0) return -1;
 
     // 完成反代：HTTPS 上游需要 TLS 会话能力。契约由公共层统一探测与描述，
     // 不满足必须让连接失败 —— 绝不"回退明文"。

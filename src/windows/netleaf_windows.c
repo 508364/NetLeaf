@@ -6012,16 +6012,41 @@ static SOCKET nl_proxy_connect_upstream(const nl_web_route_t* route) {
     SOCKET up_sock = socket(up_af, SOCK_STREAM, 0);
     if (up_sock == INVALID_SOCKET) return INVALID_SOCKET;
 
-    DWORD tv_ms = 5000;
-    setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
-    setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
-
+    /* 7a：非阻塞 connect + select 限时（5s 总预算），不再依赖
+     * SO_SNDTIMEO 对阻塞 connect 的未定义语义；成功后恢复阻塞并
+     * 保留 5s 收发超时（与 POSIX nl_px_connect_timeout 同口径）。 */
+    u_long nb_on = 1;
+    ioctlsocket(up_sock, FIONBIO, &nb_on);
     int up_len = (up_af == AF_INET6) ? (int)sizeof(struct sockaddr_in6)
                                      : (int)sizeof(struct sockaddr_in);
-    if (connect(up_sock, (struct sockaddr*)&up_addr, up_len) == SOCKET_ERROR) {
+    int ok = 0;
+    if (connect(up_sock, (struct sockaddr*)&up_addr, up_len) == 0) {
+        ok = 1;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wset, eset;
+        FD_ZERO(&wset); FD_SET(up_sock, &wset);
+        FD_ZERO(&eset); FD_SET(up_sock, &eset);
+        struct timeval tv5;
+        tv5.tv_sec = 5;
+        tv5.tv_usec = 0;
+        int sr = select(0, NULL, &wset, &eset, &tv5);
+        if (sr > 0 && !FD_ISSET(up_sock, &eset)) {
+            int soerr = 0;
+            int el = sizeof(soerr);
+            if (getsockopt(up_sock, SOL_SOCKET, SO_ERROR, (char*)&soerr, &el) == 0 &&
+                soerr == 0)
+                ok = 1;
+        }
+    }
+    u_long nb_off = 0;
+    ioctlsocket(up_sock, FIONBIO, &nb_off);
+    if (!ok) {
         closesocket(up_sock);
         return INVALID_SOCKET;
     }
+    DWORD tv_ms = 5000;
+    setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
+    setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv_ms, sizeof(tv_ms));
 
     // HTTPS 的 TLS 握手由隧道线程内的会话对象完成（此处只建 TCP 连接）
     return up_sock;

@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7a（2026-12-30）
+
+### legacy worker 池反代建连限时化（三平台）
+
+- `src/linux/netleaf_linux.c` / `src/macos/netleaf_macos.c`：`nl_proxy_connect_upstream` 不再手写阻塞 `getaddrinfo→socket→connect`（阻塞 connect 不受 SO_SNDTIMEO 约束，平台语义不一；且只试首个候选地址），统一改走公共层 `nl_px_connect_timeout`（非阻塞 connect + poll 5s 总预算、IPv4/IPv6 多候选回退、成功后恢复阻塞并保留 5s 收发超时）。解析/建连失败按本机回环重试的旧行为保留，但**仅对非回环目标**重试（回环目标重试同地址只会把预算翻倍 5s→10s）。
+- `src/windows/netleaf_windows.c`：同口径——非阻塞 connect + `select` 5s 限时 + SO_ERROR 判定，成功后恢复阻塞并设 5s 收发超时（Windows 阻塞 connect 本就不受 SO_SNDTIMEO 约束，旧实现在挂起上游下会卡到内核 TCP 超时）。
+- `test/test_web_engine.c`：新增用例 t `case_legacy_proxy_connect_timeout`（`nl_web_force_legacy_pool(1)` + worker=2：正常反代 200 / 拒绝连接快速 502 <1.5s / 挂起上游 5s 预算超时 502 <8s），WebEngineTest 断言 154→160。
+- 验证：WebEngineTest 160/160；MinGW（Windows）/clang 桩头（macOS）语法检查通过；glibc/musl 全量 `ctest` 各 25 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-7a`（6k 进位）。
+
 ## v3.1.2-12/30-6k（2026-12-30）
 
 ### LinkAgg 池服务宿主连接事件化（POSIX，opt-in：NETLEAF_LINKAGG_EVENT=1）

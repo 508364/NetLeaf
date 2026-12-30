@@ -2707,38 +2707,19 @@ static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
         port = def_port;
     }
 
-    // 地址解析：AF_UNSPEC 同时支持 IPv4 / IPv6 字面量与域名
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
-        // 保持旧行为：解析失败按本机回环处理（本地反代场景）
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-        if (getaddrinfo("127.0.0.1", portbuf, &hints, &res) != 0 || !res) return -1;
+    /* 7a：统一走公共层限时建连（非阻塞 connect + poll 5s 总预算，多候选
+     * IPv4/IPv6 回退；成功后恢复阻塞并保留 5s 收发超时）。不再依赖
+     * SO_SNDTIMEO 对阻塞 connect 的平台差异语义，也不再只试首个候选地址。 */
+    int up_sock = nl_px_connect_timeout(host, port, 5);
+    if (up_sock < 0 && strcmp(host, "127.0.0.1") != 0 &&
+        strcmp(host, "localhost") != 0) {
+        /* 保持旧行为：解析失败按本机回环再试一次（本地反代场景）。
+         * 仅对非回环目标重试——目标本就是回环时重试同一地址只会把
+         * 建连预算翻倍（挂起上游 5s→10s），无意义。 */
+        up_sock = nl_px_connect_timeout("127.0.0.1", port, 5);
+        if (up_sock < 0) return -1;
     }
-
-    int up_sock = socket(res->ai_family, SOCK_STREAM, 0);
-    if (up_sock < 0) { freeaddrinfo(res); return -1; }
-
-    struct timeval tv;
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
-    setsockopt(up_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(up_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (connect(up_sock, res->ai_addr, res->ai_addrlen) < 0) {
-        close(up_sock);
-        freeaddrinfo(res);
-        return -1;
-    }
-    freeaddrinfo(res);
+    if (up_sock < 0) return -1;
 
     // 完成反代：HTTPS 上游需要 TLS 会话能力。契约由公共层统一探测与描述，
     // 不满足必须让连接失败 —— 绝不"回退明文"（那会把本该加密的请求以明文
