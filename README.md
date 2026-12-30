@@ -418,6 +418,10 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
+- **Web 引擎 TLS 中继事件化 Windows IOCP 同构**：`NETLEAF_WEB_TLS_EVENT=1` 在 Windows 复用 IOCP 原语（MSG_PEEK 探针驱动 conn_read/感知客户端可读、WSASend 补发余量、want=2 缩短 GQCS 等待）实现同口径中继；三平台 TLS 中继全部事件化收官。MinGW 语法检查通过（无实机）。
+
+### v3.1.2（2026-12-30）
+
 - **Web 引擎 h2 上游事件中继 macOS 同构**：复用 7b 公共层步进出在 kqueue 引擎落地（`pr_tls_relay_filt` 挂摘、DONE 一次性消费与 Linux 同口径）；clang 桩头语法检查通过（无真机）。
 
 ### v3.1.2（2026-12-30）

@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-30)
 
+- **Web engine TLS relay eventization on Windows IOCP (opt-in)**: reuses IOCP primitives (MSG_PEEK probes driving conn_read/client-readable, WSASend remainder flush, want=2 shortens GQCS wait) for the same relay semantics — TLS relay is now eventized on all three platforms; MinGW syntax check clean (no Windows hardware)
 - **Web engine h2 upstream event relay on macOS (same design as Linux 7b)**: reuses the shared step-out state machine on the kqueue engine (per-filter arming via `pr_tls_relay_filt`, one-shot DONE consumption); clang stub `-fsyntax-only` clean (no macOS hardware)
 - **Web engine h2 upstream event relay (Linux, opt-in)**: with `NETLEAF_WEB_TLS_EVENT=1`, ALPN=h2 upstream exchanges also run in the engine event loop (shared-layer step-out state machine: preface/SETTINGS/DATA windows/response rebuild, zero tunnel threads); fixes a dangling stack-address TLS API table in the shared layer (deep copy); TlsRelayEventTest gains h2 cases (20→26 asserts incl. 512KB body)
 - **Legacy worker-pool proxy connect made time-bounded (all platforms)**: `nl_proxy_connect_upstream` now uses the shared timed connect (nonblocking connect + 5s total budget, multi-candidate fallback; Windows select-based), so a stalled upstream no longer pins a worker until the kernel TCP timeout; loopback retry only for non-loopback targets (avoids doubling the budget); WebEngineTest gains a legacy timed-connect case (154→160 asserts)

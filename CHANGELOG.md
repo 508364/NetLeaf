@@ -1,5 +1,18 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7d（2026-12-30）
+
+### Web 引擎 TLS 中继事件化 Windows IOCP 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/windows/netleaf_windows.c`：与 Linux/macOS（6i/6j）同口径——握手完成后 http/1.1 双向中继进 IOCP 引擎，不再移交隧道线程。Windows 无 reactor，事件感知复用 IOCP 原语：
+  - **上游可读/EOF**：MSG_PEEK 读探针（复用 5e 握手 `IOCP_EV_TLS_PROBE` 完成分支；新增 `PR_WIN_PHASE_TLS_RELAY` 阶段分支，客户端/上游探针共享槽标志、`pctx->sock` 区分方向，两端各至多一个在途探针）；
+  - **客户端补发**：慢客户端余量复用 `pr_up_pend + IOCP_EV_CLIENT_WRITE`（与普通代理路径同款 WSASend 完成分支）；
+  - **客户端可读**：客户端侧 MSG_PEEK 探针完成重入 `pr_tls_relay_step_win` §4（与上游探针同款函数 `pr_tls_relay_probe_cli_win`）；
+  - **conn_write WANT**：`want=2` 计数（缩短 GQCS 等待至 20ms）+ 扫描重试（`pr_tls_retry_writes` 跳过中继槽、扫描循环专段 ~500ms 推进）——与 5e 握手同机制；
+  - 新增 `pr_tls_pend/pend_len/pend_off` 数组（客户端→上游 WANT 余量 16KB 懒分配）+ `PR_WIN_PHASE_TLS_RELAY`；`PR_ST_TLS` 不再置位（事件仍由引擎处理），60s 无进展关闭；h2 上游仍走隧道线程（后续复用 7b 公共层 ev）。
+- 验证：MinGW `-fsyntax-only` 0 错误（无 Windows 实机，运行时验证欠账与 5e/5h 同口径）；glibc/musl 全量 `ctest` 各 25 项通过（Linux/macOS 侧不回归）。
+- 版本号：`3.1.2-12/30-7d`。
+
 ## v3.1.2-12/30-7c（2026-12-30）
 
 ### Web 引擎 h2 上游事件中继 macOS 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
