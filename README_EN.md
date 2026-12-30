@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/30-6i | 2026-12-30 | Web engine TLS relay eventization on Linux (opt-in NETLEAF_WEB_TLS_EVENT=1): http/1.1 upstream relay in engine epoll state machine (PR_PHASE_TLS_RELAY, zero tunnel threads), pend/remainder buffers with EPOLLOUT flush, WANT/EOF disambiguation via MSG_PEEK, per-second scan retry + 60s no-progress close; h2 stays threaded, default thread mode unchanged; TlsRelayEventTest 20/20; glibc/musl ctest 24/24 |
 | 3.1.2-12/30-6h | 2026-12-30 | LinkAgg frontend eventization (opt-in NETLEAF_LINKAGG_EVENT=1): reactor owner-thread accept/read/write, zero-thread pull waits (100ms tick), HTTP backends stay threaded, stop wakes owner and sends 503; LinkAggPullEventTest added; glibc/musl ctest 23/23 |
 | 3.1.2-12/30-6g | 2026-12-30 | QUIC RNG lazy-init race fix (discontinued module): quictls via pthread_once/INIT_ONCE, h3 conn-id via CAS build state machine; BUILD_QUIC=ON build passes, 9/11 selftests pass (2 failures baseline-confirmed pre-existing); glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6f | 2026-12-30 | Legacy nl_client socket options NL_OPT_RCVTIMEO_MS/SNDTIMEO_MS on all platforms (ms; 0=blocking default); AllModulesTest 200ms recv-timeout regression; MinGW syntax check passed, glibc/musl ctest 22/22 |

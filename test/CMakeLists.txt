@@ -200,6 +200,18 @@ if(NL_TEST_HAVE_HTTPS)
             NL_HTTPS_ENABLE
             NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
         add_test(NAME TlsMigrationTest COMMAND test_tls_migration)
+
+        # 6i：TLS 中继事件化端到端回归（NETLEAF_WEB_TLS_EVENT=1，Linux 首发）
+        add_executable(test_tls_relay_event test_tls_relay_event.c)
+        target_link_libraries(test_tls_relay_event PRIVATE ${NL_TEST_HTTPS_LINKS} netleaf_core)
+        target_include_directories(test_tls_relay_event PRIVATE
+            ${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/include/optimize)
+        target_compile_definitions(test_tls_relay_event PRIVATE
+            NL_HTTPS_ENABLE
+            NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
+        add_test(NAME TlsRelayEventTest COMMAND test_tls_relay_event)
+        set_tests_properties(TlsRelayEventTest PROPERTIES TIMEOUT 90)
     endif()
 endif()
 

@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-6i（2026-12-30）
+
+- **Web 引擎 TLS 中继事件化（Linux，opt-in）**：`NETLEAF_WEB_TLS_EVENT=1` 时 HTTPS 上游（http/1.1）握手后双向中继进引擎 epoll 状态机（零隧道线程）；慢客户端/慢上游余量挂 EPOLLOUT 补发，防水平触发忙等；h2 仍线程桥、默认线程模式不变。新增 `TlsRelayEventTest`（20 断言）固化回归。
+
 ### v3.1.2-12/30-6h（2026-12-30）
 
 - **LinkAgg 前端事件化（opt-in）**：`NETLEAF_LINKAGG_EVENT=1` 启用 reactor 前端——accept/读/写全在 owner 线程，拉取型后端零线程等待宿主响应（100ms tick 回送）；HTTP 后端仍线程转发；stop 立即唤醒并补发 503。新增 `LinkAggPullEventTest` 固化事件模式回归。
@@ -710,6 +714,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-6i | 2026-12-30 | Web engine TLS relay eventization on Linux (opt-in NETLEAF_WEB_TLS_EVENT=1): http/1.1 upstream relay runs in engine epoll state machine (zero tunnel threads), EPOLLOUT remainder flush both directions, level-trigger busy-loop guards, h2 stays threaded; TlsRelayEventTest (20 asserts) added; glibc/musl ctest 24/24 |
 | 3.1.2-12/30-6h | 2026-12-30 | LinkAgg frontend eventization (opt-in NETLEAF_LINKAGG_EVENT=1): reactor owner-thread accept/read/write, zero-thread pull waits via 100ms tick, HTTP backends stay threaded; LinkAggPullEventTest added |
 | 3.1.2-12/30-6g | 2026-12-30 | QUIC RNG lazy-init race fix (discontinued module, same-root-cause closure): quictls via pthread_once/INIT_ONCE, h3 conn-id via CAS build state machine; baseline-confirmed pre-existing QuicTlsTest failures unrelated |
 | 3.1.2-12/30-6f | 2026-12-30 | Legacy nl_client socket options NL_OPT_RCVTIMEO_MS/SNDTIMEO_MS on all platforms (ms; 0=blocking default); AllModulesTest 200ms recv-timeout regression |

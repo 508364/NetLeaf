@@ -1,5 +1,19 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6i（2026-12-30）
+
+### Web 引擎 TLS 中继事件化（Linux，opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/linux/netleaf_linux.c`：HTTPS 上游（ALPN http/1.1）握手完成后不再移交隧道线程，双向中继由引擎 epoll 状态机推进（新增 `PR_PHASE_TLS_RELAY`）：
+  - 会话存 `pr_tls_nb[idx]`（`pr_free_slot` 统一释放）；新增 `pr_tls_pend/pend_len/pend_off` 槽位数组（客户端→上游 WANT 余量，懒分配 16KB）。
+  - 上游→客户端：`conn_read` 读净明文 → 非阻塞 `send`；慢客户端余量存 `pr_up_buf + pr_remain` 挂 EPOLLOUT 补发。客户端→上游：`recv` 至多一块 → `conn_write`，WANT 余量入 pend，挂上游 EPOLLOUT 续写（背压串行，双向各至多一个在途块）。
+  - 防忙等（水平触发）：pend 非空摘客户端监听、remain 非空摘上游监听（排空后重挂）；`conn_write` WANT 且本轮无进展不挂 EPOLLOUT，由每秒空闲扫描重试；60s 无进展整体关闭。
+  - 上游 EOF 区分：`conn_read` 返回 0 时 `MSG_PEEK | MSG_DONTWAIT` 探底层（不消费密文、不影响会话），PEEK=0 即 TCP EOF 正常收尾。
+  - 退出清理覆盖事件中继槽（引擎自持 fd 照常 close，会话统一释放）；h2 上游仍走线程桥（`nl_px_h2_upstream_run`），默认（未开 env）线程模式语义不变。
+- `test/test_tls_relay_event.c` + `test/CMakeLists.txt`：新增 `TlsRelayEventTest`（20 断言：基本 GET/512KB 大响应慢客户端/512KB POST body/8 并发/半截请求早关回收/在途 stop <5s；强制 `NETLEAF_DISABLE_UPSTREAM_H2=1` 锁定 http/1.1 路径），全量变 24 项。
+- 验证：TlsRelayEventTest 20/20；glibc/musl 全量 `ctest` 各 24 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6i`。
+
 ## v3.1.2-12/30-6h（2026-12-30）
 
 ### LinkAgg 前端事件化（opt-in：NETLEAF_LINKAGG_EVENT=1）
