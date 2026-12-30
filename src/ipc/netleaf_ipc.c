@@ -7,7 +7,7 @@
 #include <ctype.h>
 
 // Module state
-/* TSan 同类修复（5l）：开关由配置线程写、业务线程读，改原子访问。 */
+/* TSan 同类修复（6a）：开关由配置线程写、业务线程读，改原子访问。 */
 static int g_ipc_enabled = 0;
 /* -1 表示"未显式设置"，此时按平台能力给出默认可用性 */
 static int g_ipc_available = -1;

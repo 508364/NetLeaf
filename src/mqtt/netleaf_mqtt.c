@@ -174,7 +174,7 @@ static nl_module_info_t g_mqtt_module_info = {
 // ============================================================
 
 #ifdef _WIN32
-/* TSan 同类修复（5l）：static ws_started 无同步，多线程并发首次调用会
+/* TSan 同类修复（6a）：static ws_started 无同步，多线程并发首次调用会
  * 重复 WSAStartup 并竞争标志；改 INIT_ONCE 线程安全一次性初始化。 */
 static INIT_ONCE nl_mqtt_init_sock_wsa_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK nl_mqtt_init_sock_wsa_cb(PINIT_ONCE o, PVOID p, PVOID* c) {

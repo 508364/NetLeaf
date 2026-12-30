@@ -131,7 +131,7 @@ static int nl_lagg_cond_timedwait(nl_lagg_cond_t* c, nl_lagg_mutex_t* m, int tim
 // Socket 适配
 // ------------------------------------------------------------------
 #ifdef _WIN32
-/* TSan 同类修复（5l）：static started 无同步，多线程并发首次调用会重复
+/* TSan 同类修复（6a）：static started 无同步，多线程并发首次调用会重复
  * WSAStartup 并竞争标志；改 INIT_ONCE 线程安全一次性初始化。 */
 static INIT_ONCE g_lagg_wsa_once = INIT_ONCE_STATIC_INIT;
 static LONG g_lagg_wsa_rc = 0;
@@ -395,7 +395,7 @@ static long long nl_lagg_parse_content_length(const char* headers, size_t len) {
 static nl_lagg_mutex_t g_id_mutex;
 static int g_id_mutex_initialized = 0;
 
-/* TSan 同类修复（5l）：原 check-then-init 无同步，多线程并发首次
+/* TSan 同类修复（6a）：原 check-then-init 无同步，多线程并发首次
  * nl_lagg_create/mutex_lock 会双重初始化互斥量（POSIX 下未定义行为）。
  * 改为一次性初始化：Windows 用 INIT_ONCE；POSIX 用 pthread_once。 */
 #ifdef _WIN32

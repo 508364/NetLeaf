@@ -73,12 +73,13 @@
 // 等共享结构体的并发读写。
 #ifdef _WIN32
     static CRITICAL_SECTION g_registry_mutex;
-    static BOOL g_registry_mutex_initialized = 0;
+    /* TSan 同类修复（6b）：原 check-then-init 无同步，多线程并发首次注册
+     * 会双重 InitializeCriticalSection；改用本文件既有 INIT_ONCE 回调模式。 */
+    static INIT_ONCE g_registry_mutex_once = INIT_ONCE_STATIC_INIT;
     static void registry_mutex_lock(void) {
-        if (!g_registry_mutex_initialized) {
-            InitializeCriticalSection(&g_registry_mutex);
-            g_registry_mutex_initialized = 1;
-        }
+        PVOID ctx = NULL;
+        (void)InitOnceExecuteOnce(&g_registry_mutex_once, nl_meta_mutex_init_once,
+                                  &g_registry_mutex, &ctx);
         EnterCriticalSection(&g_registry_mutex);
     }
     static void registry_mutex_unlock(void) {
@@ -1382,7 +1383,10 @@ NL_API nl_module_info_t* nl_get_module(nl_module_type_t type) {
 // Lazy Loading API
 // ============================================================
 
-NL_API void nl_module_lazy_enable(int enable) { g_lazy_enabled = enable; }
+/* TSan 同类修复（6b）：开关跨线程读写，改原子（与平台 lazy 实现一致）。 */
+NL_API void nl_module_lazy_enable(int enable) {
+    __atomic_store_n(&g_lazy_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
+}
 NL_API void nl_module_lazy_enable_module(nl_module_type_t type) {
     nl_module_info_t* mod = nl_module_get_info(type);
     if (mod) mod->lazy_status = NL_MODULE_LAZY_LOADING;

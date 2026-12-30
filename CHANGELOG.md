@@ -1,6 +1,17 @@
 # NetLeaf 版本历史
 
-## v3.1.2-12/30-5l（2026-12-30）
+## v3.1.2-12/30-6b（2026-12-30）
+
+### 核心注册表/扩展开关同类 static 竞争排查修复
+
+- 延续 5i–5l 排查 `src/netleaf_module.c` 与 `src/errorpage`：
+  - `netleaf_module.c`：Windows 注册表互斥量 `g_registry_mutex` 的 check-then-init 无同步，多线程并发首次注册会双重 `InitializeCriticalSection`；改用本文件既有 `nl_meta_mutex_init_once` 回调 + `INIT_ONCE`。模块层全局 lazy 开关 `nl_module_lazy_enable` 写改原子（与平台 lazy 实现的原子口径一致）。
+  - `netleaf_errorpage.c`：`g_errorpage_available`/`g_errorpage_enabled` 由加载/配置线程写、业务线程读；init 幂等置位改原子（available 最后 RELEASE 发布），enable/is_enabled/is_available 改原子访问。
+  - 确认已有保护不改：POSIX 注册表互斥量（静态初始化）、平台 lazy 实现（已原子）、HPACK/lang（前轮已确认）。
+- 验证：`ModulesTest`、`AllModulesTest`、`LifecycleStressTest` 通过；MinGW 对 `netleaf_module.c`、`netleaf_errorpage.c` `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6b`。
+
+## v3.1.2-12/30-6a（2026-12-30）
 
 ### 协议/模块层同类 static 竞争排查修复：懒初始化一次性化 + IPC 开关原子化
 
@@ -10,7 +21,7 @@
   - `netleaf_ipc.c`：`g_ipc_enabled` / `g_ipc_available` 由配置线程写、业务线程读，全部读写改 `__atomic_*`（RELAXED），默认可用性判断语义不变。
   - 确认已有保护不改：HPACK 霍夫曼树构建（CAS 状态机 + 独占构建）、lang 计数器（注册路径持锁）。
 - 验证：`LinkAggPullTest`、`MqttServerLoopbackTest`、`ModulesTest`、`LifecycleStressTest` 通过；MinGW 对 LinkAgg/MQTT 客户端/服务端 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
-- 版本号：`3.1.2-12/30-5l`。
+- 版本号：`3.1.2-12/30-6a`。
 
 ## v3.1.2-12/30-5k（2026-12-30）
 

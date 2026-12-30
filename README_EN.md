@@ -277,7 +277,8 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
-| 3.1.2-12/30-5l | 2026-12-30 | Protocol/module static race sweep: LinkAgg global ID mutex via pthread_once/INIT_ONCE; LinkAgg+MQTT client/server winsock lazy init via INIT_ONCE; IPC enable/available flags atomized; LinkAgg/MQTT/Modules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
+| 3.1.2-12/30-6b | 2026-12-30 | Core registry/extension-flag static race sweep: Windows registry mutex via INIT_ONCE; module lazy global switch and errorpage available/enabled flags atomized; Modules/AllModules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
+| 3.1.2-12/30-6a | 2026-12-30 | Protocol/module static race sweep: LinkAgg global ID mutex via pthread_once/INIT_ONCE; LinkAgg+MQTT client/server winsock lazy init via INIT_ONCE; IPC enable/available flags atomized; LinkAgg/MQTT/Modules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-5k | 2026-12-30 | Common-layer static race sweep: log color cache atomized (atomic load + CAS publish on lock-free log paths); encoding module flag atomic init/cleanup/query; LogSystem/Modules/Lifecycle tests pass, MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-5j | 2026-12-30 | Same-root-cause static race sweep: Linux legacy reject-log counters atomized (__atomic_add_fetch); Windows init_winsock switched to INIT_ONCE thread-safe one-time init; MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression; glibc/musl ctest 22/22 (TSan runtime unavailable in this proot env, skipped 66) |

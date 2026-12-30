@@ -21,6 +21,8 @@ static char* render_template(const char* template_content, nl_errorpage_vars_t* 
 // Module State
 // =========================================
 
+/* TSan 同类修复（6b）：init 由加载线程调用、enable/is_enabled 跨线程读写，
+ * 标志改原子访问；init 幂等置位语义不变。 */
 static int g_errorpage_available = 0;
 static int g_errorpage_enabled = 0;
 static const char* g_templates[16] = { NULL };
@@ -158,17 +160,17 @@ static int parse_enable_value(const char* value) {
 // =========================================
 
 int nl_errorpage_is_available(void) {
-    return g_errorpage_available;
+    return __atomic_load_n(&g_errorpage_available, __ATOMIC_RELAXED);
 }
 
 int nl_errorpage_init(void) {
-    if (!g_errorpage_available) {
-        g_errorpage_available = 1;
-        g_errorpage_enabled = 1;
+    if (!__atomic_load_n(&g_errorpage_available, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_errorpage_enabled, 1, __ATOMIC_RELAXED);
         (void)g_var_names; // Mark reserved interface as used
         NL_ERRORPAGE_REGISTER_LANG();
+        __atomic_store_n(&g_errorpage_available, 1, __ATOMIC_RELEASE);
     }
-    return g_errorpage_available;
+    return __atomic_load_n(&g_errorpage_available, __ATOMIC_RELAXED);
 }
 
 const char* nl_errorpage_version(void) {
@@ -194,15 +196,15 @@ nl_extension_info_t* nl_errorpage_get_extension_info(void) {
 // =========================================
 
 void nl_errorpage_enable_ex(const char* enable_str) {
-    g_errorpage_enabled = parse_enable_value(enable_str);
+    __atomic_store_n(&g_errorpage_enabled, parse_enable_value(enable_str), __ATOMIC_RELAXED);
 }
 
 void nl_errorpage_enable(int enable) {
-    g_errorpage_enabled = enable ? 1 : 0;
+    __atomic_store_n(&g_errorpage_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 int nl_errorpage_is_enabled(void) {
-    return g_errorpage_enabled;
+    return __atomic_load_n(&g_errorpage_enabled, __ATOMIC_RELAXED);
 }
 
 // =========================================
