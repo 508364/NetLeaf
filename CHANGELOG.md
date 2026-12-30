@@ -1,5 +1,15 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6f（2026-12-30）
+
+### legacy 裸 socket 客户端收发超时选项（三平台）
+
+- `include/netleaf.h`：`nl_socket_option_t` 尾部追加 `NL_OPT_RCVTIMEO_MS` / `NL_OPT_SNDTIMEO_MS`（毫秒；0=恢复阻塞默认，>0 时超时 send/recv 返回 `NL_EAGAIN`），不改变既有枚举值。
+- `src/{linux,macos,windows}/netleaf_*.c`：`nl_client_set_option` 实现两个选项（POSIX `struct timeval`，Windows `DWORD` 毫秒）。此前 legacy 客户端 recv/send 无任何超时手段，慢对端可无限占用调用线程；现在调用方可显式设预算。默认行为不变（不设即阻塞，兼容既有语义）。
+- `test/test_all.c`：客户端 wrapper 段新增回归——对端保持连接但不回数据，设 200ms 后 `nl_client_recv` 须返回 `NL_EAGAIN` 且 <1.5s；SNDTIMEO 设置成功断言。注意断言须在对端 close 之前（关闭后 recv 返回 EOF 而非超时）。
+- 验证：`AllModulesTest` 通过（含新回归）；MinGW 对 Windows 引擎 `-fsyntax-only` 通过；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6f`。
+
 ## v3.1.2-12/30-6e（2026-12-30）
 
 ### HTTP 客户端明文收发非阻塞化（与 TLS 分支同口径）

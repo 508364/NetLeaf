@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-12/30-6e"
+#define NETLEAF_VERSION "3.1.2-12/30-6f"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -170,10 +170,14 @@ typedef enum {
     NL_OPT_SO_REUSEADDR,
     NL_OPT_SO_REUSEPORT,
     NL_OPT_SO_BROADCAST,
-    NL_OPT_CONCURRENCY      /**< 并发度 (1..64), default 4; TCP/HTTP/WEBSOCKET.
+    NL_OPT_CONCURRENCY,     /**< 并发度 (1..64), default 4; TCP/HTTP/WEBSOCKET.
                                  Windows: IOCP 完成线程数（worker 池已废弃）；
                                  Linux/macOS: worker 池大小（须先调用
                                  nl_server_start_workers() 显式启用，默认不建池） */
+    NL_OPT_RCVTIMEO_MS,     /**< 6f：客户端 recv 超时（毫秒，SO_RCVTIMEO）。
+                                 0=恢复阻塞（默认）；>0 时超时 recv 返回 NL_EAGAIN */
+    NL_OPT_SNDTIMEO_MS      /**< 6f：客户端 send 超时（毫秒，SO_SNDTIMEO）。
+                                 0=恢复阻塞（默认）；>0 时超时 send 返回 NL_EAGAIN */
 } nl_socket_option_t;
 
 // Server handle

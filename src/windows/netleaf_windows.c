@@ -1271,6 +1271,17 @@ int nl_client_set_option(nl_client_t* client, nl_socket_option_t option, int val
         case NL_OPT_SO_BROADCAST:
             result = set_broadcast(client->fd, value);
             break;
+        case NL_OPT_RCVTIMEO_MS: {
+            /* 6f：Windows SO_*TIMEO 为 DWORD 毫秒；0 恢复阻塞默认 */
+            DWORD ms = value > 0 ? (DWORD)value : 0;
+            result = setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+            break;
+        }
+        case NL_OPT_SNDTIMEO_MS: {
+            DWORD ms = value > 0 ? (DWORD)value : 0;
+            result = setsockopt(client->fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
+            break;
+        }
         default:
             return NL_ENOTSUPPORTED;
     }

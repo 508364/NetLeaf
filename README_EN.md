@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/30-6f | 2026-12-30 | Legacy nl_client socket options NL_OPT_RCVTIMEO_MS/SNDTIMEO_MS on all platforms (ms; 0=blocking default); AllModulesTest 200ms recv-timeout regression; MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6e | 2026-12-30 | HTTP client plaintext send/recv nonblocking with io_timeout budget (same policy as TLS branch); NL_HTTPS_IO_WOULDBLOCK on all platforms; HttpsWs 43/43, MinGW/clang syntax checks passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6d | 2026-12-30 | LinkAgg frontend I/O stop-aware: read/forward/send check server->running after each wait slice; half-request stop regression (<2s) in LinkAggPullTest; MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/30-6c | 2026-12-30 | Final static race sweep: vue/autocomplete/autoroute flags atomized; autocomplete feature_mask RMW via CAS loop; Modules/AllModules/Lifecycle tests pass, MinGW syntax checks passed, glibc/musl ctest 22/22 |

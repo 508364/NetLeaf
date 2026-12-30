@@ -1184,6 +1184,23 @@ int nl_client_set_option(nl_client_t* client, nl_socket_option_t option, int val
         case NL_OPT_SO_BROADCAST:
             result = set_broadcast(client->fd, value);
             break;
+        case NL_OPT_RCVTIMEO_MS: {
+            /* 6f：慢对端不再无限占用调用线程；0 恢复阻塞默认 */
+            struct timeval tv;
+            int ms = value > 0 ? value : 0;
+            tv.tv_sec = ms / 1000;
+            tv.tv_usec = (ms % 1000) * 1000;
+            result = setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            break;
+        }
+        case NL_OPT_SNDTIMEO_MS: {
+            struct timeval tv;
+            int ms = value > 0 ? value : 0;
+            tv.tv_sec = ms / 1000;
+            tv.tv_usec = (ms % 1000) * 1000;
+            result = setsockopt(client->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            break;
+        }
         default:
             return NL_ENOTSUPPORTED;
     }

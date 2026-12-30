@@ -899,6 +899,14 @@ static int test_mqtt_server(void) {
  * Main
  * ============================================================ */
 #ifndef _WIN32
+#include <sys/time.h>   /* 6f：gettimeofday（收发超时回归计时） */
+/* 6f：毫秒时钟（收发超时回归用） */
+static double test_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+}
+
 /* 裸 socket 客户端封装（nl_client_*）：限时非阻塞连接回归 */
 static void test_client_wrapper(void) {
     TEST_BEGIN("Client wrapper (timed connect)");
@@ -932,6 +940,20 @@ static void test_client_wrapper(void) {
                 ssize_t r = recv(afd, b, sizeof(b), 0);
                 ASSERT(sent == 4 && r == 4 && memcmp(b, "ping", 4) == 0,
                        "nl_client_send 字节往返");
+                /* 6f：收发超时选项——对端保持连接但不回数据，recv 须限时返回。
+                 * 必须在 close(afd) 之前测：对端关闭后 recv 返回 EOF 而非超时。 */
+                if (nl_client_set_option(c, NL_OPT_RCVTIMEO_MS, 200) == NL_OK) {
+                    double t0 = test_now_ms();
+                    char rb[16];
+                    int rr = nl_client_recv(c, rb, sizeof(rb));
+                    double dt = test_now_ms() - t0;
+                    ASSERT(rr == NL_EAGAIN && dt < 1500.0,
+                           "nl_client_recv 200ms 超时返回 EAGAIN");
+                    (void)nl_client_set_option(c, NL_OPT_RCVTIMEO_MS, 0);
+                    ASSERT(nl_client_set_option(c, NL_OPT_SNDTIMEO_MS, 200) == NL_OK,
+                           "nl_client_set_option SNDTIMEO_MS");
+                    (void)nl_client_set_option(c, NL_OPT_SNDTIMEO_MS, 0);
+                }
                 close(afd);
             }
             nl_client_destroy(c);
