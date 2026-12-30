@@ -439,18 +439,28 @@ void quic_generate_conn_id(nl_quic_conn_id_t* conn_id, uint8_t len) {
     if (len == 0 || len > QUIC_MAX_CONN_ID_LEN) len = QUIC_MAX_CONN_ID_LEN;
     conn_id->len = len;
 
-    if (!rng_ready) {
-        mbedtls_entropy_init(&entropy);
-        mbedtls_ctr_drbg_init(&ctr_drbg);
-        if (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
-                                  personalization, sizeof(personalization) - 1) != 0) {
-            /* 种子失败：清零（演示态退化为全 0 连接 ID，不中断流程） */
-            memset(conn_id->data, 0, len);
-            return;
+    /* 6g：check-then-init 无同步 → CAS 抢建（0=未建 1=构建中 2=已建成/失败），
+     * 抢到者独占初始化，其余自旋等待（微秒级）；失败也发布态，保持只试一次。 */
+    int st = __atomic_load_n(&rng_ready, __ATOMIC_ACQUIRE);
+    if (st != 2) {
+        int expect = 0;
+        if (__atomic_compare_exchange_n(&rng_ready, &expect, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            mbedtls_entropy_init(&entropy);
+            mbedtls_ctr_drbg_init(&ctr_drbg);
+            int seed_ok = (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                                                 personalization, sizeof(personalization) - 1) == 0);
+            __atomic_store_n(&rng_ready, seed_ok ? 2 : 3, __ATOMIC_RELEASE);
+            st = seed_ok ? 2 : 3;
+        } else {
+            while ((st = __atomic_load_n(&rng_ready, __ATOMIC_ACQUIRE)) == 1) { /* 微秒级 */ }
         }
-        rng_ready = 1;
     }
-
+    if (st != 2) {
+        /* 种子失败：清零（演示态退化为全 0 连接 ID，不中断流程） */
+        memset(conn_id->data, 0, len);
+        return;
+    }
     if (mbedtls_ctr_drbg_random(&ctr_drbg, conn_id->data, len) != 0) {
         memset(conn_id->data, 0, len);
     }

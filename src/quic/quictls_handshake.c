@@ -16,6 +16,9 @@
 #include "quictls_internal.h"
 
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -39,18 +42,43 @@
 static mbedtls_entropy_context  g_entropy;
 static mbedtls_ctr_drbg_context g_drbg;
 static int g_rng_ready = 0;
+static int g_rng_rc = -1;
 
-static int tls13_rng_ready(void) {
-    if (g_rng_ready) return 0;
+/* 6g：原 check-then-init 无同步，多线程并发首次握手会双重初始化 DRBG
+ * （mbedTLS 上下文非线程安全）。改一次性初始化；失败也标记已执行，
+ * 保持"只试一次"语义，结果经原子发布。 */
+#ifdef _WIN32
+static INIT_ONCE g_rng_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK tls13_rng_init_cb(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
     mbedtls_entropy_init(&g_entropy);
     mbedtls_ctr_drbg_init(&g_drbg);
     const char* pers = "netleaf_quictls";
-    int rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
-                                   (const unsigned char*)pers, strlen(pers));
-    if (rc != 0) return -1;
-    g_rng_ready = 1;
-    return 0;
+    g_rng_rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
+                                     (const unsigned char*)pers, strlen(pers));
+    __atomic_store_n(&g_rng_ready, 1, __ATOMIC_RELEASE);
+    return TRUE;
 }
+static int tls13_rng_ready(void) {
+    PVOID ctx = NULL;
+    (void)InitOnceExecuteOnce(&g_rng_once, tls13_rng_init_cb, NULL, &ctx);
+    return g_rng_rc == 0 ? 0 : -1;
+}
+#else
+static pthread_once_t g_rng_once = PTHREAD_ONCE_INIT;
+static void tls13_rng_init_cb(void) {
+    mbedtls_entropy_init(&g_entropy);
+    mbedtls_ctr_drbg_init(&g_drbg);
+    const char* pers = "netleaf_quictls";
+    g_rng_rc = mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy,
+                                     (const unsigned char*)pers, strlen(pers));
+    __atomic_store_n(&g_rng_ready, 1, __ATOMIC_RELEASE);
+}
+static int tls13_rng_ready(void) {
+    (void)pthread_once(&g_rng_once, tls13_rng_init_cb);
+    return g_rng_rc == 0 ? 0 : -1;
+}
+#endif
 
 /* ============================================================
  * 连接结构

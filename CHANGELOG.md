@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-6g（2026-12-30）
+
+### QUIC 扩展 RNG 懒初始化同类竞争修复（已停支持模块的同根因收尾）
+
+- `src/quic/quictls_handshake.c`：`tls13_rng_ready()` 原 check-then-init 无同步，多线程并发首次握手会双重初始化 mbedTLS DRBG（上下文非线程安全）。改 Windows `INIT_ONCE` / POSIX `pthread_once` 一次性初始化；失败也标记已执行（保持只试一次语义），结果原子发布。
+- `src/quic/quic_h3_legacy.c`：`quic_generate_conn_id()` 的函数内 static RNG 同样无同步；改 CAS 抢建状态机（0=未建 1=构建中 2=就绪 3=失败），抢到者独占初始化、其余自旋等待（微秒级），失败发布态保持只试一次与全 0 退化语义。
+- 验证：BUILD_QUIC=ON 构建通过；`QuicTlsTest` 中 rfc9001/tls13/hs/recovery/flow/qpack/huff 等 9 项通过；`quic`/`h3srv` 两项失败经基线对照确认为既有问题（未改动代码同样失败，QUIC 已停支持），非本次回归。主构建（默认 QUIC OFF）不受影响；glibc/musl 全量 `ctest` 各 22 项通过（见验证记录）。
+- 版本号：`3.1.2-12/30-6g`。
+
 ## v3.1.2-12/30-6f（2026-12-30）
 
 ### legacy 裸 socket 客户端收发超时选项（三平台）
