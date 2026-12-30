@@ -1,5 +1,17 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-7e（2026-12-30）
+
+### Web 引擎 h2 上游事件中继 Windows IOCP 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
+
+- `src/windows/netleaf_windows.c`：复用 7b 公共层 `nl_px_h2u_ev_*` 步进出（含 api 深拷贝），ALPN=h2 上游交换进 IOCP 引擎、零隧道线程（`PR_WIN_PHASE_TLS_H2RELAY`）：
+  - `pr_tls_h2_start/step_win`：DONE 响应一次性入 `pr_up_pend`——慢客户端复用 `IOCP_EV_CLIENT_WRITE` 补发；余量未排空不推进（防覆写），发完即关（Connection: close）；
+  - 上游 WANT_READ：`pr_tls_relay_probe_win` MSG_PEEK 探针（TLS_PROBE 完成分支新增 H2RELAY 判定）；WANT_WRITE：want=2 缩短 GQCS 等待 + 扫描专段 ~500ms 推进/60s 关闭；
+  - 客户端 READ 完成分支对 H2RELAY 防御性关槽（交换期不挂客户端读）；
+  - `pr_tls_h2ev` 数组五处收口（结构/init 判定/free_slot/退出清理/destroy）。
+- 验证：MinGW `-fsyntax-only` **0 错误**（无 Windows 实机，运行时欠账与 5e/5h/7d 同口径）；glibc/musl 全量 `ctest` 各 25 项通过（Linux/macOS 不回归）。
+- 版本号：`3.1.2-12/30-7e`。至此 h2 中继（Linux 7b / macOS 7c / Windows 7e）三平台事件化收官。
+
 ## v3.1.2-12/30-7d（2026-12-30）
 
 ### Web 引擎 TLS 中继事件化 Windows IOCP 同构（opt-in：NETLEAF_WEB_TLS_EVENT=1）
