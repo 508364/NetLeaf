@@ -7822,6 +7822,10 @@ static void* nl_web_engine_scaler(void* arg) {
     nl_web_server_t* s = (nl_web_server_t*)arg;
     int64_t last_scale_ms = pr_pool_now_ms();
     int idle_ticks = 0;
+    /* TSan 修复：速率快照必须每线程一份。函数级 static 是每进程一个——
+     * 同进程多 server 各持自己的 engine_lock 并发读写同一 static 构成数据竞争
+     * （速率信号偶发误判扩/缩容）。改为线程局部自动变量，语义不变。 */
+    unsigned long ac_prev = 0;
     while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
         usleep(NL_ENGINE_SCALE_SAMPLE_MS * 1000);   // stop 最多等一个采样周期即可 join 本线程
         if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
@@ -7850,7 +7854,6 @@ static void* nl_web_engine_scaler(void* arg) {
          * 扩容，空转实例不参与分摊、auto 落后 fixed1 约15%）；速率=窗口内
          * 新连接数/窗口时长，短连接场景等价保留、ka 稳态自动归零。
          * ring 满背压（over）保留为最强信号；缩容仍按活跃连接数（空闲语义）。 */
-        static unsigned long ac_prev = 0;   /* scaler 单线程私有快照 */
         long ac_d = (long)(ac_total - ac_prev);
         double new_rate = ac_d > 0 ? (double)ac_d * 1000.0 / NL_ENGINE_SCALE_SAMPLE_MS : 0;
         ac_prev = ac_total;

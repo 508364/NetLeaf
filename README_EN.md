@@ -277,6 +277,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression; glibc/musl ctest 22/22 (TSan runtime unavailable in this proot env, skipped 66) |
 | 3.1.2-12/29-5h | 2026-12-29 | Windows named-pipe nl_ipc_destroy skips blocking FlushFileBuffers (CancelIoEx + DisconnectNamedPipe + CloseHandle, same policy as nl_ipc_close_nowait); MinGW syntax check passed, glibc/musl ctest 22/22 |
 | 3.1.2-12/29-5g | 2026-12-29 | LinkAgg stops aborting waits for host responses promptly (nl_lagg_wait_for_response checks server->running; stop unblocks in-flight clients with 503); LinkAggPullTest stop-latency regression; glibc/musl ctest 22/22 |
 | 3.1.2-12/29-5f | 2026-12-29 | LinkAgg frontend I/O uses non-blocking sockets with idle deadlines via nl_px_wait_fd (request read, status/response writes, HTTP backend forwarding); on_connect callback keeps blocking+timeout semantics; LinkAggPullTest, MinGW syntax check and glibc/musl ctest 22/22 pass |

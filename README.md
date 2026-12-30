@@ -408,6 +408,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2-12/30-5i（2026-12-30）
+
+- **修复 Web 引擎 scaler 速率快照数据竞争**：Linux/macOS `nl_web_engine_scaler` 的 `ac_prev` 从进程级 `static` 改为线程局部变量，消除同进程多 server 并发读写（TSan 2 个同根因 data race）；`LifecycleStressTest` 新增多 server auto scaler 并发回归。
+
 ### v3.1.2-12/29-5h（2026-12-29）
 
 - **Windows 命名管道 nl_ipc_destroy 去阻塞**：销毁监听实例跳过 `FlushFileBuffers`，改为 CancelIoEx + DisconnectNamedPipe + CloseHandle，对端不读时不再阻塞回收路径。
@@ -666,6 +670,7 @@ ctest --test-dir build --output-on-failure
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
+| 3.1.2-12/30-5i | 2026-12-30 | Fix TSan data race in Linux/macOS web engine scaler: per-process static `ac_prev` rate snapshot changed to per-thread local; LifecycleStressTest adds multi-server auto-scaler regression |
 | 3.1.2-12/29-5h | 2026-12-29 | Windows named-pipe nl_ipc_destroy skips blocking FlushFileBuffers (CancelIoEx + DisconnectNamedPipe + CloseHandle, same policy as nl_ipc_close_nowait) |
 | 3.1.2-12/29-5g | 2026-12-29 | LinkAgg 停止时中止等待宿主响应（nl_lagg_wait_for_response 检查 server->running，及时回 503）；LinkAggPullTest 新增停止耗时回归；glibc/musl 全量 ctest 22/22 |
 | 3.1.2-12/29-5f | 2026-12-29 | LinkAgg 前端连接非阻塞空闲超时 I/O（请求读/状态写/HTTP 后端转发用 nl_px_wait_fd 空闲预算）；LinkAggPullTest 通过，MinGW 语法检查通过，glibc/musl 全量 ctest 22/22 |

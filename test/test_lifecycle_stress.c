@@ -148,6 +148,48 @@ static void test_web_cycles(void) {
     expect("Web 引擎 3 轮启停成功且在限时内", ok);
 }
 
+/* TSan 回归（第179轮）：同进程多 Web server + auto 引擎并发伸缩。
+ * 修复前 scaler 的速率快照是函数级 static（每进程一份），两个 server 的
+ * scaler 线程各持自己的 engine_lock 读写同一 static —— TSan 数据竞争。
+ * 本测试让两个 auto server 同时接受连接产生速率信号并多次启停，
+ * TSan 构建下若竞争回归会被 SanitizerSmoke/ctest 失败正则捕获。 */
+static void test_multi_server_scaler(void) {
+    const int ports[2] = {19765, 19766};
+    nl_web_server_t* ws[2] = {NULL, NULL};
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+        ws[i] = nl_web_create(ports[i]);
+        if (!ws[i]) { ok = 0; break; }
+        /* 0 = auto：启用 scaler 线程（默认即 auto，显式设置以固化语义） */
+        (void)nl_web_set_engine_threads(ws[i], 0);
+        if (nl_web_start(ws[i]) != NL_OK) { ok = 0; break; }
+    }
+    if (ok) {
+        /* 两个连接线程分别打两个端口，驱动各自 scaler 的速率差值路径 */
+        __atomic_store_n(&g_conn_run, 1, __ATOMIC_RELAXED);
+        pthread_t th[2];
+        int th_ok[2] = {0, 0};
+        for (int i = 0; i < 2; i++)
+            th_ok[i] = (pthread_create(&th[i], NULL, connector_thread,
+                                       (void*)&ports[i]) == 0);
+        /* 覆盖多个采样周期（100ms）+ 扩容冷却窗口 */
+        usleep(700 * 1000);
+        __atomic_store_n(&g_conn_run, 0, __ATOMIC_RELAXED);
+        for (int i = 0; i < 2; i++)
+            if (th_ok[i]) pthread_join(th[i], NULL);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (ws[i]) {
+            double t0 = now_ms();
+            nl_web_stop(ws[i]);
+            double dt = now_ms() - t0;
+            nl_web_destroy(ws[i]);
+            if (dt > 3000.0) ok = 0;
+        }
+    }
+    expect("多 server auto scaler 并发启停成功且在限时内", ok);
+}
+
 static void test_linkagg_cycles(void) {
     const int rounds = 6;
     int ok = 1;
@@ -175,6 +217,7 @@ int main(void) {
     test_http_core_cycles();
     test_legacy_cycles();
     test_web_cycles();
+    test_multi_server_scaler();
     test_linkagg_cycles();
 #else
     printf("  SKIP: POSIX-only lifecycle stress test\n");

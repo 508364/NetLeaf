@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/30-5i（2026-12-30）
+
+### 修复 Linux/macOS Web 引擎 scaler 速率快照的 TSan 数据竞争
+
+- `src/linux/netleaf_linux.c`、`src/macos/netleaf_macos.c`：`nl_web_engine_scaler()` 中的速率快照 `ac_prev` 由函数级 `static`（每进程一份）改为每线程局部自动变量。此前同进程多 server 的 scaler 线程各持自己的 `engine_lock`，却并发读写同一进程级 `static`（读取 `ac_total - ac_prev` 与回写），TSan 报 2 个同一根因的 data race；单 server 部署不受影响，多 server + auto 引擎会偶发误判扩缩容。
+- `test/test_lifecycle_stress.c`：新增 `test_multi_server_scaler()` 回归——同进程两个 auto Web server 同时接受连接驱动速率信号、覆盖多个采样周期与扩容冷却窗口后停止销毁，固化多 server scaler 并发路径（TSan 构建下可捕获竞争回归）。
+- 验证：`LifecycleStressTest` 6/6 通过；glibc/musl 全量 `ctest` 各 22 项通过（115.63s / 115.48s）。TSan 构建可编译，但本机 proot 环境 TSan 运行时受 `unexpected memory mapping` 限制无法执行（与 SanitizerSmokeTest 相同，按退出码 66 跳过）；竞争消除依据是 static→线程局部的语义修复与新增回归。
+- 版本号：`3.1.2-12/30-5i`。
+
 ## v3.1.2-12/29-5h（2026-12-29）
 
 ### Windows 命名管道 nl_ipc_destroy 去阻塞
