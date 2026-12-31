@@ -56,16 +56,28 @@ static int pr_match_ip(nl_web_server_t* s, const struct sockaddr* a) {
 
 static int pr_select_interface(nl_web_server_t* s);
 
+/* 严格双栈必须确认内核确实允许 IPv4 映射，不能只凭 IPv6 bind 成功。 */
+static int pr_listener_v6(intptr_t fd, int mode) {
+    int only = mode == NL_PX_LISTEN_V6;
+    int rc = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&only, sizeof(only));
+    if (mode != NL_PX_LISTEN_ALL) return 1;
+    socklen_t len = sizeof(only);
+    if (rc == 0 && getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&only, &len) == 0 && !only)
+        return 1;
+    nl_log(NL_LOG_ERROR, "Web: strict IPv4 + IPv6 listener requires IPV6_V6ONLY=0");
+    return 0;
+}
+
 static int pr_prepare_listener(nl_web_server_t* s) {
     int mode = nl_px_listen_mode_resolve(s->listen_mode);
     if (s->bind_family || s->has_mac) {
         int requested = s->bind_family == AF_INET6 ? NL_PX_LISTEN_V6 : NL_PX_LISTEN_V4;
         if (s->bind_family && s->listen_mode >= 0 && s->listen_mode != requested) goto mismatch;
-        if (s->has_mac && s->listen_mode == NL_PX_LISTEN_DUAL) goto mismatch;
-        if (s->bind_family || mode < 0 || mode == NL_PX_LISTEN_DUAL) mode = requested;
+        if (s->has_mac && (s->listen_mode == NL_PX_LISTEN_DUAL || s->listen_mode == NL_PX_LISTEN_ALL)) goto mismatch;
+        if (s->bind_family || mode < 0 || mode == NL_PX_LISTEN_DUAL || mode == NL_PX_LISTEN_ALL) mode = requested;
     }
     memset(&s->listen_addr, 0, sizeof(s->listen_addr));
-    if (mode == NL_PX_LISTEN_V6 || mode == NL_PX_LISTEN_DUAL) {
+    if (mode == NL_PX_LISTEN_V6 || mode == NL_PX_LISTEN_DUAL || mode == NL_PX_LISTEN_ALL) {
         struct sockaddr_in6* a = (struct sockaddr_in6*)&s->listen_addr;
         a->sin6_family = AF_INET6;
         a->sin6_port = htons((unsigned short)s->port);

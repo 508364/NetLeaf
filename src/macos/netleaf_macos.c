@@ -6684,9 +6684,8 @@ static int nl_web_open_listens(nl_web_server_t* server, int* fds, int n,
         for (int i = 0; i < n; i++) {
             int sk = socket(af, SOCK_STREAM, 0);
             if (sk < 0) { failed = 1; break; }
-            if (af == AF_INET6) {
-                int v6only = (mode == NL_PX_LISTEN_V6) ? 1 : 0;
-                setsockopt(sk, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            if (af == AF_INET6 && !pr_listener_v6(sk, mode)) {
+                close(sk); failed = 1; break;
             }
             setsockopt(sk, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
             if (n > 1 || server->engine_autoscale) {
@@ -6706,7 +6705,7 @@ static int nl_web_open_listens(nl_web_server_t* server, int* fds, int n,
         if (!failed) { *af_out = af; return cnt; }
         for (int i = 0; i < cnt; i++) close(fds[i]);
         if (af != AF_INET6) return -1;
-        if (mode == NL_PX_LISTEN_V6) return -1;   // 显式要求 V6 时不静默回退
+        if (mode != NL_PX_LISTEN_DUAL) return -1;
         struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
         memset(&addr, 0, sizeof(addr));
         a4->sin_family = AF_INET;
@@ -6737,9 +6736,8 @@ static int nl_web_engine_listen(nl_web_server_t* s, int opt) {
     for (int attempt = 0; attempt < 2; attempt++) {
         int sk = socket(af, SOCK_STREAM, 0);
         if (sk < 0) return -1;
-        if (af == AF_INET6) {
-            int v6only = (mode == NL_PX_LISTEN_V6) ? 1 : 0;
-            setsockopt(sk, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        if (af == AF_INET6 && !pr_listener_v6(sk, mode)) {
+            close(sk); return -1;
         }
         setsockopt(sk, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         setsockopt(sk, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));   // 与既有实例共存
@@ -6749,7 +6747,7 @@ static int nl_web_engine_listen(nl_web_server_t* s, int opt) {
             return sk;
         }
         close(sk);
-        if (af != AF_INET6 || mode == NL_PX_LISTEN_V6) return -1;   // 显式 V6 不静默回退
+        if (af != AF_INET6 || mode != NL_PX_LISTEN_DUAL) return -1;
         struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
         memset(&addr, 0, sizeof(addr));
         a4->sin_family = AF_INET;
@@ -7195,7 +7193,7 @@ int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
 int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
     if (!server || __atomic_load_n(&server->running, __ATOMIC_ACQUIRE)) return NL_EINVAL;
     if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
-        mode != NL_WEB_LISTEN_V6)
+        mode != NL_WEB_LISTEN_V6 && mode != NL_WEB_LISTEN_ALL)
         return NL_EINVAL;
     server->listen_mode = (int)mode;   /* 与 NL_PX_LISTEN_* 数值一致 */
     return NL_OK;

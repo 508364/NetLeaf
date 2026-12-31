@@ -126,5 +126,49 @@ int main(void) {
 #endif
     CHECK(nl_web_start(s)==NL_OK);CHECK(reaches("::1",port)==1);
     CHECK(reaches("127.0.0.1",port)==0);
-    nl_web_stop(s);nl_web_destroy(s);puts("PASS IPv6 isolation");return 0;
+    nl_web_stop(s);nl_web_destroy(s);puts("PASS IPv6 isolation");
+#ifndef NL_TEST_FAKE_MAC
+    /* 端口仅在测试期间开放，客户端始终走回环。 */
+    for (int env=0; env<2; ++env) {
+        port=port_for(AF_INET6);CHECK(port);
+        s=nl_web_create(port);CHECK(s);
+        nl_web_add_route(s,"/bind","bind-ok","text/plain");
+        if (env) CHECK(setenv("NETLEAF_LISTEN_MODE","all",1)==0);
+        else {
+            CHECK(nl_web_set_listen_mode(s,NL_WEB_LISTEN_ALL)==NL_OK);
+            CHECK(nl_web_set_bind_address(s,"127.0.0.1")==NL_OK);
+            CHECK(nl_web_start(s)==NL_EINVAL);
+            CHECK(nl_web_set_bind_address(s,NULL)==NL_OK);
+            CHECK(nl_web_set_bind_mac(s,"02:00:00:00:00:0a")==NL_OK);
+            CHECK(nl_web_start(s)==NL_EINVAL);
+            CHECK(nl_web_set_bind_mac(s,NULL)==NL_OK);
+        }
+        CHECK(nl_web_set_engine_threads(s,env?1:2)==NL_OK);
+        CHECK(nl_web_start(s)==NL_OK);
+        CHECK(reaches("127.0.0.1",port)==1);
+        CHECK(reaches("::1",port)==1);
+#ifdef __linux__
+        CHECK(reaches("127.0.0.2",port)==1);
+#endif
+        nl_web_stop(s);nl_web_destroy(s);
+        unsetenv("NETLEAF_LISTEN_MODE");
+    }
+    puts("PASS same-port IPv4 + IPv6 via API and environment");
+    /* 只占用 IPv6 端口：严格模式必须失败，不得改用仍空闲的 IPv4。 */
+    int busy=socket(AF_INET6,SOCK_STREAM,0),one=1;CHECK(busy>=0);
+    CHECK(!setsockopt(busy,IPPROTO_IPV6,IPV6_V6ONLY,&one,sizeof(one)));
+    struct sockaddr_in6 a={0};a.sin6_family=AF_INET6;a.sin6_addr=in6addr_loopback;
+    socklen_t len=sizeof(a);
+    CHECK(!bind(busy,(void*)&a,len) && !listen(busy,1) && !getsockname(busy,(void*)&a,&len));
+    port=ntohs(a.sin6_port);s=nl_web_create(port);CHECK(s);
+    CHECK(nl_web_set_listen_mode(s,NL_WEB_LISTEN_ALL)==NL_OK);
+    CHECK(nl_web_start(s)!=NL_OK);
+    CHECK(reaches("127.0.0.1",port)==0);
+    CHECK(nl_web_set_listen_mode(s,NL_WEB_LISTEN_DUAL)==NL_OK);
+    nl_web_add_route(s,"/bind","bind-ok","text/plain");
+    CHECK(nl_web_start(s)==NL_OK && reaches("127.0.0.1",port)==1);
+    nl_web_stop(s);nl_web_destroy(s);close(busy);
+    puts("PASS strict refusal and compatible IPv4 fallback");
+#endif
+    return 0;
 }

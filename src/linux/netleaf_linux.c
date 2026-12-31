@@ -7907,9 +7907,9 @@ static int nl_web_open_listen(nl_web_server_t* server, struct sockaddr_storage* 
     for (int attempt = 0; attempt < 2; attempt++) {
         int sk = socket(*af, SOCK_STREAM, 0);
         if (sk >= 0) {
-            if (*af == AF_INET6) {
-                int v6only = (mode == NL_PX_LISTEN_V6) ? 1 : 0;
-                setsockopt(sk, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            if (*af == AF_INET6 && !pr_listener_v6(sk, mode)) {
+                close(sk);
+                return -1;
             }
             setsockopt(sk, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #ifdef SO_REUSEPORT
@@ -7922,7 +7922,7 @@ static int nl_web_open_listen(nl_web_server_t* server, struct sockaddr_storage* 
             close(sk);
         }
         if (*af != AF_INET6) return -1;
-        if (mode == NL_PX_LISTEN_V6) return -1;   // 显式要求 V6 时不静默回退
+        if (mode != NL_PX_LISTEN_DUAL) return -1;
         // 第188轮：回退 IPv4 必须同时改地址族与地址长度——只改 addr 而 *af 仍是
         // AF_INET6 时，下一轮 socket()/bind() 照样失败，回退分支等于死代码
         // （macOS 版本此处是对的，Linux 漏了这两行）。
@@ -8403,7 +8403,7 @@ int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
 int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
     if (!server || __atomic_load_n(&server->running, __ATOMIC_ACQUIRE)) return NL_EINVAL;
     if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
-        mode != NL_WEB_LISTEN_V6)
+        mode != NL_WEB_LISTEN_V6 && mode != NL_WEB_LISTEN_ALL)
         return NL_EINVAL;
     server->listen_mode = (int)mode;   /* 与 NL_PX_LISTEN_* 数值一致 */
     return NL_OK;

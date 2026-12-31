@@ -7253,14 +7253,13 @@ int nl_web_start(nl_web_server_t* server) {
     server->sock = INVALID_SOCKET;
     {
         int mode = server->active_mode;
-        int try6 = (mode == NL_PX_LISTEN_DUAL || mode == NL_PX_LISTEN_V6);
+        int try6 = mode != NL_PX_LISTEN_V4;
         if (try6) {
             SOCKET s6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
             if (s6 != INVALID_SOCKET) {
                 int opt6 = 1;
-                int v6only = (mode == NL_PX_LISTEN_V6) ? 1 : 0;
                 setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt6, sizeof(opt6));
-                setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+                if (!pr_listener_v6((intptr_t)s6, mode)) { closesocket(s6); return NL_ERROR; }
                 struct sockaddr_in6 a6;
                 memcpy(&a6, &server->listen_addr, sizeof(a6));
                 if (bind(s6, (struct sockaddr*)&a6, sizeof(a6)) == 0 &&
@@ -7274,7 +7273,7 @@ int nl_web_start(nl_web_server_t* server) {
         }
     }
     if (server->sock == INVALID_SOCKET) {
-        if (server->active_mode == NL_PX_LISTEN_V6)
+        if (server->active_mode == NL_PX_LISTEN_V6 || server->active_mode == NL_PX_LISTEN_ALL)
             return NL_ERROR;   // 显式要求 V6 时不静默回退
         server->sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (server->sock == INVALID_SOCKET) return NL_ERROR;
@@ -7413,7 +7412,7 @@ int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
 int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
     if (!server || __atomic_load_n(&server->running, __ATOMIC_ACQUIRE)) return NL_EINVAL;
     if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
-        mode != NL_WEB_LISTEN_V6)
+        mode != NL_WEB_LISTEN_V6 && mode != NL_WEB_LISTEN_ALL)
         return NL_EINVAL;
     server->listen_mode = (int)mode;   /* 与 NL_PX_LISTEN_* 数值一致 */
     return NL_OK;

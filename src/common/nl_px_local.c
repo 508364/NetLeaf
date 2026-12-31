@@ -933,18 +933,14 @@ static int pl_env_eq_ci(const char* v, const char* lit) {
 }
 
 int nl_px_listen_mode_resolve(int configured) {
-    if (configured == NL_PX_LISTEN_V4 || configured == NL_PX_LISTEN_V6)
+    if (configured >= NL_PX_LISTEN_DUAL && configured <= NL_PX_LISTEN_ALL)
         return configured;
-    /* 注意：DUAL（0）与"未设置"共用 0，调用方需以 -1 表示未设置 */
-    if (configured == NL_PX_LISTEN_DUAL) {
-        /* 用户显式指定 dual 时也要能被环境变量覆盖吗？不：显式优先 */
-        return NL_PX_LISTEN_DUAL;
-    }
     const char* mode = getenv("NETLEAF_LISTEN_MODE");
     if (mode && mode[0]) {
         if (pl_env_eq_ci(mode, "v4") || pl_env_eq_ci(mode, "ipv4")) return NL_PX_LISTEN_V4;
         if (pl_env_eq_ci(mode, "v6") || pl_env_eq_ci(mode, "ipv6")) return NL_PX_LISTEN_V6;
         if (pl_env_eq_ci(mode, "dual") || pl_env_eq_ci(mode, "both")) return NL_PX_LISTEN_DUAL;
+        if (pl_env_eq_ci(mode, "all")) return NL_PX_LISTEN_ALL;
     }
     /* 旧开关兼容：NETLEAF_LISTEN_IPV6=0 → 仅 IPv4 */
     const char* legacy = getenv("NETLEAF_LISTEN_IPV6");

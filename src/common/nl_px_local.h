@@ -110,12 +110,13 @@ int nl_px_local_plan_build(void* ctx, const nl_px_local_ops* ops,
  *   NL_PX_LISTEN_V4   = 仅 IPv4
  *   NL_PX_LISTEN_V6   = 仅 IPv6（V6ONLY=1）
  * resolve(configured)：configured >= 0 时直接采用；否则读环境变量
- *   NETLEAF_LISTEN_MODE=v4|v6|dual（不区分大小写），
+ *   NETLEAF_LISTEN_MODE=v4|v6|dual|all（all 要求双栈，不允许降级），
  *   兼容旧开关 NETLEAF_LISTEN_IPV6=0（等价 v4）；未配置返回 -1。
  * ============================================================ */
 #define NL_PX_LISTEN_DUAL 0
 #define NL_PX_LISTEN_V4   1
 #define NL_PX_LISTEN_V6   2
+#define NL_PX_LISTEN_ALL  3
 int nl_px_listen_mode_resolve(int configured);
 
 /*

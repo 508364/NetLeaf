@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-12/31-8c"
+#define NETLEAF_VERSION "3.1.2-12/31-8d"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -1067,13 +1067,15 @@ NL_API int nl_web_set_response_header_filter(nl_web_server_t* server, const char
 typedef enum {
     NL_WEB_LISTEN_DUAL = 0,  /**< 显式双栈通配监听，失败回退 IPv4 */
     NL_WEB_LISTEN_V4   = 1,  /**< 仅 IPv4 */
-    NL_WEB_LISTEN_V6   = 2   /**< 仅 IPv6（IPV6_V6ONLY=1，不做 IPv4 回退） */
+    NL_WEB_LISTEN_V6   = 2,  /**< 仅 IPv6（IPV6_V6ONLY=1，不做 IPv4 回退） */
+    NL_WEB_LISTEN_ALL  = 3   /**< 所有 IPv4 和 IPv6 地址共用一个端口，双栈不可用则启动失败 */
 } nl_web_listen_mode_t;
 
 /**
  * @brief 设置监听地址族模式，须在 nl_web_start 之前调用。
  * @details 不配置时仅监听 127.0.0.1。仅明确设置模式时仍监听该族所有地址。
- *          兼容 NETLEAF_LISTEN_MODE=v4|v6|dual 和 NETLEAF_LISTEN_IPV6=0。
+ *          NETLEAF_LISTEN_MODE=v4|v6|dual|all，兼容 NETLEAF_LISTEN_IPV6=0。
+ *          ALL 不与具体 IP 或 MAC 同时使用；DUAL 允许回退到仅 IPv4。
  * @return NL_OK / NL_EINVAL
  */
 NL_API int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode);

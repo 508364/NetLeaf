@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/31-8d（2026-12-31）
+
+### Web 同端口严格双栈监听
+
+- 新增 `NL_WEB_LISTEN_ALL` 和 `NETLEAF_LISTEN_MODE=all`，使用 `::` 通配监听并确认 `IPV6_V6ONLY=0`。双栈不可用时启动失败，不自动降级到 IPv4。原 `DUAL` 保持兼容回退，未配置仍为 `127.0.0.1`。
+- `WebBindTest` 增加 API 和环境变量同端口双栈 HTTP、具体 IP/MAC 冲突、IPv6 端口被占时严格拒绝与兼容回退的对照测试。
+- glibc / musl 全量均 30/30；新增 `NL_WEB_LISTEN_ALL` 的真实回环双栈、严格失败和 `DUAL` 兼容回退测试通过。
+
 ## v3.1.2-12/31-8c（2026-12-31）
 
 ### Web 服务端监听地址与 MAC 选卡

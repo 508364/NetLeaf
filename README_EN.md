@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-31)
 
+- **All IPv4 and IPv6 interfaces on one port**: call `nl_web_set_listen_mode(s, NL_WEB_LISTEN_ALL)` before startup or set `NETLEAF_LISTEN_MODE=all`. Startup fails if dual-stack listening is unavailable. Use `NL_WEB_LISTEN_DUAL` to allow IPv4 fallback.
 - **Web listeners now default to `127.0.0.1`** when no API or environment setting is present. Before startup, use `nl_web_set_bind_address(s, "::1")` for IPv6 loopback, or `nl_web_set_bind_mac(s, "02:11:22:33:44:55")` to select a local adapter's IPv4 address. Explicitly bind `0.0.0.0` to expose all IPv4 interfaces. Check configuration and startup return values.
 - **Proxy target compatibility**: Linux and macOS now use only addresses resolved for the configured upstream. Specify a local address or `localhost` explicitly if you want a local upstream.
 - **Web engine shutdown**: Linux and macOS wake idle instances on stop or retirement without shortening the normal idle polling interval.
