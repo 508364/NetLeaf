@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include <sys/epoll.h>
-#include <sys/poll.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/sendfile.h>
 #include <sys/types.h>
@@ -5715,6 +5715,9 @@ typedef struct pr_dns_job {
     int  fd;          // 结果 fd（无则 -1）
 } pr_dns_job_t;
 
+typedef nl_web_engine_t pr_posix_engine_t;
+#include "../common/nl_web_wake_posix.inc.c"
+
 static void* pr_dns_thread_main(void* param) {
     nl_web_engine_t* eng = (nl_web_engine_t*)param;
     for (;;) {
@@ -6376,6 +6379,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                            raw, raw_len, hbuf + body_off, body_len);
         return 0;
     }
+    return 0; /* 已有上游时不重复解析或继续管道分发 */
 }
 
 /* 第240轮：管道化请求迭代处理。原实现由 pr_parse_dispatch 在响应写完后
@@ -6461,8 +6465,6 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_tls_h2ev = (nl_px_h2u_ev_t**)calloc((size_t)cap, sizeof(nl_px_h2u_ev_t*));
     // 第133轮：在途域名解析任务数组（每槽位至多一个）
     eng->pr_dns_req = (struct pr_dns_job**)calloc((size_t)cap, sizeof(struct pr_dns_job*));
-    for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
-    eng->free_top = cap - 1;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
         !eng->pr_route_ptr || !eng->pr_peer_ip ||
         !eng->pr_state || !eng->pr_hbuf || !eng->pr_acc || !eng->pr_acc_st || !eng->pr_hbuf_out || !eng->pr_up_buf || !eng->pr_hdr_len ||
@@ -6478,23 +6480,11 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
         close(eng->epfd); eng->epfd = -1;
         return;
     }
+    for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
+    eng->free_top = cap - 1;
     // HTTPS 上游隧道：完成标记数组 + 唤醒管道（隧道线程写，引擎 epoll 读）
     eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
-    /* wake_pipe 跨线程可见（scaler/迁移源线程读写端），初始化与 pipe 结果
-     * 经原子 store 发布，读侧一律原子 load（第104轮 TSan 竞争修复） */
-    __atomic_store_n(&eng->wake_pipe[0], -1, __ATOMIC_RELAXED);
-    __atomic_store_n(&eng->wake_pipe[1], -1, __ATOMIC_RELEASE);
-    {
-        int wp[2] = {-1, -1};
-        if (pipe(wp) == 0) {
-            for (int p = 0; p < 2; p++) {
-                int pf = fcntl(wp[p], F_GETFL, 0);
-                fcntl(wp[p], F_SETFL, pf | O_NONBLOCK);
-            }
-            __atomic_store_n(&eng->wake_pipe[0], wp[0], __ATOMIC_RELEASE);
-            __atomic_store_n(&eng->wake_pipe[1], wp[1], __ATOMIC_RELEASE);
-        }
-    }
+    pr_wake_open(eng);
 
     /* 第133轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。创建失败
      * 不致命：域名请求回退为引擎线程内同步解析，功能不受影响。 */
@@ -6564,6 +6554,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
         int wait_ms = (__atomic_load_n(&eng->mig_to, __ATOMIC_ACQUIRE) >= 0) ? 10 : 1000;
         int n = epoll_wait(eng->epfd, events, 256, wait_ms);
+        if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
         if (n < 0) {
             if (errno == EINTR) continue;
             /* 瞬时错误：退避 10ms 重试，不终止引擎 */
@@ -7134,42 +7125,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 fclose((FILE*)eng->pr_body_src[i]);
         }
     }
-    /* 第133轮：停止域名解析线程并回收全部在途任务（必须在关闭 wake_pipe
-     * 之前 join，避免线程向已关闭的写端写数据）。 */
-    if (eng->pr_dns_mu_init) {
-        pthread_mutex_lock(&eng->pr_dns_mu);
-        eng->pr_dns_stop = 1;
-        pthread_cond_broadcast(&eng->pr_dns_cv);
-        pthread_mutex_unlock(&eng->pr_dns_mu);
-        if (eng->pr_dns_thr_started) {
-            pthread_join(eng->pr_dns_thr, NULL);
-            eng->pr_dns_thr_started = 0;
-        }
-        pthread_mutex_lock(&eng->pr_dns_mu);
-        pr_dns_job_t* jl = eng->pr_dns_q_head;
-        while (jl) {
-            pr_dns_job_t* nx = jl->next;
-            if (jl->fd >= 0) close(jl->fd);
-            free(jl);
-            jl = nx;
-        }
-        jl = eng->pr_dns_done_head;
-        while (jl) {
-            pr_dns_job_t* nx = jl->next;
-            if (jl->fd >= 0) close(jl->fd);
-            free(jl);
-            jl = nx;
-        }
-        eng->pr_dns_q_head = eng->pr_dns_q_tail = NULL;
-        eng->pr_dns_done_head = eng->pr_dns_done_tail = NULL;
-        pthread_mutex_unlock(&eng->pr_dns_mu);
-        pthread_cond_destroy(&eng->pr_dns_cv);
-        pthread_mutex_destroy(&eng->pr_dns_mu);
-        eng->pr_dns_mu_init = 0;
-    }
-    if (eng->wake_pipe[0] >= 0) close(eng->wake_pipe[0]);
-    if (eng->wake_pipe[1] >= 0) close(eng->wake_pipe[1]);
-    eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
+    pr_dns_and_wake_close(eng);
 
     // 第188轮：listen fd 归属清理。engine 0 的 listen fd == server->sock，由
     // nl_web_stop 统一关闭；其余实例此前从未关闭（fd 泄漏），现由本线程关闭。
@@ -8206,6 +8162,7 @@ static int nl_web_engine_scale_down(nl_web_server_t* s) {
     if (slot < 0) return -1;
     s->engines[slot].scale_state = 2;   // 退役排空中（仍占槽位，回收后释放）
     __atomic_store_n(&s->engines[slot].retire, 1, __ATOMIC_RELEASE);
+    pr_wake_locked(&s->engines[slot]);
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_DOWN,
                      "Web: engine scale-down requested -> %d instances (slot %d draining)",
                      nl_web_engine_slots_used(s), slot);
@@ -8407,6 +8364,8 @@ int nl_web_start(nl_web_server_t* server) {
         for (int i = 0; i < n_engines; i++) {
              struct pr_engine_thread_arg* a = (struct pr_engine_thread_arg*)malloc(sizeof(struct pr_engine_thread_arg));
              if (!a) {
+                 __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
+                 pr_wake_all(server);
                  for (int j = 0; j < i; j++) pthread_join(server->engine_threads[j], NULL);
                  free(server->engine_threads);
                  free(server->engines);
@@ -8415,9 +8374,10 @@ int nl_web_start(nl_web_server_t* server) {
                  server->engines = NULL;
                  server->engine_slots = NULL;
                  server->engine_count = 0;
-                 for (int j = 0; j < sock_cnt; j++) close(listen_fds[j]);
+                 /* 已启动的非零实例自行关闭 listen fd。 */
+                 for (int j = 0; j < sock_cnt; j++)
+                     if (!j || j >= i) close(listen_fds[j]);
                  server->sock = -1;
-                 __atomic_store_n(&server->running, 0, __ATOMIC_RELAXED);
                  return -1;
              }
              a->server = server;
@@ -8551,6 +8511,7 @@ void nl_web_stop(nl_web_server_t* server) {
         server->scaler_alive = 0;
     }
 
+    pr_wake_all(server); /* scaler 已停止，先唤醒所有实例，再逐个 join */
     if (server->thread) {
         pthread_join(server->thread, NULL);
         server->thread = 0;

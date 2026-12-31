@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <time.h>
 #endif
 
 #include "netleaf.h"
@@ -41,9 +42,9 @@ static void expect(const char* what, int ok) {
 
 #ifndef _WIN32
 static double now_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
 static int g_conn_run = 0;
@@ -133,6 +134,8 @@ static void test_web_cycles(void) {
     for (int r = 0; r < rounds; r++) {
         nl_web_server_t* w = nl_web_create(19763);
         if (!w) { ok = 0; break; }
+        /* 自动、固定单实例、固定双实例都必须唤醒，不靠客户端连接触发。 */
+        nl_web_set_engine_threads(w, r);
         if (nl_web_start(w) != NL_OK) {
             nl_web_destroy(w);
             ok = 0;
@@ -143,9 +146,10 @@ static void test_web_cycles(void) {
         nl_web_stop(w);
         double dt = now_ms() - t0;
         nl_web_destroy(w);
-        if (dt > 3000.0) ok = 0;
+        printf("  idle Web stop (threads=%d): %.2f ms\n", r, dt);
+        if (dt >= 700.0) ok = 0;
     }
-    expect("Web 引擎 3 轮启停成功且在限时内", ok);
+    expect("空闲 Web 引擎 auto/1/2 实例停止均小于 700ms", ok);
 }
 
 /* TSan 回归（第179轮）：同进程多 Web server + auto 引擎并发伸缩。

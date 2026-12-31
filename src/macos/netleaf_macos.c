@@ -2274,6 +2274,7 @@ static int pr_tunnel_thread_try_acquire(nl_web_macos_engine_t* eng) {
 #define PR_CHUNK_TRAILER NL_PX_CHUNK_TRAILER
 /* kqueue udata 编码：低 31 位=槽 idx，最高位=上游方向（1），客户端=0 */
 #define PR_UDATA_UP_BIT 0x80000000ull
+#define PR_UDATA_LISTEN 0x7FFFFFFFull
 #define PR_UDATA(idx, up) ((up) ? ((uintptr_t)(idx) | PR_UDATA_UP_BIT) : (uintptr_t)(idx))
 
 // 前置声明：引擎使用，定义见后文
@@ -2379,7 +2380,7 @@ static void pr_free_slot(nl_web_macos_engine_t* eng, int idx) {
     if (eng->ring_full && eng->kqfd >= 0 && eng->sock >= 0) {
         struct kevent ev;
         EV_SET(&ev, eng->sock, EVFILT_READ, EV_ADD, 0, 0,
-               (void*)((uintptr_t)0x7FFFFFFF));   /* listen 哨兵（与注册处一致） */
+               (void*)(uintptr_t)PR_UDATA_LISTEN);
         if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) == 0)
             eng->ring_full = 0;
     }
@@ -4245,6 +4246,9 @@ typedef struct pr_dns_job {
     int  fd;          // 结果 fd（无则 -1）
 } pr_dns_job_t;
 
+typedef nl_web_macos_engine_t pr_posix_engine_t;
+#include "../common/nl_web_wake_posix.inc.c"
+
 static void* pr_dns_thread_main(void* param) {
     nl_web_macos_engine_t* eng = (nl_web_macos_engine_t*)param;
     for (;;) {
@@ -4753,9 +4757,6 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     // 第134轮：异步解析/建连阶段 + 在途解析任务数组（每槽位至多一个）
     eng->pr_phase = (uint8_t*)calloc((size_t)cap, 1);
     eng->pr_dns_req = (struct pr_dns_job**)calloc((size_t)cap, sizeof(struct pr_dns_job*));
-    for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
-    eng->free_top = cap - 1;
-    eng->count = 0;
     if (!eng->pr_fd_client || !eng->pr_fd_upstream || !eng->pr_route_idx ||
         !eng->pr_peer_ip ||
         !eng->pr_state || !eng->pr_hbuf || !eng->pr_acc || !eng->pr_acc_st ||
@@ -4769,22 +4770,10 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
         close(eng->kqfd); eng->kqfd = -1;
         return;
     }
+    for (int i = 0; i < cap; i++) eng->free[i] = cap - 1 - i;
+    eng->free_top = cap - 1;
     // HTTPS 上游隧道：唤醒管道（隧道线程写，引擎 kqueue 读）
-    /* wake_pipe 跨线程可见（scaler/迁移源线程读写端），初始化与 pipe 结果
-     * 经原子 store 发布，读侧一律原子 load（第104轮 TSan 竞争修复） */
-    __atomic_store_n(&eng->wake_pipe[0], -1, __ATOMIC_RELAXED);
-    __atomic_store_n(&eng->wake_pipe[1], -1, __ATOMIC_RELEASE);
-    {
-        int wp[2] = {-1, -1};
-        if (pipe(wp) == 0) {
-            for (int p = 0; p < 2; p++) {
-                int pf = fcntl(wp[p], F_GETFL, 0);
-                fcntl(wp[p], F_SETFL, pf | O_NONBLOCK);
-            }
-            __atomic_store_n(&eng->wake_pipe[0], wp[0], __ATOMIC_RELEASE);
-            __atomic_store_n(&eng->wake_pipe[1], wp[1], __ATOMIC_RELEASE);
-        }
-    }
+    pr_wake_open(eng);
 
     /* 第134轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。创建失败
      * 不致命：域名请求回退为引擎线程内同步解析，功能不受影响。 */
@@ -4815,7 +4804,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     // kqueue EVFILT_READ 在 close 时自动 detach，无需手动 EV_DELETE
     struct kevent lev;
     EV_SET(&lev, listen_fd, EVFILT_READ, EV_ADD, 0, 0,
-           (void*)((uintptr_t)0x7FFFFFFF));  /* listen 哨兵：client 方向 idx=0x7FFFFFF */
+           (void*)(uintptr_t)PR_UDATA_LISTEN);
     kevent(eng->kqfd, &lev, 1, NULL, 0, NULL);
     if (eng->wake_pipe[0] >= 0) {
         struct kevent wev;
@@ -4872,6 +4861,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             timeout.tv_nsec = 0;
         }
         int n = kevent(eng->kqfd, NULL, 0, events, 256, &timeout);
+        if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
         if (n < 0) { if (errno == EINTR) continue; break; }
         nl_px_pool_reap(eng->up_pool, pr_pool_now_ms());   // 每轮回收空闲超时上游连接
         // P7: 空闲连接扫描回收（slowloris 防护）：节流扫描全部 slot，回收超时连接。
@@ -4934,7 +4924,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             }
             int is_up      = (udata & PR_UDATA_UP_BIT) ? 1 : 0;
             int idx        = (int)(udata & ~PR_UDATA_UP_BIT);
-            if (idx == 0x7FFFFFF) {
+            if (udata == PR_UDATA_LISTEN) {
                 // accept 客户端连接：循环排空 backlog（突发建连下每轮一个会锁死 QPS）
                 if (lfd_open) pr_engine_accept_all(eng, listen_fd);
                 continue;
@@ -5771,9 +5761,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
              __atomic_load_n(&eng->pr_tls_threads, __ATOMIC_ACQUIRE) > 0; w++)
             usleep(10000);
     }
-    if (eng->wake_pipe[0] >= 0) close(eng->wake_pipe[0]);
-    if (eng->wake_pipe[1] >= 0) close(eng->wake_pipe[1]);
-    eng->wake_pipe[0] = eng->wake_pipe[1] = -1;
+    pr_dns_and_wake_close(eng);
 
     // 清理所有活动连接
     for (int i = 0; i < eng->cap; i++) {
@@ -5817,6 +5805,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     free(eng->pr_up_key);      free(eng->pr_last_active_ms);
     free(eng->pr_req_drain);   eng->pr_req_drain = NULL;   // 第204轮
     free(eng->pr_seen);        eng->pr_seen = NULL;
+    free(eng->pr_phase);       eng->pr_phase = NULL;
+    free(eng->pr_dns_req);     eng->pr_dns_req = NULL;
     free(eng->pr_tls_done);    eng->pr_tls_done = NULL;
     if (eng->pr_tls_nb) {
         for (int i = 0; i < eng->cap; i++) {
@@ -6955,6 +6945,7 @@ static int nl_web_engine_scale_down(nl_web_server_t* s) {
     if (slot < 0) return -1;
     s->engines[slot].scale_state = 2;   // 退役排空中
     __atomic_store_n(&s->engines[slot].retire, 1, __ATOMIC_RELEASE);
+    pr_wake_locked(&s->engines[slot]);
     nl_log_localized(NL_LOG_INFO, NL_LOGMSG_SCALE_DOWN,
                      "Web: engine scale-down requested -> %d instances (slot %d draining)",
                      nl_web_engine_slots_used(s), slot);
@@ -7306,6 +7297,7 @@ void nl_web_stop(nl_web_server_t* server) {
         server->scaler_alive = 0;
     }
     // legacy worker 主线程（引擎模式下 server->thread 为 0）
+    pr_wake_all(server); /* scaler 已停止，先唤醒所有实例，再逐个 join */
     if (server->thread) {
         pthread_join(server->thread, NULL);
         server->thread = 0;
