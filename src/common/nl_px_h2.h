@@ -12,8 +12,8 @@
  * 所有权约定：bridge_run / upstream_run 成功接管 fd 后，返回前关闭 fd
  * （upstream_run 还负责 api->conn_free(tls_conn)）。平台层只负责移交与回收槽位。
  *
- * 线程模型：bridge_run 自身阻塞运行（由平台起线程）；每个 stream 再起一个
- * 工作线程并行回放，互不阻塞。热路径缓冲固定/懒分配，无逐请求全局锁。
+ * 线程模型：bridge_run 由平台线程驱动；每会话有界并行回放，工作线程
+ * 直接领取排队流，队空即退出。不保留常驻空闲线程。
  */
 #ifndef NL_PX_H2_H
 #define NL_PX_H2_H

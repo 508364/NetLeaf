@@ -375,6 +375,11 @@ set_tests_properties(ReactorRingTest PROPERTIES TIMEOUT 30)
 # 15. test_http_event — 事件驱动明文 HTTP/1.1 与 WS 服务端回归
 # ----------------------------------------------------------------
 if(NOT WIN32)
+    add_executable(test_h2c_queue test_h2c_queue.c)
+    target_link_libraries(test_h2c_queue PRIVATE netleaf_core Threads::Threads)
+    add_test(NAME H2cQueueTest COMMAND test_h2c_queue)
+    set_tests_properties(H2cQueueTest PROPERTIES TIMEOUT 20)
+
     add_executable(test_http_event test_http_event.c)
     target_link_libraries(test_http_event PRIVATE netleaf_core Threads::Threads)
     if(TARGET netleaf_https)

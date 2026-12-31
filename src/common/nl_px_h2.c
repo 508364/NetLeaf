@@ -3,7 +3,7 @@
  *
  * 设计要点见 nl_px_h2.h。这里补齐实现约定：
  *   - h2c 下游：read 线程独占客户端 fd，顺序解码 HPACK（会话级状态必须串行），
- *     每个 stream 在 END_STREAM 后起一个工作线程，用 HTTP/1.1 + Connection:
+ *     END_STREAM 后由有界工作线程处理，必要时用 HTTP/1.1 + Connection:
  *     close 回放给 127.0.0.1:local_port，再把响应切成 HEADERS/DATA。
  *   - 发送侧：帧写入用独立互斥锁串行化；流控窗口用状态锁 + 条件变量等待，
  *     两个锁的获取顺序固定为"先状态锁、释放后再写锁"，避免与 WINDOW_UPDATE
@@ -23,6 +23,7 @@
 #include "../include/netleaf.h"
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,7 +49,6 @@
     #include <netinet/in.h>
     #include <arpa/inet.h>
     #include <unistd.h>
-    #include <errno.h>
     #include <fcntl.h>
     #include <poll.h>
     #include <pthread.h>
@@ -172,15 +172,16 @@ static int nl_h2_thread_start(nl_h2_thread_fn fn, void* arg) {
 #if defined(_WIN32)
     uintptr_t h = _beginthreadex(NULL, 0, fn, arg, 0, NULL);
     if (!h) {
-        nl_log(NL_LOG_ERROR, "h2c: worker thread creation failed (errno=%d)", nl_h2_errno());
+        nl_log(NL_LOG_ERROR, "h2c: _beginthreadex failed (errno=%d)", errno);
         return -1;
     }
     CloseHandle((HANDLE)h);
     return 0;
 #else
     pthread_t t;
-    if (pthread_create(&t, NULL, fn, arg) != 0) {
-        nl_log(NL_LOG_ERROR, "h2c: worker thread creation failed (errno=%d)", nl_h2_errno());
+    int err = pthread_create(&t, NULL, fn, arg);
+    if (err != 0) {
+        nl_log(NL_LOG_ERROR, "h2c: pthread_create failed (error=%d)", err);
         return -1;
     }
     pthread_detach(t);
@@ -466,7 +467,7 @@ static int nl_h2s_write_frame(nl_px_h2sess* s, uint8_t type, uint8_t flags,
     nl_h2_mu_lock(&s->wmu);
     /* 会话已关闭时 fd 可能已被置 INVALID（shutdown 与本函数共持 wmu）。
      * 不判就发会把帧写进已被其它连接复用的 fd 号，造成跨连接串流。 */
-    if (s->closed || s->fd == (intptr_t)NL_H2_INVALID) {
+    if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || s->fd == (intptr_t)NL_H2_INVALID) {
         nl_h2_mu_unlock(&s->wmu);
         return -1;
     }
@@ -475,7 +476,7 @@ static int nl_h2s_write_frame(nl_px_h2sess* s, uint8_t type, uint8_t flags,
     nl_h2_mu_unlock(&s->wmu);
     if (rc != 0) {
         nl_h2_mu_lock(&s->mu);
-        s->closed = 1;
+        __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
         nl_h2_mu_unlock(&s->mu);
         nl_h2_cv_broadcast(&s->cv);
     }
@@ -775,13 +776,6 @@ done:
 /* ============================================================
  * stream 工作线程：回放 + 回写 H2 响应
  * ============================================================ */
-static void nl_h2s_spawn(nl_px_h2sess* s, nl_px_h2st* st);
-#if defined(_WIN32)
-static unsigned __stdcall nl_h2s_worker(void* arg);
-#else
-static void* nl_h2s_worker(void* arg);
-#endif
-
 static int nl_h2s_send_response(nl_px_h2sess* s, nl_px_h2st* st,
                                 int status, const char* hdrs, size_t hlen,
                                 const char* body, size_t blen) {
@@ -822,15 +816,13 @@ static int nl_h2s_send_response(nl_px_h2sess* s, nl_px_h2st* st,
     size_t sent = 0;
     while (sent < blen) {
         int want = (int)(blen - sent);
-        int cap = (int)(s->max_frame > 0 ? s->max_frame : 16384);
-        if (want > cap) want = cap;
-
         int take = 0;
         nl_h2_mu_lock(&s->mu);
         for (;;) {
-            if (s->closed || st->reset) { nl_h2_mu_unlock(&s->mu); return -1; }
+            if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || st->reset) { nl_h2_mu_unlock(&s->mu); return -1; }
             int avail = s->conn_window < st->send_window ? s->conn_window : st->send_window;
             if (avail > 0) {
+                if (want > s->max_frame) want = s->max_frame;
                 take = want < avail ? want : avail;
                 s->conn_window -= take;
                 st->send_window -= take;
@@ -849,39 +841,27 @@ static int nl_h2s_send_response(nl_px_h2sess* s, nl_px_h2st* st,
     return 0;
 }
 
-static void nl_h2s_worker_finish(nl_px_h2st* st) {
-    nl_px_h2sess* s = st->sess;
+/* 当前线程保留会话引用，锁内领取下一条流。队列为空时才交还线程名额。 */
+static nl_px_h2st* nl_h2s_take_next(nl_px_h2sess* s) {
     nl_px_h2st* nxt = NULL;
     nl_h2_mu_lock(&s->mu);
-    s->workers--;
-    if (s->ready && !s->closed) {
+    if (s->ready && !__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) {
         nxt = s->ready;
         s->ready = nxt->qnext;
         if (!s->ready) s->ready_tail = NULL;
         nxt->qnext = NULL;
+        /* 已取消的流由 worker_body 跳过，仍走同一条载荷释放路径。 */
         nxt->refs++;
-        s->refs++;
-        s->workers++;
     }
+    if (!nxt) s->workers--;
     nl_h2_mu_unlock(&s->mu);
-    nl_h2st_unref(st);
-    nl_h2sess_unref(s);
-
-    if (nxt && nl_h2_thread_start(nl_h2s_worker, nxt) != 0) {
-        nl_h2_mu_lock(&s->mu);
-        s->workers--;
-        s->refs--;
-        nl_h2_mu_unlock(&s->mu);
-        nl_h2st_unref(nxt);
-        nl_h2s_send_rst(s, nxt->id, H2_ERR_INTERNAL);
-        nl_h2sess_unref(s);
-    }
+    return nxt;
 }
 
 static void* nl_h2s_worker_body(nl_px_h2st* st) {
     nl_px_h2sess* s = st->sess;
     nl_h2_mu_lock(&s->mu);
-    int dead = s->closed || st->reset;
+    int dead = __atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || st->reset;
     nl_h2_mu_unlock(&s->mu);
     if (dead) return NULL;   /* 会话/流已废弃：不必再占用本机连接 */
 
@@ -961,8 +941,16 @@ static void* nl_h2s_worker(void* arg)
 #endif
 {
     nl_px_h2st* st = (nl_px_h2st*)arg;
-    nl_h2s_worker_body(st);
-    nl_h2s_worker_finish(st);
+    nl_px_h2sess* s = st->sess;
+    do {
+        nl_h2s_worker_body(st);
+        /* started 后读线程不再修改请求数据，尽早释放大块载荷。 */
+        free(st->body); st->body = NULL;
+        free(st->hdr); st->hdr = NULL;
+        nl_h2st_unref(st);
+        st = nl_h2s_take_next(s);
+    } while (st);
+    nl_h2sess_unref(s);
 #if defined(_WIN32)
     return 0;
 #else
@@ -972,13 +960,13 @@ static void* nl_h2s_worker(void* arg)
 
 static void nl_h2s_spawn(nl_px_h2sess* s, nl_px_h2st* st) {
     nl_h2_mu_lock(&s->mu);
-    if (st->started || s->closed) {
+    if (st->started || st->reset || __atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) {
         nl_h2_mu_unlock(&s->mu);
         return;
     }
     st->started = 1;
     if (s->workers >= NL_H2_REPLAY_MAX) {
-        /* 并发已达上限：排队，等某个工作线程结束时接棒 */
+        /* 并发已达上限：排队，由下一位空闲 worker 直接领取。 */
         st->qnext = NULL;
         if (s->ready_tail) s->ready_tail->qnext = st;
         else s->ready = st;
@@ -994,11 +982,11 @@ static void nl_h2s_spawn(nl_px_h2sess* s, nl_px_h2st* st) {
     if (nl_h2_thread_start(nl_h2s_worker, st) != 0) {
         nl_h2_mu_lock(&s->mu);
         s->workers--;
-        s->refs--;
-        st->started = 0;
+        st->reset = 1;
         nl_h2_mu_unlock(&s->mu);
-        nl_h2st_unref(st);
         nl_h2s_send_rst(s, st->id, H2_ERR_INTERNAL);
+        nl_h2st_unref(st);
+        nl_h2sess_unref(s);
     }
 }
 
@@ -1047,6 +1035,7 @@ static int nl_h2s_decode_request(nl_px_h2sess* s, uint32_t sid,
             return -1;
         if (st->hdr_len > NL_H2_MAX_HDR) return -1;
     }
+    if (disc) return 0;
     if (st->method[0] && nl_h2_ci_eq(st->method, "HEAD")) st->is_head = 1;
 
     if (end_stream) nl_h2s_spawn(s, st);
@@ -1154,7 +1143,7 @@ static int nl_h2s_handle_frame(nl_px_h2sess* s, const struct nl_h2_frame_header*
         }
         nl_h2_mu_lock(&s->mu);
         nl_px_h2st* st = nl_h2s_get_stream(s, sid, 1);
-        if (st && !st->reset) {
+        if (st && !st->reset && !st->started) {
             if (st->body_len + dlen > NL_H2_MAX_BODY) {
                 nl_h2_mu_unlock(&s->mu);
                 nl_h2s_send_rst(s, sid, H2_ERR_CANCEL);
@@ -1270,7 +1259,7 @@ static int nl_h2s_read_frame(nl_px_h2sess* s, struct nl_h2_frame_header* h) {
 static void nl_h2sess_shutdown(nl_px_h2sess* s) {
     nl_px_h2st* list = NULL;
     nl_h2_mu_lock(&s->mu);
-    s->closed = 1;
+    __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
     list = s->streams;
     s->streams = NULL;
     s->ready = NULL;        /* 排队项已在 streams 链表中，随链表统一回收 */
@@ -1503,7 +1492,7 @@ int nl_px_h2_bridge_run(intptr_t client_fd, int local_port,
         return -1;
     }
 
-    while (!s->closed) {
+    while (!__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) {
         struct nl_h2_frame_header h;
         if (nl_h2s_read_frame(s, &h) != 0) break;
         if (nl_h2s_handle_frame(s, &h, s->fr, h.length) != 0) break;
