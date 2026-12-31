@@ -38,10 +38,11 @@ static nl_reactor_watch_t* watch_find(nl_reactor_t* r, nl_reactor_fd_t fd) {
     return w;
 }
 
-void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events) {
+void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events, uint32_t generation) {
     if (__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return;
     nl_reactor_watch_t* w = watch_find(r, fd);
-    if (w && w->cb) w->cb(r, fd, w->user_data, events);
+    if (w && (!generation || generation == w->generation) && w->cb)
+        w->cb(r, fd, w->user_data, events);
 }
 
 int nl_reactor_create(nl_reactor_t** out, size_t max_events) {
@@ -103,12 +104,15 @@ void nl_reactor_destroy(nl_reactor_t* r) {
 int nl_reactor_add(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events,
                    nl_reactor_io_cb cb, void* user_data) {
     if (!r || !cb || watch_find(r, fd)) return NL_REACTOR_FAIL;
-    if (nl_reactor_backend_add(r, fd, events) != 0) return NL_REACTOR_FAIL;
     nl_reactor_watch_t* w = (nl_reactor_watch_t*)calloc(1, sizeof(*w));
-    if (!w) {
-        (void)nl_reactor_backend_del(r, fd);
+    if (!w) return NL_REACTOR_FAIL;
+    /* 后端同步复制当前代号；同批已返回的事件不再属于重注册的 fd。 */
+    if (++r->generation == 0) ++r->generation;
+    if (nl_reactor_backend_add(r, fd, events) != 0) {
+        free(w);
         return NL_REACTOR_FAIL;
     }
+    w->generation = r->generation;
     w->fd = fd;
     w->events = events;
     w->cb = cb;
@@ -123,7 +127,9 @@ int nl_reactor_add(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events,
 int nl_reactor_mod(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events) {
     nl_reactor_watch_t* w = watch_find(r, fd);
     if (!w) return NL_REACTOR_FAIL;
+    if (++r->generation == 0) ++r->generation;
     if (nl_reactor_backend_mod(r, fd, events) != 0) return NL_REACTOR_FAIL;
+    w->generation = r->generation;
     w->events = events;
     return NL_REACTOR_OK;
 }

@@ -277,7 +277,7 @@ static void test_reactor(void) {
 #ifdef _WIN32
     send(sv[1], "hello", 5, 0);
 #else
-    (void)write(sv[1], "hello", 5);
+    expect("写入测试数据", write(sv[1], "hello", 5) == 5);
 #endif
     expect("读事件触发", nl_reactor_run_once(r, 500) == NL_REACTOR_OK);
     expect("读回调一次", g_read_events == 1);
@@ -355,6 +355,48 @@ static void test_reactor(void) {
     nl_reactor_destroy(r);
 }
 
+#ifndef _WIN32
+typedef struct { int a, b, first, replaced, failed, modify; } reuse_ctx;
+static void replacement(nl_reactor_t* r, nl_reactor_fd_t fd, void* data, uint32_t events) {
+    (void)r; (void)fd; (void)events;
+    ((reuse_ctx*)data)->replaced++;
+}
+static void replace_peer(nl_reactor_t* r, nl_reactor_fd_t fd, void* data, uint32_t events) {
+    (void)events;
+    reuse_ctx* ctx = data;
+    int peer = fd == ctx->a ? ctx->b : ctx->a;
+    char c;
+    if (ctx->modify && ctx->first) {
+        if (events != NL_REACTOR_WRITE) ctx->failed = 1;
+        ctx->replaced++;
+        return;
+    }
+    ctx->first++;
+    if (recv((int)fd, &c, 1, MSG_DONTWAIT) != 1) ctx->failed = 1;
+    if (ctx->modify) {
+        if (nl_reactor_mod(r, peer, NL_REACTOR_WRITE)) ctx->failed = 1;
+    } else if (nl_reactor_del(r, peer) ||
+               nl_reactor_add(r, peer, NL_REACTOR_READ, replacement, ctx)) ctx->failed = 1;
+}
+static void test_watch_reuse(int modify) {
+    nl_reactor_t* r = NULL;
+    int a[2] = {-1,-1}, b[2] = {-1,-1};
+    int ok = !nl_reactor_create(&r, 8) && !socketpair(AF_UNIX,SOCK_STREAM,0,a) &&
+             !socketpair(AF_UNIX,SOCK_STREAM,0,b);
+    reuse_ctx ctx = {a[0], b[0], 0, 0, 0, modify};
+    expect("同批两个可读连接", ok && !nl_reactor_add(r,a[0],NL_REACTOR_READ,replace_peer,&ctx) &&
+           !nl_reactor_add(r,b[0],NL_REACTOR_READ,replace_peer,&ctx) &&
+           write(a[1],"a",1)==1 && write(b[1],"b",1)==1);
+    if (ok) {
+        expect(modify ? "切换方向不接收旧读事件" : "重注册不接收旧批次事件",
+               !nl_reactor_run_once(r,200) && !ctx.failed && ctx.first==1 && !ctx.replaced);
+        expect("下一轮新关注可正常接收", !nl_reactor_run_once(r,200) && !ctx.failed && ctx.replaced==1);
+    }
+    nl_reactor_destroy(r);
+    for (int i=0;i<2;i++) { if(a[i]>=0) close(a[i]); if(b[i]>=0) close(b[i]); }
+}
+#endif
+
 static void repost_cb(nl_reactor_t* r, void* data) {
     int* count = data;
     if (++*count < 8192 && nl_reactor_post(r, repost_cb, data) != NL_REACTOR_OK)
@@ -395,6 +437,10 @@ int main(void) {
     test_ring_basic();
     test_ring_mpsc();
     test_reactor();
+#ifndef _WIN32
+    test_watch_reuse(0);
+    test_watch_reuse(1);
+#endif
     test_fairness();
     printf("\n汇总: %d/%d 通过\n", g_pass, g_total);
     return g_pass == g_total ? 0 : 1;

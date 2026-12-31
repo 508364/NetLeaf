@@ -237,8 +237,9 @@ Registered suites: `ModulesTest` / `FullTest` / `VariableSubstitutionTest` / `Al
 
 Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Features, API Reference, Examples, Troubleshooting, plus TLS/MQTT/Vue/IPC/Lang/LinkAgg/Extension topics). Full changelog: [CHANGELOG.md](CHANGELOG.md).
 
-## What's New in v3.1.2 (2026-12-23 ~ 2026-12-31)
+## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Reactor callbacks**: Linux and macOS discard stale events after a callback re-registers a descriptor or switches its read/write interest in the same batch.
 - **Windows Reactor**: fixed the first socket registration in the WSAPoll backend and prevented missed or stale events when callbacks remove and re-register sockets.
 - **Reactor scheduling**: bounded task batches and coalesced wakeups keep self-posting callbacks from starving I/O and timers. Stopped reactors reject new timers.
 - **IPC deadlines**: on Linux and macOS, competing accepts and reads retain their original timeout budget. A zero timeout probes without blocking. LinkAgg logs a warning and switches to threads on reactor wait failure.

@@ -12,6 +12,7 @@
 typedef struct nl_reactor_watch {
     nl_reactor_fd_t fd;
     uint32_t events;
+    uint32_t generation;
     nl_reactor_io_cb cb;
     void* user_data;
     struct nl_reactor_watch* next;
@@ -44,6 +45,7 @@ struct nl_reactor {
     nl_reactor_timer_t* timers;
     uint64_t active_timer;
     int cancel_active_timer;
+    uint32_t generation; /* owner 独占，0 保留给内部唤醒或无标签后端 */
 };
 
 int nl_reactor_backend_init(nl_reactor_t* r);
@@ -56,6 +58,6 @@ void nl_reactor_backend_wakeup(nl_reactor_t* r);
 /* 非阻塞地清空唤醒通道；由 owner 在取完任务后、进入等待前调用。 */
 void nl_reactor_backend_drain_wakeup(nl_reactor_t* r);
 
-void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events);
+void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events, uint32_t generation);
 
 #endif /* NL_REACTOR_INTERNAL_H */

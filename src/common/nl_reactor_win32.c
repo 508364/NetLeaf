@@ -208,7 +208,7 @@ int nl_reactor_backend_wait(nl_reactor_t* r, int timeout_ms) {
         if (p->revents & (POLLRDNORM | POLLRDBAND)) events |= NL_REACTOR_READ;
         if (p->revents & POLLWRNORM) events |= NL_REACTOR_WRITE;
         if (p->revents & (POLLERR | POLLHUP | POLLNVAL)) events |= NL_REACTOR_ERROR;
-        nl_reactor_dispatch(r, fd, events);
+        nl_reactor_dispatch(r, fd, events, 0); /* 槽位复用时已清除旧 revents */
     }
     return 0;
 }

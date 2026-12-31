@@ -118,16 +118,21 @@ int nl_reactor_backend_add(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events)
 #ifdef __APPLE__
     struct kevent ev[2];
     int n = 0;
-    if (events & NL_REACTOR_READ)
-        EV_SET(&ev[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    if (events & NL_REACTOR_WRITE)
-        EV_SET(&ev[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+    void* tag = (void*)(uintptr_t)r->generation;
+    if (events & NL_REACTOR_READ) {
+        EV_SET(&ev[n], (uintptr_t)fd, EVFILT_READ, EV_ADD, 0, 0, tag);
+        ++n;
+    }
+    if (events & NL_REACTOR_WRITE) {
+        EV_SET(&ev[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD, 0, 0, tag);
+        ++n;
+    }
     return n == 0 ? 0 : kevent(b->kqfd, ev, n, NULL, 0, NULL);
 #else
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = native_events(events) | EPOLLRDHUP;
-    ev.data.fd = (int)fd;
+    ev.data.u64 = ((uint64_t)r->generation << 32) | (uint32_t)fd;
     return epoll_ctl(b->epfd, EPOLL_CTL_ADD, (int)fd, &ev);
 #endif
 }
@@ -141,7 +146,7 @@ int nl_reactor_backend_mod(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events)
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = native_events(events) | EPOLLRDHUP;
-    ev.data.fd = (int)fd;
+    ev.data.u64 = ((uint64_t)r->generation << 32) | (uint32_t)fd;
     return epoll_ctl(b->epfd, EPOLL_CTL_MOD, (int)fd, &ev);
 #endif
 }
@@ -152,7 +157,11 @@ int nl_reactor_backend_del(nl_reactor_t* r, nl_reactor_fd_t fd) {
     struct kevent ev[2];
     EV_SET(&ev[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     EV_SET(&ev[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    return kevent(b->kqfd, ev, 2, NULL, 0, NULL);
+    /* 未注册 READ 时也必须尝试摘除 WRITE，否则可写事件会不断唤醒。 */
+    int rc = 0;
+    for (int i = 0; i < 2; ++i)
+        if (kevent(b->kqfd, &ev[i], 1, NULL, 0, NULL) < 0 && errno != ENOENT) rc = -1;
+    return rc;
 #else
     return epoll_ctl(b->epfd, EPOLL_CTL_DEL, (int)fd, NULL);
 #endif
@@ -183,7 +192,7 @@ int nl_reactor_backend_wait(nl_reactor_t* r, int timeout_ms) {
         if (ev->filter == EVFILT_READ) events |= NL_REACTOR_READ;
         if (ev->filter == EVFILT_WRITE) events |= NL_REACTOR_WRITE;
         if (ev->flags & (EV_ERROR | EV_EOF)) events |= NL_REACTOR_ERROR;
-        nl_reactor_dispatch(r, fd, events);
+        nl_reactor_dispatch(r, fd, events, (uint32_t)(uintptr_t)ev->udata);
     }
 #else
     int n = epoll_wait(b->epfd, (struct epoll_event*)b->events,
@@ -191,7 +200,7 @@ int nl_reactor_backend_wait(nl_reactor_t* r, int timeout_ms) {
     if (n < 0) return errno == EINTR ? 0 : -1;
     for (int i = 0; i < n; i++) {
         struct epoll_event* ev = &((struct epoll_event*)b->events)[i];
-        nl_reactor_fd_t fd = (nl_reactor_fd_t)ev->data.fd;
+        nl_reactor_fd_t fd = (nl_reactor_fd_t)(uint32_t)ev->data.u64;
         if (fd == b->wake_read) {
             char buf[128];
             while (read(b->wake_read, buf, sizeof(buf)) > 0) { }
@@ -201,7 +210,7 @@ int nl_reactor_backend_wait(nl_reactor_t* r, int timeout_ms) {
         if (ev->events & EPOLLIN) events |= NL_REACTOR_READ;
         if (ev->events & EPOLLOUT) events |= NL_REACTOR_WRITE;
         if (ev->events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) events |= NL_REACTOR_ERROR;
-        nl_reactor_dispatch(r, fd, events);
+        nl_reactor_dispatch(r, fd, events, (uint32_t)(ev->data.u64 >> 32));
     }
 #endif
     return 0;
