@@ -1821,6 +1821,9 @@ static void case_legacy_proxy_connect_timeout(void) {
     }
     snprintf(target, sizeof(target), "http://127.0.0.1:%d", up_port);
     nl_web_add_proxy(s, "/ok", target);
+    /* 同端口 .1 的队列已满，.2 未监听；请求只能快速失败，不应再试 .1。 */
+    snprintf(target, sizeof(target), "http://127.0.0.2:%d", stall_up_port);
+    nl_web_add_proxy(s, "/isolated", target);
     if (nl_web_start(s) != 0) {
         expect("legacy: start proxy server", 0);
         nl_web_destroy(s);
@@ -1837,6 +1840,13 @@ static void case_legacy_proxy_connect_timeout(void) {
         "GET /ok HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
         buf, sizeof(buf));
     expect("legacy: 正常反代 200", n > 0 && strstr(buf, "LEGACY-UP-OK") != NULL);
+
+    double isolated_start = nb_now_ms();
+    n = http_exchange(port,
+        "GET /isolated HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    expect("legacy: 同端口其他地址拒绝后不改投回环",
+           n > 0 && http_status(buf) == 502 && nb_now_ms() - isolated_start < 1500.0);
 
     /* b. 拒绝连接快速 502 */
     if (refuse_port > 0) {

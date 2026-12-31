@@ -2710,18 +2710,8 @@ static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
         port = def_port;
     }
 
-    /* 7a：统一走公共层限时建连（非阻塞 connect + poll 5s 总预算，多候选
-     * IPv4/IPv6 回退；成功后恢复阻塞并保留 5s 收发超时）。不再依赖
-     * SO_SNDTIMEO 对阻塞 connect 的平台差异语义，也不再只试首个候选地址。 */
+    /* 所有候选共享一次建连预算，失败不改投其他主机。 */
     int up_sock = nl_px_connect_timeout(host, port, 5);
-    if (up_sock < 0 && strcmp(host, "127.0.0.1") != 0 &&
-        strcmp(host, "localhost") != 0) {
-        /* 保持旧行为：解析失败按本机回环再试一次（本地反代场景）。
-         * 仅对非回环目标重试——目标本就是回环时重试同一地址只会把
-         * 建连预算翻倍（挂起上游 5s→10s），无意义。 */
-        up_sock = nl_px_connect_timeout("127.0.0.1", port, 5);
-        if (up_sock < 0) return -1;
-    }
     if (up_sock < 0) return -1;
 
     // 完成反代：HTTPS 上游需要 TLS 会话能力。契约由公共层统一探测与描述，
@@ -5329,66 +5319,7 @@ static int pr_nb_connect_fast(const char* host, int port, int* out_fd) {
     return 2;
 }
 
-/* 解析并发起非阻塞连接（含 getaddrinfo，可能阻塞 —— 仅在解析线程或回退
- * 路径调用）。返回 0=已连接（*out_fd 可用）、1=EINPROGRESS、-1=失败。
- * loopback_fallback 保持 proxy 原行为：解析失败时回退 127.0.0.1。 */
-static int pr_nb_connect(const char* host, int port, int loopback_fallback, int* out_fd) {
-    *out_fd = -1;
-    if (!host || !host[0] || port <= 0 || port > 65535) return -1;
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
-        res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-        if (!loopback_fallback ||
-            getaddrinfo("127.0.0.1", portbuf, &hints, &res) != 0 || !res)
-            return -1;
-    }
-    int fd = -1;
-    int rc = -1;
-    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int r = pr_nb_connect_addr(ai->ai_addr, ai->ai_addrlen, &fd);
-        if (r == 0) { rc = 0; break; }
-        if (r == 1) {
-            /* 多候选：EINPROGRESS 后先短 poll 判快速失败/成功再决定是否交给引擎
-             * CONNECTING。系统解析常把 localhost 的 ::1 排在前（目标仅监听 IPv4
-             * 时 ::1 会被 RST），原逻辑在第一个 EINPROGRESS 处即停用该地址，
-             * 导致可用候选被忽略、最终 502。快速失败则继续下一候选；短窗未决
-             * 才交引擎按 5s 预算等待（不长时间占用解析线程）。 */
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int pr;
-            do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
-            if (pr > 0) {
-                int err = 0;
-                socklen_t el = sizeof(err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) {
-                    rc = 0;
-                    break;
-                }
-                close(fd);
-                fd = -1;
-                continue;
-            }
-            rc = 1;
-            break;
-        }
-    }
-    freeaddrinfo(res);
-    if (fd < 0) return -1;
-    *out_fd = fd;
-    return rc;
-}
+#include "../common/nl_web_connect_posix.inc.c"
 
 /* 按路由下标复制协议与上游地址（持锁，避免解锁后解引用共享路由）。 */
 static int pr_route_copy_by_idx(nl_web_engine_t* eng, int ridx, int* out_proto,
@@ -5708,7 +5639,6 @@ typedef struct pr_dns_job {
     struct pr_dns_job* next;
     char host[512];
     int  port;
-    int  fallback;    // 解析失败回退 127.0.0.1（同 pr_nb_connect 语义）
     int  is_tunnel;   // 1=CONNECT 隧道；0=反代路由
     int  idx;         // 槽位号
     int  rc;          // 结果：0=已连 / 1=EINPROGRESS / -1=失败
@@ -5732,7 +5662,7 @@ static void* pr_dns_thread_main(void* param) {
         pthread_mutex_unlock(&eng->pr_dns_mu);
 
         int fd = -1;
-        int rc = pr_nb_connect(job->host, job->port, job->fallback, &fd);
+        int rc = pr_nb_connect(job->host, job->port, &fd);
         job->rc = rc;
         job->fd = fd;
 
@@ -5756,7 +5686,7 @@ static void* pr_dns_thread_main(void* param) {
 /* 挂起槽位并发起异步解析。返回 0=已入队（调用方直接返回等待结果），
  * -1=无法异步（线程未启动/参数非法/内存不足），由调用方回退同步建连。 */
 static int pr_dns_start(nl_web_engine_t* eng, int idx, int is_tunnel,
-                        const char* host, int port, int fallback) {
+                        const char* host, int port) {
     if (!eng->pr_dns_thr_started || !eng->pr_dns_req || !eng->pr_dns_mu_init)
         return -1;
     if (!host || !host[0] || port <= 0 || port > 65535) return -1;
@@ -5766,7 +5696,6 @@ static int pr_dns_start(nl_web_engine_t* eng, int idx, int is_tunnel,
     if (!job) return -1;
     memcpy(job->host, host, hl + 1);
     job->port = port;
-    job->fallback = fallback;
     job->is_tunnel = is_tunnel;
     job->idx = idx;
     job->fd = -1;
@@ -5969,9 +5898,9 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             int ufd = -1;
             int nb = pr_nb_connect_fast(thost, tport, &ufd);
             if (nb == 2) {
-                if (pr_dns_start(eng, idx, 1, thost, tport, 0) == 0)
+                if (pr_dns_start(eng, idx, 1, thost, tport) == 0)
                     return 0;
-                nb = pr_nb_connect(thost, tport, 0, &ufd);   /* 线程未就绪：回退同步 */
+                nb = pr_nb_connect(thost, tport, &ufd);   /* 线程未就绪：回退同步 */
             }
             if (nb < 0) {
                 send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
@@ -6349,9 +6278,9 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             /* 第133轮：数字地址直接连；域名交给解析线程（槽位挂起等待唤醒） */
             int nb = pr_nb_connect_fast(up_host, up_port, &ufd);
             if (nb == 2) {
-                if (pr_dns_start(eng, idx, 0, up_host, up_port, 1) == 0)
+                if (pr_dns_start(eng, idx, 0, up_host, up_port) == 0)
                     return 0;
-                nb = pr_nb_connect(up_host, up_port, 1, &ufd);   /* 线程未就绪：回退同步 */
+                nb = pr_nb_connect(up_host, up_port, &ufd);   /* 线程未就绪：回退同步 */
             }
             if (nb < 0) { pr_proxy_fail(eng, idx, 1); return 0; }
             if (nb == 1) {

@@ -3943,64 +3943,7 @@ static int pr_nb_connect_fast(const char* host, int port, int* out_fd) {
     return 2;
 }
 
-/* 解析并发起非阻塞连接（含 getaddrinfo，可能阻塞 —— 仅在解析线程或回退
- * 路径调用）。返回 0=已连接、1=EINPROGRESS、-1=失败。
- * loopback_fallback 保持 proxy 原行为：解析失败时回退 127.0.0.1。 */
-static int pr_nb_connect(const char* host, int port, int loopback_fallback, int* out_fd) {
-    *out_fd = -1;
-    if (!host || !host[0] || port <= 0 || port > 65535) return -1;
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICSERV;
-    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
-        res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-        if (!loopback_fallback ||
-            getaddrinfo("127.0.0.1", portbuf, &hints, &res) != 0 || !res)
-            return -1;
-    }
-    int fd = -1;
-    int rc = -1;
-    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int r = pr_nb_connect_addr(ai->ai_addr, ai->ai_addrlen, &fd);
-        if (r == 0) { rc = 0; break; }
-        if (r == 1) {
-            /* 多候选：EINPROGRESS 后先短 poll 判快速失败/成功再决定是否交给引擎
-             * CONNECTING，避免第一个候选被拒（如 localhost 的 ::1 而目标仅监听
-             * IPv4）时忽略后续可用候选。 */
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int pr;
-            do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
-            if (pr > 0) {
-                int err = 0;
-                socklen_t el = sizeof(err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) {
-                    rc = 0;
-                    break;
-                }
-                close(fd);
-                fd = -1;
-                continue;
-            }
-            rc = 1;
-            break;
-        }
-    }
-    freeaddrinfo(res);
-    if (fd < 0) return -1;
-    *out_fd = fd;
-    return rc;
-}
+#include "../common/nl_web_connect_posix.inc.c"
 
 /* 上游建连/准备失败：关闭两端并回收槽位。send_err 非 0 时先向客户端回 502
  * （CONNECT 已发 200 后的失败不再叠加错误响应）。 */
@@ -4239,7 +4182,6 @@ typedef struct pr_dns_job {
     struct pr_dns_job* next;
     char host[512];
     int  port;
-    int  fallback;    // 解析失败回退 127.0.0.1（同 pr_nb_connect 语义）
     int  is_tunnel;   // 1=CONNECT 隧道；0=反代路由
     int  idx;         // 槽位号
     int  rc;          // 结果：0=已连 / 1=EINPROGRESS / -1=失败
@@ -4263,7 +4205,7 @@ static void* pr_dns_thread_main(void* param) {
         pthread_mutex_unlock(&eng->pr_dns_mu);
 
         int fd = -1;
-        int rc = pr_nb_connect(job->host, job->port, job->fallback, &fd);
+        int rc = pr_nb_connect(job->host, job->port, &fd);
         job->rc = rc;
         job->fd = fd;
 
@@ -4287,7 +4229,7 @@ static void* pr_dns_thread_main(void* param) {
 /* 挂起槽位并发起异步解析。返回 0=已入队（调用方直接返回等待结果），
  * -1=无法异步（线程未启动/参数非法/内存不足），由调用方回退同步建连。 */
 static int pr_dns_start(nl_web_macos_engine_t* eng, int idx, int is_tunnel,
-                        const char* host, int port, int fallback) {
+                        const char* host, int port) {
     if (!eng->pr_dns_thr_started || !eng->pr_dns_req || !eng->pr_dns_mu_init)
         return -1;
     if (!host || !host[0] || port <= 0 || port > 65535) return -1;
@@ -4297,7 +4239,6 @@ static int pr_dns_start(nl_web_macos_engine_t* eng, int idx, int is_tunnel,
     if (!job) return -1;
     memcpy(job->host, host, hl + 1);
     job->port = port;
-    job->fallback = fallback;
     job->is_tunnel = is_tunnel;
     job->idx = idx;
     job->fd = -1;
@@ -5991,15 +5932,8 @@ static int nl_proxy_connect_upstream(const nl_web_route_t* route) {
         port = def_port;
     }
 
-    /* 7a：与 Linux 同构——公共层限时建连（非阻塞 connect + 5s 预算，
-     * 多候选回退），失败按本机回环再试一次（保持旧行为）。 */
+    /* 所有候选共享一次建连预算，失败不改投其他主机。 */
     int up_sock = nl_px_connect_timeout(host, port, 5);
-    if (up_sock < 0 && strcmp(host, "127.0.0.1") != 0 &&
-        strcmp(host, "localhost") != 0) {
-        /* 仅对非回环目标重试（回环重试同地址只会翻倍建连预算） */
-        up_sock = nl_px_connect_timeout("127.0.0.1", port, 5);
-        if (up_sock < 0) return -1;
-    }
     if (up_sock < 0) return -1;
 
     // 完成反代：HTTPS 上游需要 TLS 会话能力。契约由公共层统一探测与描述，

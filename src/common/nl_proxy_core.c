@@ -8,6 +8,7 @@
 #endif
 
 #include "nl_proxy_core.h"
+#include "nl_px_io.h"
 #include "nl_upload.h"
 #include "nl_uri.h"
 /* 第206轮去重：nl_px_parse_method 需要 nl_http_method_t（NL_METHOD_*）。
@@ -29,7 +30,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
-#include <poll.h>
+#include <limits.h>
 #include <time.h>
 #endif
 
@@ -1311,6 +1312,8 @@ int nl_px_connect_timeout(const char* host, int port, int timeout_sec) {
                      + (int64_t)timeout_sec * 1000;
     int fd = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        if ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 >= deadline) break;
         int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) continue;
         int fl = fcntl(s, F_GETFL, 0);
@@ -1323,12 +1326,7 @@ int nl_px_connect_timeout(const char* host, int port, int timeout_sec) {
             int64_t left = deadline
                          - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
             if (left > 0) {
-                struct pollfd pfd;
-                pfd.fd = s;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                int pr;
-                do { pr = poll(&pfd, 1, (int)left); } while (pr < 0 && errno == EINTR);
+                int pr = nl_px_wait_fd(s, NL_PX_WANT_WRITE, left > INT_MAX ? INT_MAX : (int)left);
                 if (pr > 0) {
                     int err = 0;
                     socklen_t el = sizeof(err);
@@ -1338,12 +1336,15 @@ int nl_px_connect_timeout(const char* host, int port, int timeout_sec) {
             }
         }
         if (ok) {
-            fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
+            if (fcntl(s, F_SETFL, fl & ~O_NONBLOCK) < 0) { close(s); continue; }
             struct timeval tv;
             tv.tv_sec = timeout_sec;
             tv.tv_usec = 0;
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+                close(s);
+                continue;
+            }
             fd = s;
             break;
         }
