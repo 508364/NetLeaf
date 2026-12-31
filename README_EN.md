@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-31)
 
+- **Web engine autoscaling**: Linux and macOS now recheck saturated instances after the scale-up cooldown, even when a paused listener can no longer report new accepts. No configuration change is needed.
 - **Cleartext HTTP/2 bridge**: up to 32 replay workers per session pick up queued streams directly, skip cancelled requests and exit when the queue empties. Request headers and bodies are released after processing rather than at disconnect.
 - **H2 reverse proxy**: with `NETLEAF_WEB_TLS_EVENT=1`, partial writes resume at the last sent byte instead of truncating or replaying responses. Fixed a premature IOCP context check during Windows Web engine startup.
 - **LinkAgg startup and shutdown**: a warning identifies the component, port and failed setup step before falling back to threads. If the IPC pool is unavailable, in-process pulls still work. Fixed cleanup on timeout, disconnect and late replies. HTTP forwarding now counts toward the frontend connection limit.

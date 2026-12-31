@@ -5869,7 +5869,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     eng->free = NULL;
     eng->pr_up = NULL;
     eng->pr_up_key = NULL;
-    eng->cap = 0;
+    __atomic_store_n(&eng->cap, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&eng->count, 0, __ATOMIC_RELAXED);   // 第188轮：与监督线程读侧配对
 }
 
@@ -6867,9 +6867,8 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
     int sk = nl_web_engine_listen(s, opt);
     if (sk < 0) return -1;
 
-    int live = nl_web_engine_slots_used(s) + 1;
     int total = s->max_conns_cfg > 0 ? s->max_conns_cfg : nl_web_proxy_ring_capacity();
-    int per_cap = total / (live > 0 ? live : 1);
+    int per_cap = total / s->engine_count; /* 与首实例按伸缩上限均分 */
     if (per_cap < 64) per_cap = 64;
     if (per_cap > 4096) per_cap = 4096;
 
@@ -6879,6 +6878,7 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
     e->kqfd = -1;
     e->sock = sk;
     e->idx = slot;
+    e->mig_to = -1;
     e->scale_state = 1;
 
     struct pr_engine_thread_arg* a =
@@ -6904,6 +6904,7 @@ static int nl_web_engine_scale_up(nl_web_server_t* s) {
             if (i == slot) continue;
             if (s->engines[i].scale_state != 1) continue;
             int c = __atomic_load_n(&s->engines[i].count, __ATOMIC_RELAXED);
+            if (nl_px_engine_full(c, &s->engines[i].cap)) { best = c; src = i; break; }
             if (c > best) { best = c; src = i; }
         }
         if (src >= 0 && best > 0) {
@@ -7002,8 +7003,10 @@ static void* nl_web_engine_scaler(void* arg) {
              * 计数仍计入保持单调，配合下方负差钳0 双保险 */
             ac_total += __atomic_load_n(&e->accept_total, __ATOMIC_RELAXED);
             if (e->scale_state != 1) continue;
-            total += __atomic_load_n(&e->count, __ATOMIC_RELAXED);
-            over += __atomic_exchange_n(&e->overload, 0, __ATOMIC_RELAXED);
+            int count = __atomic_load_n(&e->count, __ATOMIC_RELAXED);
+            total += count;
+            if (__atomic_exchange_n(&e->overload, 0, __ATOMIC_RELAXED) ||
+                nl_px_engine_full(count, &e->cap)) over = 1;
         }
         /* 第103轮阶段一：扩容信号由"活跃连接总数≥16"改为"新连接到达速率"
          * —— keep-alive 长连接稳态下活跃数恒高但无新连接（旧信号持续误判
@@ -7158,6 +7161,7 @@ int nl_web_start(nl_web_server_t* server) {
             a->listen_fd = listen_fds[i];
             a->ring_cap = per_cap;
             a->index = i;
+            server->engines[i].mig_to = -1;
             if (nl_thread_create(&server->engine_threads[i], nl_web_proxy_engine_thread_multi, a) != 0) {
                 free(a);
                 for (int j = i; j < sock_cnt; j++) {

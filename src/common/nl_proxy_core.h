@@ -365,6 +365,12 @@ int nl_px_tls_tunnel_run(intptr_t client_fd, intptr_t upstream_fd,
 /* 代理连接槽容量：按逻辑核数 × 64，下限 64、上限 4096。 */
 NL_API int nl_px_ring_capacity_from_cpus(int ncpu);
 
+/* 监听暂停后 accept 计数不再增加。满槽是持续状态，不能只依赖一次性计数。 */
+static inline int nl_px_engine_full(int count, const int* cap) {
+    int limit = __atomic_load_n(cap, __ATOMIC_ACQUIRE);
+    return limit > 0 && count >= limit;
+}
+
 /* 直连 TCP 目标（getaddrinfo → socket → connect，逐地址族尝试 IPv4/IPv6），
  * 设置 timeout_sec 收发超时防挂死；成功返回 fd（阻塞态），失败返回 -1。
  * POSIX 路径（Linux/macOS）共用；Windows 由平台 SOCKET 实现处理。 */
