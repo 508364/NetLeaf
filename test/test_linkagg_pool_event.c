@@ -41,6 +41,27 @@
 #endif
 
 static int g_total = 0, g_pass = 0;
+#ifdef __linux__
+/* DROP 后仅对第一份 503 注入短写和 EAGAIN，确保可写回调能再入并完成。 */
+static int status_stage;
+static __thread int status_fd = -1;
+ssize_t send(int fd, const void* p, size_t n, int flags) {
+    int stage = __atomic_load_n(&status_stage, __ATOMIC_RELAXED);
+    if (stage == 1 && n > 12 && !memcmp(p, "HTTP/1.1 503", 12)) {
+        status_fd = fd;
+        n = 5;
+        __atomic_store_n(&status_stage, 2, __ATOMIC_RELAXED);
+    } else if (fd == status_fd && stage == 2) {
+        __atomic_store_n(&status_stage, 3, __ATOMIC_RELAXED);
+        errno = EAGAIN;
+        return -1;
+    } else if (fd == status_fd && stage == 3) {
+        __atomic_store_n(&status_stage, 4, __ATOMIC_RELAXED);
+        status_fd = -1;
+    }
+    return sendto(fd, p, n, flags, NULL, 0);
+}
+#endif
 static int mismatch_logs;
 static void capture(nl_log_level_t level, const char* msg, void* arg) {
     (void)arg;
@@ -273,10 +294,17 @@ int main(void) {
         expect("d: ITEM", rc == 1);
         char cmd[128];
         snprintf(cmd, sizeof(cmd), "DROP %llu 0\n", id);
+#ifdef __linux__
+        __atomic_store_n(&status_stage, 1, __ATOMIC_RELAXED);
+#endif
         expect("d: DROP", rc == 1 && host_send(&h, cmd) == 0);
         char buf[1024];
         int n = c >= 0 ? read_all(c, buf, sizeof(buf)) : 0;
-        expect("d: 客户端 503（abort 语义）", n > 0 && strstr(buf, "503") != NULL);
+        expect("d: 完整且唯一的 503", n > 0 && !strcmp(buf,
+               "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+#ifdef __linux__
+        expect("d: 短写和 EAGAIN 后续发", __atomic_load_n(&status_stage, __ATOMIC_RELAXED) == 4);
+#endif
         if (c >= 0) close(c);
         host_close(&h);
     }

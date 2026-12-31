@@ -239,7 +239,7 @@ static intptr_t nl_lagg_listen_socket(int port) {
         NL_LAGG_SOCK_CLOSE(s);
         return -1;
     }
-    nl_lagg_set_nonblocking(s, 1);
+    if (nl_lagg_set_nonblocking(s, 1) != 0) { NL_LAGG_SOCK_CLOSE(s); return -1; }
     return (intptr_t)s;
 }
 
@@ -1120,19 +1120,43 @@ static void nl_lagg_fe_close(nl_lagg_fe_conn_t* c) {
     free(c->rbuf); free(c->wbuf); free(c);
 }
 
-static void nl_lagg_fe_send_status(nl_lagg_fe_conn_t* c, int code, const char* reason) {
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf),
-                     "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                     code, reason ? reason : "");
-    if (n > 0) (void)nl_lagg_send_all_timeout(NULL, c->sock, buf, (size_t)n, 1000);
+static const char nl_lagg_503[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const char nl_lagg_502[] = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/* 停止或超限时不再接纳等待写的连接，不能让慢客户端占住 owner。 */
+static void nl_lagg_fe_reject(nl_lagg_sock_t sock) {
+    (void)send(sock, nl_lagg_503, (int)sizeof(nl_lagg_503)-1, 0);
+}
+
+static void nl_lagg_fe_start_write(nl_lagg_fe_conn_t* c, char* resp, size_t len, int try_now);
+
+/* 接管 c：正常错误响应直接尝试发送，只有写不完才分配余量并挂 WRITE。 */
+static void nl_lagg_fe_status(nl_lagg_fe_conn_t* c, int code) {
+    const char* buf = code == 502 ? nl_lagg_502 : nl_lagg_503;
+    int len = (int)(code == 502 ? sizeof(nl_lagg_502) : sizeof(nl_lagg_503))-1;
+    int n = (int)send(c->sock, buf, len, 0);
+    if (!n) { nl_lagg_fe_close(c); return; }
+    if (n < 0) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR) n = 0;
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) n = 0;
+#endif
+    }
+    if (n < 0 || n == len) { nl_lagg_fe_close(c); return; }
+    char* rest = (char*)malloc((size_t)(len-n));
+    if (!rest) { nl_lagg_fe_close(c); return; }
+    memcpy(rest, buf+n, (size_t)(len-n));
+    if (c->phase == FE_READ) nl_reactor_del(c->server->fe_reactor, (nl_reactor_fd_t)c->sock);
+    nl_lagg_fe_start_write(c, rest, (size_t)(len-n), 0);
 }
 
 // 请求读完整后的分派（owner 线程）
 static void nl_lagg_fe_dispatch(nl_lagg_fe_conn_t* c) {
     nl_lagg_server_t* s = c->server;
     nl_lagg_backend_t* b = nl_lagg_select_backend(s);
-    if (!b) { nl_lagg_fe_send_status(c, 503, "Service Unavailable"); nl_lagg_fe_close(c); return; }
+    if (!b) { nl_lagg_fe_status(c, 503); return; }
     if (b->type == NL_BACKEND_HTTP) {
         // HTTP 后端：转发是阻塞限时流程，交给独立线程（与线程模式一致），
         // 连接从事件表摘除但 fd 所有权转交线程。
@@ -1150,7 +1174,7 @@ static void nl_lagg_fe_dispatch(nl_lagg_fe_conn_t* c) {
     }
     // 拉取型：入池等宿主响应（零线程等待）
     nl_lagg_request_t* req = (nl_lagg_request_t*)calloc(1, sizeof(*req));
-    if (!req) { nl_lagg_release_backend(s, b); nl_lagg_fe_send_status(c, 503, "Service Unavailable"); nl_lagg_fe_close(c); return; }
+    if (!req) { nl_lagg_release_backend(s, b); nl_lagg_fe_status(c, 503); return; }
     NL_LAGG_MUTEX_INIT(&req->mutex);
     NL_LAGG_COND_INIT(&req->cond);
     req->server = s; req->backend = b;
@@ -1238,7 +1262,7 @@ static void nl_lagg_fe_on_write(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, u
 }
 
 // 进入写响应阶段
-static void nl_lagg_fe_start_write(nl_lagg_fe_conn_t* c, char* resp, size_t len) {
+static void nl_lagg_fe_start_write(nl_lagg_fe_conn_t* c, char* resp, size_t len, int try_now) {
     c->wbuf = resp; c->wlen = len; c->woff = 0;
     c->phase = FE_WRITE;
     c->last_ms = nl_lagg_now_ms();
@@ -1246,7 +1270,7 @@ static void nl_lagg_fe_start_write(nl_lagg_fe_conn_t* c, char* resp, size_t len)
                        NL_REACTOR_WRITE, nl_lagg_fe_on_write, c) != NL_REACTOR_OK) {
         nl_lagg_fe_close(c); return;
     }
-    nl_lagg_fe_on_write(c->server->fe_reactor, (nl_reactor_fd_t)c->sock, c, NL_REACTOR_WRITE);
+    if (try_now) nl_lagg_fe_on_write(c->server->fe_reactor, (nl_reactor_fd_t)c->sock, c, NL_REACTOR_WRITE);
 }
 
 // 周期 tick（owner 线程）：检查等待响应/空闲超时/停止
@@ -1259,7 +1283,7 @@ static void nl_lagg_fe_tick(nl_reactor_t* r, void* ud) {
     while (c) {
         nl_lagg_fe_conn_t* nx = c->next;
         if (!running) {
-            if (c->phase == FE_WAIT_RESP) nl_lagg_fe_send_status(c, 503, "Service Unavailable");
+            if (c->phase == FE_WAIT_RESP) nl_lagg_fe_reject(c->sock);
             nl_lagg_fe_close(c); c = nx; continue;
         }
         if (c->phase == FE_WAIT_RESP) {
@@ -1278,17 +1302,15 @@ static void nl_lagg_fe_tick(nl_reactor_t* r, void* ud) {
                 c->req = NULL;
                 if (free_after) nl_lagg_request_destroy(req);
                 if (resp && resp_len > 0) {
-                    nl_lagg_fe_start_write(c, resp, resp_len);
+                    nl_lagg_fe_start_write(c, resp, resp_len, 1);
                 } else {
                     free(resp);
-                    nl_lagg_fe_send_status(c, 502, "Bad Gateway");
-                    nl_lagg_fe_close(c);
+                    nl_lagg_fe_status(c, 502);
                 }
                 c = nx; continue;
             }
             if (aborted) { /* fe_close 释放剩余的客户端引用 */
-                nl_lagg_fe_send_status(c, 503, "Service Unavailable");
-                nl_lagg_fe_close(c); c = nx; continue;
+                nl_lagg_fe_status(c, 503); c = nx; continue;
             }
             long long elapsed = now - c->wait_start;
             if (elapsed >= s->pull_timeout_ms) {
@@ -1299,8 +1321,7 @@ static void nl_lagg_fe_tick(nl_reactor_t* r, void* ud) {
                     if (c->backend == NULL && req->backend) nl_lagg_backend_mark_failed(s, req->backend);
                     nl_lagg_abort_request(s, req); /* 可能释放最后一个引用 */
                     NL_LAGG_MUTEX_LOCK(&s->mutex); s->failed_requests++; NL_LAGG_MUTEX_UNLOCK(&s->mutex);
-                    nl_lagg_fe_send_status(c, 503, "Service Unavailable");
-                    nl_lagg_fe_close(c);
+                    nl_lagg_fe_status(c, 503);
                 }
             }
         } else if (now - c->last_ms >= NL_LAGG_RECV_TIMEOUT_MS) {
@@ -1378,13 +1399,12 @@ static void nl_lagg_fe_on_accept(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, 
             over = s->active_conns >= cap; /* 包含已移交 HTTP 转发线程的连接 */
             NL_LAGG_MUTEX_UNLOCK(&s->mutex);
         }
+        if (nl_lagg_set_nonblocking(cs, 1) != 0) { NL_LAGG_SOCK_CLOSE(cs); continue; }
         if (over) {
-            nl_lagg_set_nonblocking(cs, 1);
-            nl_lagg_send_status(cs, 503, "Service Unavailable");
+            nl_lagg_fe_reject(cs);
             NL_LAGG_SOCK_CLOSE(cs);
             continue;
         }
-        nl_lagg_set_nonblocking(cs, 1);
         if (s->on_connect) s->on_connect((int)cs, s->user_data);
         nl_lagg_fe_conn_t* c = (nl_lagg_fe_conn_t*)calloc(1, sizeof(*c));
         if (!c) { NL_LAGG_SOCK_CLOSE(cs); continue; }
@@ -1428,6 +1448,20 @@ fail:
     return 0;
 }
 
+/* 永久等待错误不能原地重试。由 owner 清理现有连接后切换到线程入口；
+ * 已发布 reactor 仍由 stop 在 join 后销毁，避免与并发唤醒竞争。 */
+static int nl_lagg_event_loop(nl_lagg_server_t* s, nl_reactor_t* r, const char* name) {
+    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
+        int rc = nl_reactor_run_once(r, 200);
+        if (rc == NL_REACTOR_OK) continue;
+        if (rc == NL_REACTOR_STOPPED || !__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
+        nl_log(NL_LOG_WARN, "LinkAgg: %s reactor failed to wait (port=%d, rc=%d); falling back to thread mode",
+               name, s->port, rc);
+        return 1;
+    }
+    return 0;
+}
+
 // 事件模式前端线程入口（替代 nl_lagg_conn_accept_entry）
 NL_LAGG_THREAD_FN(nl_lagg_fe_event_entry) {
     nl_lagg_server_t* s = (nl_lagg_server_t*)arg;
@@ -1436,16 +1470,15 @@ NL_LAGG_THREAD_FN(nl_lagg_fe_event_entry) {
         nl_lagg_conn_accept_entry(s);
         NL_LAGG_THREAD_RET;
     }
-    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED) || s->fe_conn_count > 0) {
-        if (nl_reactor_run_once(s->fe_reactor, 200) == NL_REACTOR_STOPPED) break;
-    }
+    int fallback = nl_lagg_event_loop(s, s->fe_reactor, "frontend");
     // 收尾：等待宿主响应的连接先补发 503（外部 nl_reactor_stop 会让
     // run_once 直接返回 STOPPED，tick 可能没机会执行——不能依赖 tick），
     // 再统一关闭全部剩余连接。
     for (nl_lagg_fe_conn_t* c = s->fe_conns; c; c = c->next) {
-        if (c->phase == FE_WAIT_RESP) nl_lagg_fe_send_status(c, 503, "Service Unavailable");
+        if (c->phase == FE_WAIT_RESP) nl_lagg_fe_reject(c->sock);
     }
     while (s->fe_conns) nl_lagg_fe_close(s->fe_conns);
+    if (fallback) nl_lagg_conn_accept_entry(s);
     NL_LAGG_THREAD_RET;
 }
 
@@ -2037,7 +2070,9 @@ static void nl_lagg_pe_on_accept(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, 
         if (nl_ipc_accept_timeout(s->pool_ipc, &conn, 0) != 0 || !conn) return;
         if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) { nl_ipc_close_nowait(conn); return; }
         nl_ipc_conn_t* ic = (nl_ipc_conn_t*)conn;
-        nl_lagg_set_nonblocking((nl_lagg_sock_t)ic->sock_fd, 1);
+        if (nl_lagg_set_nonblocking((nl_lagg_sock_t)ic->sock_fd, 1) != 0) {
+            nl_ipc_close_nowait(conn); continue;
+        }
         nl_lagg_pool_ev_t* c = (nl_lagg_pool_ev_t*)calloc(1, sizeof(*c));
         if (!c) { nl_ipc_close_nowait(conn); continue; }
         c->server = s; c->conn = ic; c->fd = ic->sock_fd;
@@ -2085,10 +2120,9 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_event_entry) {
         nl_lagg_pool_accept_thread(s);
         NL_LAGG_THREAD_RET;
     }
-    while (__atomic_load_n(&s->running, __ATOMIC_RELAXED) || s->pool_ev_count > 0) {
-        if (nl_reactor_run_once(s->pool_reactor, 200) == NL_REACTOR_STOPPED) break;
-    }
+    int fallback = nl_lagg_event_loop(s, s->pool_reactor, "pool");
     while (s->pool_evs) nl_lagg_pe_close(s->pool_evs);
+    if (fallback) nl_lagg_pool_accept_thread(s);
     NL_LAGG_THREAD_RET;
 }
 #endif /* !_WIN32 */

@@ -97,11 +97,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME LinkAggFallbackTest COMMAND test_linkagg_fallback)
     set_tests_properties(LinkAggFallbackTest PROPERTIES
         ENVIRONMENT "NETLEAF_LINKAGG_EVENT=1" TIMEOUT 60 RUN_SERIAL TRUE)
+    add_executable(test_linkagg_wait_failure test_linkagg_pull.c)
+    set_target_properties(test_linkagg_wait_failure PROPERTIES ENABLE_EXPORTS ON)
+    target_compile_definitions(test_linkagg_wait_failure PRIVATE NL_TEST_WAIT_FAILURE)
+    target_link_libraries(test_linkagg_wait_failure PRIVATE
+        netleaf_core ${NL_TEST_LANG_LINKS} netleaf_ipc netleaf_linkagg)
+    add_test(NAME LinkAggWaitFailureTest COMMAND test_linkagg_wait_failure)
+    set_tests_properties(LinkAggWaitFailureTest PROPERTIES
+        ENVIRONMENT "NETLEAF_LINKAGG_EVENT=1" TIMEOUT 30 RUN_SERIAL TRUE)
 endif()
 
 # 6k：池服务宿主连接事件化端到端回归（POSIX；Windows 命名管道保持线程）
 if(NOT WIN32)
     add_executable(test_linkagg_pool_event test_linkagg_pool_event.c)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(test_linkagg_pool_event PROPERTIES ENABLE_EXPORTS ON)
+    endif()
     target_link_libraries(test_linkagg_pool_event PRIVATE
         netleaf_core ${NL_TEST_LANG_LINKS} netleaf_ipc netleaf_linkagg)
     add_test(NAME LinkAggPoolEventTest COMMAND test_linkagg_pool_event)

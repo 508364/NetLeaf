@@ -20,21 +20,32 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef NL_TEST_TIMER_FAILURE
+#if defined(NL_TEST_TIMER_FAILURE) || defined(NL_TEST_WAIT_FAILURE)
 #include "netleaf.h"
 #include "../src/common/nl_reactor.h"
 /* 仅故障测试可执行文件覆盖动态符号，不给运行库增加测试开关。 */
 static int fe_fallback, pool_fallback;
+#ifdef NL_TEST_WAIT_FAILURE
+static __thread int wait_calls;
+int nl_reactor_run_once(nl_reactor_t* r, int timeout_ms) {
+    (void)r; (void)timeout_ms;
+    if (++wait_calls > 1) { fprintf(stderr,"FAIL: retry after reactor failure\n"); abort(); }
+    return NL_REACTOR_FAIL;
+}
+#define NL_FAILURE_STAGE "wait"
+#else
+#define NL_FAILURE_STAGE "schedule timer"
 uint64_t nl_reactor_call_every(nl_reactor_t* r, int ms, nl_reactor_task_cb cb, void* ud) {
     (void)r; (void)ms; (void)cb; (void)ud;
     return 0;
 }
+#endif
 static void capture_fallback(nl_log_level_t level, const char* msg, void* ud) {
     (void)ud;
     if (level != NL_LOG_WARN || !strstr(msg, "falling back to thread mode")) return;
-    if (strstr(msg, "frontend reactor failed to schedule timer"))
+    if (strstr(msg, "frontend reactor failed to " NL_FAILURE_STAGE))
         __atomic_store_n(&fe_fallback, 1, __ATOMIC_RELAXED);
-    if (strstr(msg, "pool reactor failed to schedule timer"))
+    if (strstr(msg, "pool reactor failed to " NL_FAILURE_STAGE))
         __atomic_store_n(&pool_fallback, 1, __ATOMIC_RELAXED);
 }
 #endif
@@ -183,7 +194,7 @@ static int read_all(test_sock_t s, char* buf, int cap) {
 }
 
 int main(void) {
-#ifdef NL_TEST_TIMER_FAILURE
+#if defined(NL_TEST_TIMER_FAILURE) || defined(NL_TEST_WAIT_FAILURE)
     nl_log_set_callback(capture_fallback, NULL);
 #endif
     if (net_init() != 0) {
@@ -695,11 +706,11 @@ int main(void) {
 
     nl_lagg_destroy(server);
 
-#ifdef NL_TEST_TIMER_FAILURE
+#if defined(NL_TEST_TIMER_FAILURE) || defined(NL_TEST_WAIT_FAILURE)
     nl_log_set_callback(NULL, NULL);
     if (!__atomic_load_n(&fe_fallback, __ATOMIC_RELAXED) ||
         !__atomic_load_n(&pool_fallback, __ATOMIC_RELAXED)) {
-        printf("FAIL: missing frontend or pool timer fallback warning\n");
+        printf("FAIL: missing frontend or pool fallback warning: %s\n", NL_FAILURE_STAGE);
         failures++;
     }
 #endif
