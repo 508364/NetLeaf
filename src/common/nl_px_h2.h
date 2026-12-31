@@ -99,6 +99,11 @@ nl_px_h2u_ev_t* nl_px_h2u_ev_create(intptr_t upstream_fd, void* tls_conn,
 int  nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev);
 /* DONE 后有效：返回完整 HTTP/1.1 响应（头+体），*len 为总长；ERR 返回 NULL */
 const char* nl_px_h2u_ev_response(nl_px_h2u_ev_t* ev, size_t* len);
+/* 客户端必须非阻塞。每轮至多一次 send；返回 DONE 表示下游也已全部写完。
+ * ERR 仅表示交换失败（可回 502），CLIENT_ERR 时不得追加第二个响应。 */
+#define NL_PX_H2U_EV_CLIENT_WRITE 3
+#define NL_PX_H2U_EV_CLIENT_ERR (-2)
+int nl_px_h2u_ev_relay(nl_px_h2u_ev_t* ev, intptr_t client_fd, int* progressed);
 void nl_px_h2u_ev_destroy(nl_px_h2u_ev_t* ev);
 
 #ifdef __cplusplus

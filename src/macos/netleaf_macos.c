@@ -2934,97 +2934,24 @@ static int pr_tls_relay_step_mac(nl_web_macos_engine_t* eng, int idx) {
     return 0;
 }
 
-/* ------------------------------------------------------------
- * 7c：h2 上游事件中继（NETLEAF_WEB_TLS_EVENT=1 且 ALPN=h2，与 Linux 7b 同构）。
- * 公共层 nl_px_h2u_ev 步进出驱动；kqueue：上游按 WANT 挂 READ/WRITE
- * 独立 filter（pr_tls_relay_filt），客户端仅响应补发期挂 WRITE。
- * ------------------------------------------------------------ */
+/* H2 响应由公共层持有并按实际发送量推进，平台仅负责重新关注就绪事件。 */
 static int pr_tls_h2_step_mac(nl_web_macos_engine_t* eng, int idx) {
     nl_px_h2u_ev_t* ev = eng->pr_tls_h2ev ? eng->pr_tls_h2ev[idx] : NULL;
     int cfd = eng->pr_fd_client[idx];
     int ufd = eng->pr_fd_upstream[idx];
     if (!ev || cfd < 0 || ufd <= 0) { pr_tls_relay_close_mac(eng, idx); return 1; }
 
-    /* 1) 响应余量补发（慢客户端） */
-    while (eng->pr_remain[idx] > 0) {
-        ssize_t w = send(cfd, eng->pr_up_buf[idx],
-                         (size_t)eng->pr_remain[idx], 0);
-        if (w > 0) {
-            if (w < eng->pr_remain[idx])
-                memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
-                        (size_t)(eng->pr_remain[idx] - w));
-            eng->pr_remain[idx] -= (int)w;
-            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
-            continue;
-        }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    int progressed = 0;
+    int rc = nl_px_h2u_ev_relay(ev, (intptr_t)cfd, &progressed);
+    if (progressed) eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    if (rc <= 0) {
+        if (rc == NL_PX_H2U_EV_ERR) send_http_error(cfd, 502, "Bad Gateway");
         pr_tls_relay_close_mac(eng, idx);
         return 1;
     }
-
-    /* 2) 推进 H2 交换（余量未排空不推进，防响应覆写） */
-    if (eng->pr_remain[idx] == 0) {
-        int rc = nl_px_h2u_ev_step(ev);
-        if (rc == NL_PX_H2U_EV_DONE) {
-            size_t rlen = 0;
-            const char* resp = nl_px_h2u_ev_response(ev, &rlen);
-            if (!resp || rlen == 0 || rlen > PR_PROXY_BUF_SZ) {
-                /* 响应超 up_buf：尽力写回后关闭（大响应罕见路径） */
-                if (resp && rlen > 0) {
-                    size_t off = 0;
-                    while (off < rlen) {
-                        ssize_t w = send(cfd, resp + off, rlen - off, 0);
-                        if (w <= 0) break;
-                        off += (size_t)w;
-                    }
-                }
-                pr_tls_relay_close_mac(eng, idx);
-                return 1;
-            }
-            memcpy(eng->pr_up_buf[idx], resp, rlen);
-            eng->pr_remain[idx] = (int)rlen;
-            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
-            /* 立即首发一轮 */
-            while (eng->pr_remain[idx] > 0) {
-                ssize_t w = send(cfd, eng->pr_up_buf[idx],
-                                 (size_t)eng->pr_remain[idx], 0);
-                if (w > 0) {
-                    if (w < eng->pr_remain[idx])
-                        memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
-                                (size_t)(eng->pr_remain[idx] - w));
-                    eng->pr_remain[idx] -= (int)w;
-                    continue;
-                }
-                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                pr_tls_relay_close_mac(eng, idx);
-                return 1;
-            }
-            if (eng->pr_remain[idx] == 0) {
-                pr_tls_relay_close_mac(eng, idx);   /* Connection: close 语义 */
-                return 1;
-            }
-        } else if (rc == NL_PX_H2U_EV_ERR) {
-            send_http_error(cfd, 502, "Bad Gateway");
-            pr_tls_relay_close_mac(eng, idx);
-            return 1;
-        } else {
-            eng->pr_last_active_ms[idx] = pr_pool_now_ms();
-        }
-        /* 上游关注按 WANT（DONE 且 remain>0 时摘：交换已完成只等客户端） */
-        if (eng->pr_remain[idx] == 0) {
-            pr_tls_relay_filt(eng->kqfd, ufd, PR_UDATA(idx, 1),
-                              rc == NL_PX_H2U_EV_WANT_READ,
-                              rc == NL_PX_H2U_EV_WANT_WRITE);
-        } else {
-            pr_tls_relay_filt(eng->kqfd, ufd, PR_UDATA(idx, 1), 0, 0);
-        }
-    }
-
-    /* 3) 客户端关注：remain>0 只挂 WRITE，否则全摘（交换期不读客户端） */
-    if (eng->pr_remain[idx] > 0)
-        pr_tls_relay_filt(eng->kqfd, cfd, PR_UDATA(idx, 0), 0, 1);
-    else
-        pr_tls_relay_filt(eng->kqfd, cfd, PR_UDATA(idx, 0), 0, 0);
+    pr_tls_relay_filt(eng->kqfd, ufd, PR_UDATA(idx, 1),
+                      rc == NL_PX_H2U_EV_WANT_READ, rc == NL_PX_H2U_EV_WANT_WRITE);
+    pr_tls_relay_filt(eng->kqfd, cfd, PR_UDATA(idx, 0), 0, rc == NL_PX_H2U_EV_CLIENT_WRITE);
     return 0;
 }
 
@@ -3036,9 +2963,6 @@ static int pr_tls_h2_start_mac(nl_web_macos_engine_t* eng, int idx, int cfd, int
         !api.conn_read || !api.conn_write || !api.conn_free)
         return 0;
     if (!eng->pr_tls_h2ev || !eng->pr_tls_nb) return 0;
-    if (!eng->pr_up_buf[idx])
-        eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
-    if (!eng->pr_up_buf[idx]) return 0;
     nl_px_h2u_ev_t* ev = nl_px_h2u_ev_create(ufd, tls_conn, &api, init, init_len, 60000);
     if (!ev) return 0;   /* api 已由 ev 内深拷贝（7b 修复），栈地址安全 */
     eng->pr_tls_h2ev[idx] = ev;
@@ -3049,6 +2973,7 @@ static int pr_tls_h2_start_mac(nl_web_macos_engine_t* eng, int idx, int cfd, int
     eng->pr_hdr_len[idx] = 0;
     eng->pr_last_active_ms[idx] = pr_pool_now_ms();
     (void)cfd;
+    nl_log(NL_LOG_INFO, "Web: TLS h2 relay event mode (slot %d, ufd %d)", idx, ufd);
     (void)pr_tls_h2_step_mac(eng, idx);
     return 1;
 }

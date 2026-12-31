@@ -2279,7 +2279,7 @@ struct nl_web_server {
     uint8_t* pr_tls_want;       // [idx] -> 握手等待方向（0=无 1=读 2=写）
     uint8_t* pr_tls_probe_active; // [idx] -> 1=MSG_PEEK 读探针在途
     char*  pr_tls_probe_buf;    // [cap] 每槽 1 字节读探针缓冲（MSG_PEEK 不消费数据）
-    LONG   pr_tls_wr_pending;   // 处于 TLS_HS 且 want=2 的槽数（用于缩短 IOCP 等待）
+    LONG   pr_tls_wr_pending;   // TLS 握手及中继等待可写的槽数（用于缩短 IOCP 等待）
     // P6/P7 配置字段（与 Linux 对齐；Windows IOCP 引擎暂不启用多实例，仅记字段不生效）
     int engine_threads_cfg;   // P6: 引擎实例数（0=默认 2 个 IOCP 消费线程，第109轮；
                               // 显式 nl_web_set_engine_threads(n) 按用户值）
@@ -3008,15 +3008,6 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_tls_want       = (uint8_t*)calloc((size_t)cap, 1);
     s->pr_tls_probe_active = (uint8_t*)calloc((size_t)cap, 1);
     s->pr_tls_probe_buf  = (char*)calloc((size_t)cap, 1);
-    for (int i = 0; i < cap; i++) {
-        s->pr_fd_client[i]   = INVALID_SOCKET;
-        s->pr_fd_upstream[i] = 0;
-        s->pr_route_idx[i]   = -1;
-        nl_px_upstate_reset(&s->pr_up[i]);
-        s->pr_free[i] = cap - 1 - i;
-    }
-    s->pr_free_top = cap - 1;
-    s->pr_count = 0;
     if (!s->pr_fd_client || !s->pr_fd_upstream || !s->pr_route_idx ||
         !s->pr_peer_ip ||
         !s->pr_state || !s->pr_hbuf || !s->pr_acc || !s->pr_acc_st ||
@@ -3028,10 +3019,19 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         !s->pr_phase || !s->pr_tls_nb || !s->pr_tls_want ||
         !s->pr_tls_probe_active || !s->pr_tls_probe_buf ||
         !s->pr_tls_pend || !s->pr_tls_pend_len || !s->pr_tls_pend_off ||
-        !s->pr_tls_h2ev ||
-        !s->pr_iocp_client_ctx) {
+        !s->pr_tls_h2ev) {
+        nl_log(NL_LOG_ERROR, "IOCP: failed to allocate Web engine slots (cap=%d)", cap);
         goto cleanup_fail;
     }
+    /* OVERLAPPED 数组在完成端口创建后才分配并检查。 */
+    for (int i = 0; i < cap; i++) {
+        s->pr_fd_client[i] = INVALID_SOCKET;
+        s->pr_route_idx[i] = -1;
+        nl_px_upstate_reset(&s->pr_up[i]);
+        s->pr_free[i] = cap - 1 - i;
+    }
+    s->pr_free_top = cap - 1;
+    s->pr_count = 0;
     // 初始化上游 keep-alive 连接池（公共层实现；全局空闲 256，单 key 8，空闲 30s 回收）
     s->up_pool = (nl_px_pool*)malloc(sizeof(nl_px_pool));
     if (!s->up_pool) goto cleanup_fail;
@@ -5168,11 +5168,7 @@ s->pr_state[idx] = (s->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
                 (void)pr_tls_relay_step_win(s, idx);
                 return;
             }
-            if (s->pr_phase && s->pr_phase[idx] == PR_WIN_PHASE_TLS_H2RELAY) {
-                /* 7e：h2 响应余量补发完成 → 推进一轮交换 */
-                (void)pr_tls_h2_step_win(s, idx);
-                return;
-            }
+            if (s->pr_phase && s->pr_phase[idx] == PR_WIN_PHASE_TLS_H2RELAY) return;
             SOCKET ufd = s->pr_fd_upstream[idx];
             int rem = s->pr_up_pend_len[idx];
             int sent = (int)bytes_trans;
@@ -5259,6 +5255,7 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
     int idle_ms = s->idle_timeout_ms;
     if (idle_ms <= 0) idle_ms = 30000;
     int64_t last_scan_ms = pr_pool_now_ms();
+    int64_t last_retry_ms = last_scan_ms;
     while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
         DWORD bytes_trans;
         ULONG_PTR compkey;
@@ -5270,6 +5267,16 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
             wait_ms = 20;
         BOOL ok = GetQueuedCompletionStatus(s->iocp, &bytes_trans, &compkey, &p_ov, wait_ms);
         DWORD gle = GetLastError();
+        /* 连续有其他完成包时也要推进待写槽，不能只等 WAIT_TIMEOUT。 */
+        if (__atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0) {
+            int64_t now = pr_pool_now_ms();
+            if (now - last_retry_ms >= 20) {
+                last_retry_ms = now;
+                EnterCriticalSection(&s->pr_loop_cs);
+                pr_tls_retry_writes(s);
+                LeaveCriticalSection(&s->pr_loop_cs);
+            }
+        }
         if (!ok && gle == WAIT_TIMEOUT) {
             // 空闲退避：持锁回收空闲超时池连接 + P7 空闲连接扫描（每 ~500ms 一轮）
             pr_defer_t tdefer[PR_DEFER_CLOSE_MAX];   // 第191轮：pending 接管的 WSARecv 锁外 post
@@ -5311,8 +5318,6 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                     LeaveCriticalSection(&s->pr_accept_cs);
                 }
             }
-            /* TLS 握手 want=2 重试：每轮超时都推进一次（wait_ms 已按需缩短）。 */
-            pr_tls_retry_writes(s);
             nl_px_pool_reap(s->up_pool, pr_pool_now_ms());
             {
                 int64_t now_ms = pr_pool_now_ms();
@@ -5331,13 +5336,11 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                                 (void)pr_tls_relay_step_win(s, si);
                             continue;
                         }
-                        /* 7e：h2 交换 —— WANT_WRITE 由扫描推进，60s 关闭 */
+                        /* H2 的读由探针推进，写由短周期重试；扫描不重复发起 I/O。 */
                         if (s->pr_phase && s->pr_phase[si] == PR_WIN_PHASE_TLS_H2RELAY) {
                             int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
                             if (last <= 0 || (now_ms - last) >= 60000)
                                 pr_tls_relay_close_win(s, si);
-                            else
-                                (void)pr_tls_h2_step_win(s, si);
                             continue;
                         }
                         /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接
@@ -6112,12 +6115,7 @@ static int pr_tls_relay_step_win(nl_web_server_t* s, int idx) {
     return 0;
 }
 
-/* ------------------------------------------------------------
- * 7e：h2 上游事件中继（NETLEAF_WEB_TLS_EVENT=1 且 ALPN=h2）。
- * 复用 7b 公共层 nl_px_h2u_ev 步进出（含 api 深拷贝），事件感知复用
- * 7d 的 IOCP 原语：上游 WANT 用 MSG_PEEK 探针（复用 TLS_PROBE 分支）、
- * 客户端补发用 pr_up_pend + IOCP_EV_CLIENT_WRITE（同普通路径）。
- * ------------------------------------------------------------ */
+/* H2 响应由公共层持有并按实际发送量推进，平台仅负责重新关注就绪事件。 */
 static int pr_tls_h2_step_win(nl_web_server_t* s, int idx) {
     nl_px_h2u_ev_t* ev = s->pr_tls_h2ev ? s->pr_tls_h2ev[idx] : NULL;
     SOCKET cfd = s->pr_fd_client[idx];
@@ -6127,102 +6125,17 @@ static int pr_tls_h2_step_win(nl_web_server_t* s, int idx) {
         return 1;
     }
 
-    /* 1) 响应余量补发（复用 pr_up_pend 的 WSASend 补发：先同步 send 尽力，
-     *     慢客户端余量挂 IOCP_EV_CLIENT_WRITE —— 完成分支里 RELAY 判定重入） */
-    while (s->pr_up_pend_len[idx] > 0) {
-        int wc = send(cfd, s->pr_up_pend[idx], s->pr_up_pend_len[idx], 0);
-        if (wc > 0) {
-            if (wc < s->pr_up_pend_len[idx])
-                memmove(s->pr_up_pend[idx], s->pr_up_pend[idx] + wc,
-                        (size_t)(s->pr_up_pend_len[idx] - wc));
-            s->pr_up_pend_len[idx] -= wc;
-            continue;
-        }
-        if (wc == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
-            /* 挂 WSASend 补发（复用 pr_iocp_cw_ctx 完成分支） */
-            pr_iocp_ctx_t* wctx = &((pr_iocp_ctx_t*)s->pr_iocp_cw_ctx)[idx];
-            memset(wctx, 0, sizeof(*wctx));
-            wctx->idx = idx;
-            wctx->conn_id = s->pr_conn_id ? s->pr_conn_id[idx] : 0;
-            wctx->ev = IOCP_EV_CLIENT_WRITE;
-            wctx->sock = cfd;
-            wctx->buf = s->pr_up_pend[idx];
-            wctx->buflen = (DWORD)s->pr_up_pend_len[idx];
-            WSABUF wsb = {(ULONG)s->pr_up_pend_len[idx], s->pr_up_pend[idx]};
-            DWORD wsent = 0, wflg = 0;
-            WSASend(cfd, &wsb, 1, &wsent, wflg, (LPOVERLAPPED)wctx, NULL);
-            return 0;
-        }
+    int progressed = 0;
+    int rc = nl_px_h2u_ev_relay(ev, (intptr_t)cfd, &progressed);
+    if (progressed) s->pr_last_active_ms[idx] = pr_pool_now_ms();
+    if (rc <= 0) {
+        if (rc == NL_PX_H2U_EV_ERR) send_http_error(cfd, 502, "Bad Gateway");
         pr_tls_relay_close_win(s, idx);
         return 1;
     }
-
-    /* 2) 推进 H2 交换（余量未排空不推进，防响应覆写） */
-    if (s->pr_up_pend_len[idx] == 0) {
-        int rc = nl_px_h2u_ev_step(ev);
-        if (rc == NL_PX_H2U_EV_DONE) {
-            size_t rlen = 0;
-            const char* resp = nl_px_h2u_ev_response(ev, &rlen);
-            if (!resp || rlen == 0 || rlen > PR_PROXY_BUF_SZ) {
-                /* 响应超 up_buf：尽力写回后关闭（大响应罕见路径） */
-                if (resp && rlen > 0) {
-                    size_t off = 0;
-                    while (off < rlen) {
-                        int wc = send(cfd, resp + off, (int)(rlen - off), 0);
-                        if (wc <= 0) break;
-                        off += (size_t)wc;
-                    }
-                }
-                pr_tls_relay_close_win(s, idx);
-                return 1;
-            }
-            if (!s->pr_up_pend[idx]) {
-                s->pr_up_pend[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
-                if (!s->pr_up_pend[idx]) { pr_tls_relay_close_win(s, idx); return 1; }
-            }
-            memcpy(s->pr_up_pend[idx], resp, rlen);
-            s->pr_up_pend_len[idx] = (int)rlen;
-            /* 立即首发一轮（不 continue——函数无外层循环） */
-            while (s->pr_up_pend_len[idx] > 0) {
-                int wc = send(cfd, s->pr_up_pend[idx], s->pr_up_pend_len[idx], 0);
-                if (wc > 0) {
-                    if (wc < s->pr_up_pend_len[idx])
-                        memmove(s->pr_up_pend[idx], s->pr_up_pend[idx] + wc,
-                                (size_t)(s->pr_up_pend_len[idx] - wc));
-                    s->pr_up_pend_len[idx] -= wc;
-                    continue;
-                }
-                if (wc == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
-                    pr_iocp_ctx_t* wctx = &((pr_iocp_ctx_t*)s->pr_iocp_cw_ctx)[idx];
-                    memset(wctx, 0, sizeof(*wctx));
-                    wctx->idx = idx;
-                    wctx->conn_id = s->pr_conn_id ? s->pr_conn_id[idx] : 0;
-                    wctx->ev = IOCP_EV_CLIENT_WRITE;
-                    wctx->sock = cfd;
-                    wctx->buf = s->pr_up_pend[idx];
-                    wctx->buflen = (DWORD)s->pr_up_pend_len[idx];
-                    WSABUF wsb = {(ULONG)s->pr_up_pend_len[idx], s->pr_up_pend[idx]};
-                    DWORD wsent = 0, wflg = 0;
-                    WSASend(cfd, &wsb, 1, &wsent, wflg, (LPOVERLAPPED)wctx, NULL);
-                    break;
-                }
-                pr_tls_relay_close_win(s, idx);
-                return 1;
-            }
-            if (s->pr_up_pend_len[idx] == 0) {
-                pr_tls_relay_close_win(s, idx);   /* Connection: close 语义 */
-                return 1;
-            }
-            return 0;
-        } else if (rc == NL_PX_H2U_EV_ERR) {
-            send_http_error(cfd, 502, "Bad Gateway");
-            pr_tls_relay_close_win(s, idx);
-            return 1;
-        }
-        /* 上游 WANT：读探针驱动（复用 7d 探针；WANT_WRITE 时由扫描重试） */
-        if (rc == NL_PX_H2U_EV_WANT_READ) pr_tls_relay_probe_win(s, idx);
-        else pr_tls_set_want(s, idx, 2);   /* WANT_WRITE：扫描 ~500ms 推进 */
-    }
+    /* 仅非阻塞 send：没有在途 WSASend 持有会话缓冲，也无需复制/前移余量。 */
+    pr_tls_set_want(s, idx, rc == NL_PX_H2U_EV_WANT_READ ? 1 : 2);
+    if (rc == NL_PX_H2U_EV_WANT_READ) pr_tls_relay_probe_win(s, idx);
     return 0;
 }
 
@@ -6234,10 +6147,8 @@ static int pr_tls_h2_start_win(nl_web_server_t* s, int idx, SOCKET cfd, SOCKET u
         !api.conn_read || !api.conn_write || !api.conn_free)
         return 0;
     if (!s->pr_tls_h2ev || !s->pr_tls_nb) return 0;
-    if (!s->pr_up_pend[idx]) {
-        s->pr_up_pend[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
-        if (!s->pr_up_pend[idx]) return 0;
-    }
+    u_long nb = 1;
+    if (ioctlsocket(cfd, FIONBIO, &nb) != 0) return 0;
     nl_px_h2u_ev_t* ev = nl_px_h2u_ev_create((intptr_t)ufd, tls_conn, &api, init, init_len, 60000);
     if (!ev) return 0;   /* api 已由 ev 内深拷贝（7b 修复），栈地址安全 */
     s->pr_tls_h2ev[idx] = ev;
@@ -6349,7 +6260,7 @@ static void pr_tls_hs_step(nl_web_server_t* s, int idx, SOCKET ufd) {
     pr_tls_hs_fail(s, idx);
 }
 
-/* 引擎超时扫描调用：重试处于 want=2（写等待）的 TLS 握手槽位。
+/* 引擎短周期调用：重试处于 want=2（写等待）的握手和 H2 中继。
  * 调用方持 pr_loop_cs。 */
 static void pr_tls_retry_writes(nl_web_server_t* s) {
     if (!s || !s->pr_phase || !s->pr_tls_want || !s->pr_tls_nb) return;
@@ -6357,11 +6268,12 @@ static void pr_tls_retry_writes(nl_web_server_t* s) {
     for (int si = 0; si < s->pr_cap; si++) {
         if (!(s->pr_state[si] & PR_ST_ACTIVE)) continue;
         if (s->pr_state[si] & PR_ST_TLS) continue;
-        if (s->pr_phase[si] == PR_WIN_PHASE_TLS_RELAY) continue;   /* 7d：中继由下方专循环处理 */
-        if (s->pr_phase[si] != PR_WIN_PHASE_TLS_HS) continue;
         if (s->pr_tls_want[si] != 2) continue;
         if (!s->pr_tls_nb[si]) continue;
-        pr_tls_hs_step(s, si, s->pr_fd_upstream[si]);
+        if (s->pr_phase[si] == PR_WIN_PHASE_TLS_H2RELAY)
+            (void)pr_tls_h2_step_win(s, si);
+        else if (s->pr_phase[si] == PR_WIN_PHASE_TLS_HS)
+            pr_tls_hs_step(s, si, s->pr_fd_upstream[si]);
     }
 }
 

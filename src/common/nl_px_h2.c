@@ -1857,7 +1857,8 @@ struct nl_px_h2u_ev {
     size_t body_sent;
     int got_settings;
     /* 响应还原缓冲 */
-    char* resp; size_t resp_len;
+    char* resp; size_t resp_len, resp_off;
+    int progressed;
     int failed;
 };
 
@@ -1901,7 +1902,7 @@ static int nl_h2ev_flush(nl_px_h2u_ev_t* ev) {
     while (ev->out_off < ev->out_len) {
         int w = ev->u.api->conn_write(ev->u.conn, ev->outq + ev->out_off,
                                       (int)(ev->out_len - ev->out_off));
-        if (w > 0) { ev->out_off += (size_t)w; continue; }
+        if (w > 0) { ev->out_off += (size_t)w; ev->progressed = 1; continue; }
         if (w == 0) return 2;   /* WANT_WRITE */
         return -1;
     }
@@ -2016,7 +2017,7 @@ static int nl_h2ev_read_frame(nl_px_h2u_ev_t* ev) {
             while (ev->in_hdr_got < 9) {
                 int r = u->api->conn_read(u->conn, ev->in_hdr + ev->in_hdr_got,
                                           (int)(9 - ev->in_hdr_got));
-                if (r > 0) { ev->in_hdr_got += (size_t)r; continue; }
+                if (r > 0) { ev->in_hdr_got += (size_t)r; ev->progressed = 1; continue; }
                 if (r == 0) return 2;
                 return -1;
             }
@@ -2029,7 +2030,7 @@ static int nl_h2ev_read_frame(nl_px_h2u_ev_t* ev) {
         while (ev->in_pay_got < ev->in_h.length) {
             int r = u->api->conn_read(u->conn, u->fbuf + ev->in_pay_got,
                                       (int)(ev->in_h.length - ev->in_pay_got));
-            if (r > 0) { ev->in_pay_got += (size_t)r; continue; }
+            if (r > 0) { ev->in_pay_got += (size_t)r; ev->progressed = 1; continue; }
             if (r == 0) return 2;
             return -1;
         }
@@ -2164,7 +2165,45 @@ static int nl_h2ev_build_response(nl_px_h2u_ev_t* ev) {
     memcpy(ev->resp + off, "\r\n", 2); off += 2;
     if (u->blen) { memcpy(ev->resp + off, u->body, u->blen); off += u->blen; }
     ev->resp_len = off;
+    /* 响应已连续化，慢客户端等待期间不再保留原始响应副本。 */
+    free(u->body); u->body = NULL;
+    free(u->hdrs); u->hdrs = NULL;
     return 0;
+}
+
+int nl_px_h2u_ev_relay(nl_px_h2u_ev_t* ev, intptr_t client_fd, int* progressed) {
+    if (progressed) *progressed = 0;
+    if (!ev) return NL_PX_H2U_EV_ERR;
+    ev->progressed = 0;
+    int rc = nl_px_h2u_ev_step(ev);
+    if (progressed) *progressed = ev->progressed;
+    /* 旧 TLS 契约把 EOF 和 WANT 都映射成 0；避免水平触发的 EOF 反复唤醒。 */
+    if (rc == NL_PX_H2U_EV_WANT_READ && ev->u.up_fd != (intptr_t)NL_H2_INVALID) {
+        char byte;
+        int peek = (int)recv((nl_h2fd)ev->u.up_fd, &byte, 1, MSG_PEEK);
+        if (peek == 0) return NL_PX_H2U_EV_ERR;
+        if (peek < 0) {
+            int err = nl_h2_errno();
+            if (!NL_H2_WOULDBLOCK(err)) return NL_PX_H2U_EV_ERR;
+        }
+    }
+    if (rc != NL_PX_H2U_EV_DONE) return rc;
+    if (ev->resp_off == ev->resp_len) return NL_PX_H2U_EV_DONE;
+    size_t left = ev->resp_len - ev->resp_off;
+    int chunk = (int)(left > 262144 ? 262144 : left);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    int n = (int)send((nl_h2fd)client_fd, ev->resp + ev->resp_off, chunk, flags);
+    if (n < 0) {
+        int err = nl_h2_errno();
+        if (NL_H2_WOULDBLOCK(err)) return NL_PX_H2U_EV_CLIENT_WRITE;
+    }
+    if (n <= 0) return NL_PX_H2U_EV_CLIENT_ERR;
+    if (progressed) *progressed = 1;
+    ev->resp_off += (size_t)n;
+    return ev->resp_off == ev->resp_len ? NL_PX_H2U_EV_DONE : NL_PX_H2U_EV_CLIENT_WRITE;
 }
 
 int nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev) {
@@ -2204,7 +2243,7 @@ int nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev) {
                     }
                     ev->state = H2EV_HEADERS;
                 }
-            } else if (u->resp_done) {
+            } else if (u->resp_done && !u->pend_sid) {
                 if (nl_h2ev_build_response(ev) != 0) {
                     ev->failed = 1; return NL_PX_H2U_EV_ERR;
                 }
@@ -2218,6 +2257,14 @@ int nl_px_h2u_ev_step(nl_px_h2u_ev_t* ev) {
             ev->state = H2EV_BODY;
             continue;
         case H2EV_BODY: {
+            /* 等窗口时也可能收到完整的提前响应，不能再等一帧。 */
+            if (u->resp_done && !u->pend_sid) {
+                if (nl_h2ev_build_response(ev) != 0) {
+                    ev->failed = 1; return NL_PX_H2U_EV_ERR;
+                }
+                ev->state = H2EV_DONE;
+                return NL_PX_H2U_EV_DONE;
+            }
             if (ev->req.blen == 0 || ev->body_sent >= ev->req.blen || u->resp_done) {
                 ev->state = H2EV_RESP;
                 continue;

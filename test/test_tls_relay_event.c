@@ -23,6 +23,7 @@
 
 #include "netleaf.h"
 #include "optimize/netleaf_http.h"
+#include "../src/common/nl_px_h2.h"
 
 #ifdef _WIN32
 #error "test_tls_relay_event 仅在 Linux/macOS 运行（6i 事件中继首发 Linux）"
@@ -35,6 +36,8 @@
 #include <pthread.h>
 #include <time.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <errno.h>
 #endif
 
 extern nl_extension_info_t* nl_https_get_extension_info(void);
@@ -92,6 +95,59 @@ static int logs_contain(const char* s) {
 #define BIG_SZ (512 * 1024)
 static char g_big_body[BIG_SZ];
 static volatile int g_slow_hits = 0;
+
+/* 小发送缓冲 + 暂停读端，确定性覆盖短写、EAGAIN 和 DONE 后重复调用。 */
+typedef struct { unsigned char bytes[100000]; size_t size, pos; } frame_feed;
+static int feed_read(void* ctx, void* dst, int n) {
+    frame_feed* f = ctx;
+    if (f->pos == f->size) return -1;
+    if ((size_t)n > f->size - f->pos) n = (int)(f->size - f->pos);
+    memcpy(dst, f->bytes + f->pos, (size_t)n);
+    f->pos += (size_t)n;
+    return n;
+}
+static int feed_write(void* ctx, const void* src, int n) {
+    (void)ctx; (void)src; return n;
+}
+static int check_backpressure(int frames) {
+    int fd[2], cap = 4096, ok = 0, progress = 0, blocked = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return 0;
+    nl_px_h2u_ev_t* ev = NULL;
+    if (setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) ||
+        fcntl(fd[0], F_SETFL, O_NONBLOCK) || fcntl(fd[1], F_SETFL, O_NONBLOCK)) goto end;
+    /* SETTINGS，随后是 HPACK 静态索引 8（:status 200）。 */
+    frame_feed f = {{0,0,0,4,0,0,0,0,0, 0,0,1,1,4,0,0,0,1,0x88},19,0};
+    for (int i = 0; i < frames; ++i) {
+        unsigned char hdr[] = {0,64,0,0,(unsigned char)(i+1 == frames),0,0,0,1};
+        memcpy(f.bytes+f.size, hdr, sizeof(hdr)); f.size += sizeof(hdr);
+        memcpy(f.bytes+f.size, g_big_body + i*16384, 16384); f.size += 16384;
+    }
+    nl_px_tls_api api = {0}; api.conn_read = feed_read; api.conn_write = feed_write;
+    const char req[] = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    ev = nl_px_h2u_ev_create(-1, &f, &api, req, sizeof(req)-1, 60000);
+    if (!ev) goto end;
+    char received[100000]; size_t used = 0;
+    for (int i = 0; i < 512; ++i) {
+        int rc = nl_px_h2u_ev_relay(ev, fd[0], &progress);
+        if (rc != NL_PX_H2U_EV_CLIENT_WRITE && rc != NL_PX_H2U_EV_DONE) goto end;
+        if (!progress && rc == NL_PX_H2U_EV_CLIENT_WRITE) blocked = 1;
+        if (!blocked && rc != NL_PX_H2U_EV_DONE) continue;
+        ssize_t n;
+        while ((n = recv(fd[1], received+used, sizeof(received)-used, 0)) > 0) used += (size_t)n;
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) goto end;
+        if (rc == NL_PX_H2U_EV_DONE) {
+            size_t len = 0;
+            const char* expected = nl_px_h2u_ev_response(ev, &len);
+            ok = blocked && expected && used == len && len > (size_t)frames*16384 &&
+                 !memcmp(received, expected, len) &&
+                 nl_px_h2u_ev_relay(ev, fd[0], &progress) == NL_PX_H2U_EV_DONE && !progress &&
+                 recv(fd[1], received, 1, 0) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+            break;
+        }
+    }
+end:
+    nl_px_h2u_ev_destroy(ev); close(fd[0]); close(fd[1]); return ok;
+}
 
 static void big_handler(const nl_http_request_t* req,
                         nl_http_response_t* resp, void* user_data) {
@@ -244,6 +300,8 @@ int main(void) {
     for (int i = 0; i < BIG_SZ; i++) g_big_body[i] = (char)('a' + (i % 26));
 
     printf("=== TlsRelayEventTest (6i) ===\n");
+    expect("H2 32KiB 短写后不重发", check_backpressure(2));
+    expect("H2 96KiB 写满后不截断", check_backpressure(6));
     setenv("NETLEAF_WEB_TLS_EVENT", "1", 1);
     /* 6i 只覆盖 http/1.1 中继：强制上游 ALPN 纯 http/1.1（h2 仍走线程桥） */
     setenv("NETLEAF_DISABLE_UPSTREAM_H2", "1", 1);
@@ -387,14 +445,17 @@ int main(void) {
         size_t n2 = 0;
         if (c2 >= 0) {
             expect("g: 发送 GET /big（h2）", send_get(c2, "/big") == 0);
-            char* big = (char*)malloc(BIG_SZ + 4096);
-            n2 = recv_all_slow(c2, big, BIG_SZ + 4096, 0);
+            char* big = (char*)malloc(BIG_SZ + 4097);
+            if (big) {
+                n2 = recv_all_slow(c2, big, BIG_SZ + 4096, 0);
+                big[n2] = '\0';
+            }
             int body_ok = 0;
             if (n2 >= BIG_SZ) {
                 char* sep = strstr(big, "\r\n\r\n");
                 if (sep) {
                     char* body = sep + 4;
-                    body_ok = (n2 - (size_t)(body - big)) >= BIG_SZ &&
+                    body_ok = (n2 - (size_t)(body - big)) == BIG_SZ &&
                               memcmp(body, g_big_body, BIG_SZ) == 0;
                 }
             }
