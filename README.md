@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-31）
 
+- **Linux Web 反代**：上游首包、CONNECT 成功响应和随请求到达的隧道数据遇到背压时，通过 epoll 可写事件续发，不再临时切换为阻塞发送。
 - **macOS Web 反代**：kqueue 引擎通过可写事件完成上游建连和首包续发。域名优先由后台线程解析；仅当异步解析不可用时回退同步解析。
 - **所有 IPv4 和 IPv6 同端口监听**：启动前调用 `nl_web_set_listen_mode(s, NL_WEB_LISTEN_ALL)` 或设置 `NETLEAF_LISTEN_MODE=all`。该模式向所有接口开放，无法同时支持两种协议时启动失败；如允许退回 IPv4，请用 `NL_WEB_LISTEN_DUAL`。
 - **Web 监听默认改为 `127.0.0.1`**：未配置时仅本机可访问。启动前可用 `nl_web_set_bind_address(s, "::1")` 选择 IPv6 回环，或用 `nl_web_set_bind_mac(s, "02:11:22:33:44:55")` 选择本机网卡的 IPv4 地址。需向全部 IPv4 接口开放时显式设置 `0.0.0.0`。请检查配置和启动返回值。

@@ -290,6 +290,14 @@ if(WIN32)
 endif()
 target_include_directories(test_web_engine PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME WebEngineTest COMMAND test_web_engine)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_proxy_first_write test_web_engine.c)
+    target_compile_definitions(test_proxy_first_write PRIVATE NL_TEST_FIRST_WRITE)
+    set_target_properties(test_proxy_first_write PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_proxy_first_write PRIVATE netleaf_core ${NL_TEST_LANG_LINKS} Threads::Threads)
+    add_test(NAME ProxyFirstWriteTest COMMAND test_proxy_first_write)
+    set_tests_properties(ProxyFirstWriteTest PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE)
+endif()
 
 # ----------------------------------------------------------------
 # 11. test_uri — RFC 3986 URI 端点 + 物理文件隔离回归测试（第192轮）

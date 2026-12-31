@@ -2870,6 +2870,9 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_CONNECT_RESOLVING  12  // 第133轮：CONNECT 隧道域名异步解析/建连进行中
 #define PR_PHASE_TLS_HS       13  // 第234轮：HTTPS 上游 TLS 握手在引擎事件循环中推进
 #define PR_PHASE_TLS_RELAY    14  // 6i：HTTPS 上游 TLS 中继在引擎事件循环中推进（opt-in）
+#define PR_PHASE_PROXY_SEND    15
+#define PR_PHASE_CONNECT_REPLY 16
+#define PR_PHASE_CONNECT_TAIL  17
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -5369,6 +5372,69 @@ static void pr_proxy_fail(nl_web_engine_t* eng, int idx, int send_err) {
     pr_free_slot(eng, idx);
 }
 
+static int pr_first_watch(nl_web_engine_t* eng, int idx, int up, int registered, uint32_t events) {
+    int fd = up ? eng->pr_fd_upstream[idx] : eng->pr_fd_client[idx];
+    struct epoll_event ev = {0};
+    ev.events = events;
+    ev.data.u64 = pr_ev_pack(idx, up, fd);
+    return epoll_ctl(eng->epfd, registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev);
+}
+
+/* 普通路径直接发送，不额外修改客户端关注；短写时只保留待写一端，
+ * 防止对端可读导致空转，也防止后续数据越过首包。 */
+static void pr_first_write(nl_web_engine_t* eng, int idx, int up_registered, int resumed) {
+    static const char ok[] = NL_PX_CONNECT_OK_HDR;
+    int cfd = eng->pr_fd_client[idx], ufd = eng->pr_fd_upstream[idx];
+    int client_registered = !resumed || !up_registered;
+    int proxy = eng->pr_phase[idx] == PR_PHASE_PROXY_SEND;
+    for (;;) {
+        int reply = eng->pr_phase[idx] == PR_PHASE_CONNECT_REPLY;
+        int left = eng->pr_remain[idx];
+        if (left > 0) {
+            const char* end = reply ? ok + sizeof(ok)-1 :
+                (proxy ? eng->pr_hbuf_out[idx] : eng->pr_hbuf[idx]) + eng->pr_hdr_len[idx];
+            ssize_t n = send(reply ? cfd : ufd, end-left, (size_t)left, MSG_NOSIGNAL);
+            if (n > 0) {
+                eng->pr_remain[idx] -= (int)n;
+                eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                int other = reply ? ufd : cfd;
+                if ((reply ? up_registered : client_registered) &&
+                    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, other, NULL) < 0 && errno != ENOENT) goto fail;
+                if (pr_first_watch(eng, idx, !reply, reply ? client_registered : up_registered,
+                                   EPOLLOUT | EPOLLONESHOT) == 0) return;
+            }
+            goto fail;
+        }
+        if (!reply) break;
+        pr_acc_status(eng, idx, 200);
+        int len = eng->pr_hdr_len[idx];
+        char* hbuf = eng->pr_hbuf[idx];
+        const char* sep = nl_px_find_hdr_end(hbuf, (size_t)len);
+        if (!sep) goto fail;
+        eng->pr_phase[idx] = PR_PHASE_CONNECT_TAIL;
+        eng->pr_remain[idx] = len - (int)(sep + 4 - hbuf);
+    }
+    if (resumed && pr_first_watch(eng, idx, 0, client_registered, EPOLLIN | EPOLLRDHUP)) goto fail;
+    if (pr_first_watch(eng, idx, 1, up_registered, EPOLLIN | EPOLLRDHUP)) goto fail;
+    eng->pr_hdr_len[idx] = 0;
+    if (proxy) {
+        eng->pr_phase[idx] = PR_PHASE_PROXY_CONN;
+        eng->pr_state[idx] |= PR_ST_DIR_W;
+    } else {
+        eng->pr_phase[idx] = PR_PHASE_CONNECT_TUNNEL;
+        eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
+        eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
+        eng->pr_route_idx[idx] = -1;
+        if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;
+    }
+    return;
+fail:
+    pr_proxy_fail(eng, idx, proxy);
+}
+
 /* 反代路由：上游连接就绪后的统一后续（原阻塞连接成功后的逻辑）。
  * up_registered 非 0 表示上游 fd 已因 CONNECTING 注册在 epoll（改挂 EPOLLIN）。 */
 static void pr_proxy_connected(nl_web_engine_t* eng, int idx, int ufd, int from_pool,
@@ -5407,6 +5473,7 @@ static void pr_proxy_connected(nl_web_engine_t* eng, int idx, int ufd, int from_
             build_n += (int)body_len;
         }
     }
+    if (build_n <= 0) { pr_proxy_fail(eng, idx, 1); return; }
     if (route_proto == NL_PROXY_HTTPS) {
         nl_px_tls_api api;
         if (!nl_px_tls_contract_get(&api)) {
@@ -5443,108 +5510,19 @@ static void pr_proxy_connected(nl_web_engine_t* eng, int idx, int ufd, int from_
         eng->pr_hdr_len[idx] = 0;
         return;
     }
-    if (build_n > 0) {
-        /* 首包非阻塞直发；仅 EAGAIN 时临时切阻塞补发（SO_SNDTIMEO 护栏） */
-        ssize_t off = 0;
-        int need_block = 0;
-        while (off < build_n) {
-            ssize_t w = send(ufd, ubuf + off, (size_t)(build_n - off), MSG_NOSIGNAL);
-            if (w > 0) { off += w; continue; }
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) need_block = 1;
-            break;
-        }
-        if (need_block && off < build_n) {
-            int fl = fcntl(ufd, F_GETFL, 0);
-            if (fl >= 0) fcntl(ufd, F_SETFL, fl & ~O_NONBLOCK);
-            while (off < build_n) {
-                ssize_t w = send(ufd, ubuf + off, (size_t)(build_n - off), MSG_NOSIGNAL);
-                if (w <= 0) break;
-                off += w;
-            }
-            if (fl >= 0) fcntl(ufd, F_SETFL, fl | O_NONBLOCK);
-        }
-    }
-    eng->pr_hdr_len[idx] = 0;
-    struct epoll_event uev;
-    memset(&uev, 0, sizeof(uev));
-    uev.events = EPOLLIN | EPOLLRDHUP;
-    uev.data.u64 = pr_ev_pack(idx, 1, ufd);
-    if (up_registered) epoll_ctl(eng->epfd, EPOLL_CTL_MOD, ufd, &uev);
-    else epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
-    eng->pr_state[idx] |= PR_ST_DIR_W;
+    eng->pr_hdr_len[idx] = eng->pr_remain[idx] = build_n;
+    eng->pr_phase[idx] = PR_PHASE_PROXY_SEND;
+    pr_first_write(eng, idx, up_registered, 0);
 }
 
-/* CONNECT 隧道：上游连接就绪后回 200、转发请求头残留并进入隧道泵。 */
+/* CONNECT 的 200 先于同包隧道负载。保留输入缓冲末端，避免搬移负载。 */
 static void pr_connect_tunnel_connected(nl_web_engine_t* eng, int idx, int ufd,
                                         int up_registered) {
-    char* hbuf = eng->pr_hbuf[idx];
-    int hlen = eng->pr_hdr_len[idx];
-    char* line_end = hbuf ? memchr(hbuf, '\n', (size_t)hlen) : NULL;
-    char* che = NULL;
-    if (line_end) {
-        int hstart = (int)(line_end - hbuf) + 1;
-        che = (char*)nl_px_find_hdr_end(hbuf + hstart, (size_t)(hlen - hstart));
-    }
-    if (!che) { eng->pr_fd_upstream[idx] = ufd; pr_proxy_fail(eng, idx, 1); return; }
-    eng->pr_fd_upstream[idx] = ufd;
-    int cfd = eng->pr_fd_client[idx];
-    /* 回 200 Connection Established（临时切阻塞保证一次写完） */
-    static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
-    int cfl = fcntl(cfd, F_GETFL, 0);
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
-    size_t ok_sent = 0;
-    while (ok_sent < sizeof(ok_hdr) - 1) {
-        ssize_t w = send(cfd, ok_hdr + ok_sent, sizeof(ok_hdr) - 1 - ok_sent, MSG_NOSIGNAL);
-        if (w <= 0) break;
-        ok_sent += (size_t)w;
-    }
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
-    if (ok_sent != sizeof(ok_hdr) - 1) {
-        pr_proxy_fail(eng, idx, 0);
-        return;
-    }
-    pr_acc_status(eng, idx, 200);
-    /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
-    int hdr_total = (int)(che + 4 - hbuf);
-    int leftn = hlen - hdr_total;
-    if (leftn > 0) {
-        ssize_t off = 0;
-        int ufl = fcntl(ufd, F_GETFL, 0);
-        int nb = (ufl >= 0 && (ufl & O_NONBLOCK)) ? 1 : 0;
-        while (off < leftn) {
-            ssize_t w = send(ufd, hbuf + hdr_total + off, (size_t)(leftn - off), MSG_NOSIGNAL);
-            if (w > 0) { off += w; continue; }
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && nb) {
-                if (ufl >= 0) fcntl(ufd, F_SETFL, ufl & ~O_NONBLOCK);
-                while (off < leftn) {
-                    ssize_t w2 = send(ufd, hbuf + hdr_total + off,
-                                      (size_t)(leftn - off), MSG_NOSIGNAL);
-                    if (w2 <= 0) break;
-                    off += w2;
-                }
-                if (ufl >= 0) fcntl(ufd, F_SETFL, ufl);
-                break;
-            }
-            break;
-        }
-    }
-    int uf = fcntl(ufd, F_GETFL, 0);
-    if (uf >= 0 && !(uf & O_NONBLOCK)) fcntl(ufd, F_SETFL, uf | O_NONBLOCK);
     eng->pr_fd_upstream[idx] = ufd;
     eng->pr_role[idx] = PR_ROLE_PROXY;
-    eng->pr_phase[idx] = PR_PHASE_CONNECT_TUNNEL;
-    eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
-    eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
-    eng->pr_remain[idx] = 0;
-    eng->pr_route_idx[idx] = -1;
-    if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = NULL;
-    eng->pr_hdr_len[idx] = 0;
-    struct epoll_event uev;
-    memset(&uev, 0, sizeof(uev));
-    uev.events = EPOLLIN | EPOLLRDHUP;
-    uev.data.u64 = pr_ev_pack(idx, 1, ufd);
-    if (up_registered) epoll_ctl(eng->epfd, EPOLL_CTL_MOD, ufd, &uev);
-    else epoll_ctl(eng->epfd, EPOLL_CTL_ADD, ufd, &uev);
+    eng->pr_phase[idx] = PR_PHASE_CONNECT_REPLY;
+    eng->pr_remain[idx] = sizeof(NL_PX_CONNECT_OK_HDR)-1;
+    pr_first_write(eng, idx, up_registered, 0);
 }
 
 /* 反代连接就绪（从 hbuf 重建请求行/头/body 位置后走统一后续）。
@@ -6538,13 +6516,17 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     }
                     /* 第132轮：上游非阻塞建连超时（5s，粒度受 1s 扫描周期约束）。
                      * 第133轮：域名解析阶段共用同一 5s 预算（自请求分发起算）。 */
-                    if (eng->pr_phase[si] == PR_PHASE_PROXY_CONNECTING ||
+                    if (eng->pr_phase[si] == PR_PHASE_PROXY_SEND ||
+                        eng->pr_phase[si] == PR_PHASE_CONNECT_REPLY ||
+                        eng->pr_phase[si] == PR_PHASE_CONNECT_TAIL ||
+                        eng->pr_phase[si] == PR_PHASE_PROXY_CONNECTING ||
                         eng->pr_phase[si] == PR_PHASE_CONNECT_CONNECTING ||
                         eng->pr_phase[si] == PR_PHASE_PROXY_RESOLVING ||
                         eng->pr_phase[si] == PR_PHASE_CONNECT_RESOLVING) {
                         int64_t ts = eng->pr_last_active_ms[si];
                         if (ts <= 0 || (now_ms - ts) >= PR_CONNECT_TIMEOUT_MS)
-                            pr_proxy_fail(eng, si, 1);
+                            pr_proxy_fail(eng, si, eng->pr_phase[si] != PR_PHASE_CONNECT_REPLY &&
+                                                    eng->pr_phase[si] != PR_PHASE_CONNECT_TAIL);
                         continue;
                     }
                     int64_t last = eng->pr_last_active_ms[si];
@@ -6642,6 +6624,14 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 continue;
             }
             if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
+            int first = eng->pr_phase[idx];
+            if (first == PR_PHASE_PROXY_SEND || first == PR_PHASE_CONNECT_REPLY || first == PR_PHASE_CONNECT_TAIL) {
+                if (is_up == (first != PR_PHASE_CONNECT_REPLY)) {
+                    if (events[i].events & (EPOLLHUP | EPOLLERR)) pr_proxy_fail(eng, idx, first == PR_PHASE_PROXY_SEND);
+                    else if (events[i].events & EPOLLOUT) pr_first_write(eng, idx, is_up, 1);
+                }
+                continue;
+            }
             /* 第132轮：CONNECTING 阶段单独处理（上游 connect 失败事件常带
              * EPOLLERR/HUP，需回 502 而不是走下方静默断开分支）。
              * 第133轮：RESOLVING 阶段同走该分支（期间仅监听客户端 RDHUP）。 */

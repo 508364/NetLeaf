@@ -1312,9 +1312,38 @@ static void* echo_proc(void* p) {
 /* p. CONNECT 真隧道 + 目标白名单（第205轮）：
  *    白名单命中 → 200 Connection Established + 同连接裸字节 echo 往返；
  *    白名单未命中（注册别的 host）→ 403 Forbidden（默认安全语义）。 */
+#ifdef NL_TEST_FIRST_WRITE
+#include <errno.h>
+#include <sys/syscall.h>
+/* 只在测试程序内拦截引擎首包：短写、EAGAIN、恢复可写。 */
+static int injected, blocking, tail_port;
+static __thread int stage, kind;
+ssize_t send(int fd, const void* data, size_t n, int flags) {
+    if (!stage && (flags & MSG_NOSIGNAL)) {
+        if (n >= 7 && !memcmp(data, "GET /p ", 7)) kind=1;
+        else if (n >= 23 && !memcmp(data, "HTTP/1.1 200 Connection", 23)) kind=2;
+        else if (n == 9 && !memcmp(data,"tail-data",9)) {
+            struct sockaddr_in peer;
+            socklen_t size=sizeof(peer);
+            if (!getpeername(fd,(void*)&peer,&size) && ntohs(peer.sin_port)==tail_port) kind=4;
+        }
+    }
+    if (kind) {
+        if (!(fcntl(fd,F_GETFL,0) & O_NONBLOCK)) __atomic_add_fetch(&blocking,1,__ATOMIC_RELAXED);
+        if (!stage) { stage=1; n=3; }
+        else if (stage==1) { stage=2; errno=EAGAIN; return -1; }
+        else { stage=0; __atomic_fetch_or(&injected,kind,__ATOMIC_RELAXED); kind=0; }
+    }
+    return syscall(SYS_sendto,fd,data,n,flags,NULL,0);
+}
+#endif
+
 static void case_connect(void) {
     printf("\n[用例] p. CONNECT 真隧道 + 目标白名单\n");
     int echo_port = g_port++;   /* 第205轮：echo 上游端口递增规避冲突 */
+#ifdef NL_TEST_FIRST_WRITE
+    tail_port = echo_port;
+#endif
     echo_ctx_t ectx;
     memset(&ectx, 0, sizeof(ectx));
     ectx.port = echo_port;
@@ -1338,7 +1367,11 @@ static void case_connect(void) {
     if (fd != NL_SOCK_INVALID) {
         char req[256];
         snprintf(req, sizeof(req),
-                 "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: tun\r\n\r\n", echo_port);
+                 "CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: tun\r\n\r\n"
+#ifdef NL_TEST_FIRST_WRITE
+                 "tail-data"
+#endif
+                 , echo_port);
         expect("CONNECT 发送", nl_sock_send(fd, req, (int)strlen(req), 0) > 0);
         char buf[4096];
         int n = http_recv_full(fd, buf, sizeof(buf) - 1);
@@ -1346,6 +1379,18 @@ static void case_connect(void) {
         expect("CONNECT 200", n > 0 && http_status(buf) == 200);
         expect("CONNECT Connection Established",
                n > 0 && strstr(buf, "Connection Established") != NULL);
+#ifdef NL_TEST_FIRST_WRITE
+        char* tail = strstr(buf,"\r\n\r\n");
+        if (tail) {
+            tail += 4;
+            while (buf+n-tail < 9 && n < (int)sizeof(buf)) {
+                int r=recv(fd,buf+n,sizeof(buf)-n,0);
+                if (r<=0) break;
+                n+=r;
+            }
+        }
+        expect("CONNECT 同包余量完整且不重复",tail && buf+n-tail==9 && !memcmp(tail,"tail-data",9));
+#endif
         /* 同连接裸字节 → echo 上游原样返回（验证真隧道而非 HTTP 代理） */
         expect("隧道发 ping", nl_sock_send(fd, "ping", 4, 0) == 4);
         memset(buf, 0, sizeof(buf));
@@ -2016,6 +2061,15 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
 #endif
     printf("NetLeaf Web Engine Integration Test (P12)\n");
+#ifdef NL_TEST_FIRST_WRITE
+    case_proxy();
+    case_connect();
+    printf("  first-write mask: %d (proxy=1, reply=2, tail=4)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
+    expect("代理首包、CONNECT 200 和隧道余量均遇到短写并恢复",
+           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 7);
+    expect("补发全程保持非阻塞", !__atomic_load_n(&blocking,__ATOMIC_RELAXED));
+    return g_fail != 0;
+#endif
 #if defined(__linux__) || defined(__APPLE__)
     if (argc == 2 && !strcmp(argv[1], "--proxy-connect")) {
         case_upstream_connect_nonblocking();
