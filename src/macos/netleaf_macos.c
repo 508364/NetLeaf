@@ -2217,6 +2217,9 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PRM_PHASE_CONNECT_CONNECTING 4
 #define PRM_PHASE_TLS_HS             5
 #define PRM_PHASE_TLS_RELAY          6  // 6j：TLS 中继在引擎 kqueue 循环中推进（opt-in）
+#define PRM_PHASE_PROXY_SEND         7
+#define PRM_PHASE_CONNECT_REPLY      8
+#define PRM_PHASE_CONNECT_TAIL       9
 #define PR_CONNECT_TIMEOUT_MS        5000   /* 解析+建连共用超时预算 */
 
 /* TLS/H2 隧道所有权句柄的生命周期与迁移状态机已收敛到公共层
@@ -2395,6 +2398,18 @@ static void pr_free_slot(nl_web_macos_engine_t* eng, int idx) {
  * 或"复用却不清理状态导致下一请求 400"的分叉路径。
  * ============================================================ */
 
+/* 原生 kqueue 随 close 自动注销；Linux libkqueue 兼容测试需显式摘读。 */
+static inline void pr_mac_close_reader(nl_web_macos_engine_t* eng, int fd) {
+#if defined(__linux__)
+    struct kevent ev;
+    EV_SET(&ev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+#else
+    (void)eng;
+#endif
+    close(fd);
+}
+
 /* 上游连接释放：framing 判定可复用则摘读事件归池，否则直接关闭
  * （kqueue 在 close(fd) 时自动 detach，无需 EV_DELETE） */
 static void pr_mac_conn_release_up(nl_web_macos_engine_t* eng, int idx) {
@@ -2409,7 +2424,7 @@ static void pr_mac_conn_release_up(nl_web_macos_engine_t* eng, int idx) {
         kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
         nl_px_pool_put(eng->up_pool, eng->pr_up_key[idx], ufd);
     } else {
-        close(ufd);   // close 自动 detach kqueue
+        pr_mac_close_reader(eng, ufd);
     }
     eng->pr_fd_upstream[idx] = 0;
 }
@@ -2420,7 +2435,7 @@ static void pr_mac_conn_release_up(nl_web_macos_engine_t* eng, int idx) {
 static void pr_mac_conn_close(nl_web_macos_engine_t* eng, int idx) {
     int cfd = eng->pr_fd_client[idx];
     pr_mac_conn_release_up(eng, idx);
-    if (cfd >= 0) close(cfd);   // close 自动 detach kqueue
+    if (cfd >= 0) pr_mac_close_reader(eng, cfd);
     pr_free_slot(eng, idx);
 }
 
@@ -3963,67 +3978,70 @@ static void pr_mac_proxy_fail(nl_web_macos_engine_t* eng, int idx, int send_err)
     pr_free_slot(eng, idx);
 }
 
-/* CONNECT 隧道：上游连接就绪后回 200、转发请求头残留并进入隧道泵。
- * 同步成功 / 异步解析结果 / CONNECTING 完成三处共用，请求位置从槽位
- * 保留的 hbuf/hdr_len 重算。 */
+/* CONNECT 先送 200，再送首包残留；反代先送组好的请求。复用槽位已有
+ * 缓冲与计数，短写只保留剩余长度，任一时刻只等一侧可写。 */
+static void pr_mac_first_write(nl_web_macos_engine_t* eng, int idx) {
+    static const char ok[] = NL_PX_CONNECT_OK_HDR;
+    int cfd = eng->pr_fd_client[idx], ufd = eng->pr_fd_upstream[idx];
+    struct kevent ev;
+    for (;;) {
+        int phase = eng->pr_phase[idx];
+        int reply = phase == PRM_PHASE_CONNECT_REPLY;
+        int fd = reply ? cfd : ufd;
+        const char* end = reply ? ok + sizeof(ok)-1 :
+            (phase == PRM_PHASE_CONNECT_TAIL ? eng->pr_hbuf[idx] : eng->pr_hbuf_out[idx]) + eng->pr_hdr_len[idx];
+        int left = eng->pr_remain[idx];
+        if (left > 0) {
+            ssize_t w = send(fd, end-left, (size_t)left, 0);
+            if (w > 0) {
+                eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+                eng->pr_remain[idx] -= (int)w;
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                EV_SET(&ev, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+                if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) == 0 || errno == ENOENT) {
+                    EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, (void*)PR_UDATA(idx, !reply));
+                    if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) == 0) return;
+                }
+            }
+            pr_mac_proxy_fail(eng, idx, phase == PRM_PHASE_PROXY_SEND);
+            return;
+        }
+        if (reply) {
+            pr_acc_status(eng, idx, 200);
+            eng->pr_phase[idx] = PRM_PHASE_CONNECT_TAIL;
+            eng->pr_remain[idx] = eng->pr_hdr_len[idx];
+            continue;
+        }
+        int tunnel = phase == PRM_PHASE_CONNECT_TAIL;
+        if (tunnel) {
+            eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
+            eng->pr_route_idx[idx] = -1;
+        }
+        eng->pr_hdr_len[idx] = 0;
+        eng->pr_phase[idx] = PRM_PHASE_NORMAL;
+        eng->pr_state[idx] = PR_ST_DIR_W | PR_ST_ACTIVE | (tunnel ? 0 : (eng->pr_state[idx] & PR_ST_KA));
+        EV_SET(&ev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
+        if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) < 0) { pr_mac_proxy_fail(eng, idx, !tunnel); return; }
+        EV_SET(&ev, ufd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
+        if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) < 0) pr_mac_proxy_fail(eng, idx, !tunnel);
+        return;
+    }
+}
+
 static void pr_mac_connect_tunnel_established(nl_web_macos_engine_t* eng, int idx, int nfdu) {
     eng->pr_fd_upstream[idx] = nfdu;
     char* hbuf = eng->pr_hbuf[idx];
     int hlen = eng->pr_hdr_len[idx];
-    char* line_end = hbuf ? memchr(hbuf, '\n', (size_t)hlen) : NULL;
-    char* che = NULL;
-    if (line_end) {
-        size_t rest_n = (size_t)(hlen - (int)(line_end + 1 - hbuf));
-        che = (char*)pr_memfind(line_end + 1, rest_n, "\r\n\r\n", 4);
-    }
+    char* che = (char*)nl_px_find_hdr_end(hbuf, (size_t)hlen);
     if (!che) { pr_mac_proxy_fail(eng, idx, 1); return; }
-    int cfd = eng->pr_fd_client[idx];
-    /* 回 200 Connection Established（临时切阻塞保证一次写完） */
-    /* 第206轮去重：隧道 200 响应头统一用 NL_PX_CONNECT_OK_HDR（三平台同一份） */
-    static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
-    int cfl = fcntl(cfd, F_GETFL, 0);
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
-    size_t ok_sent = 0;
-    while (ok_sent < sizeof(ok_hdr) - 1) {
-        ssize_t w = send(cfd, ok_hdr + ok_sent, sizeof(ok_hdr) - 1 - ok_sent, 0);
-        if (w <= 0) break;
-        ok_sent += (size_t)w;
-    }
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
-    if (ok_sent != sizeof(ok_hdr) - 1) {
-        pr_mac_proxy_fail(eng, idx, 0);
-        return;
-    }
-    pr_acc_status(eng, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
-    /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
-    int hdr_total = (int)(che + 4 - hbuf);
-    int leftn = hlen - hdr_total;
-    if (leftn > 0) {
-        int ufl = fcntl(nfdu, F_GETFL, 0);
-        int nb = (ufl >= 0 && (ufl & O_NONBLOCK)) ? 1 : 0;
-        if (ufl >= 0) fcntl(nfdu, F_SETFL, ufl & ~O_NONBLOCK);
-        ssize_t off = 0;
-        while (off < leftn) {
-            ssize_t w = send(nfdu, hbuf + hdr_total + off, (size_t)(leftn - off), 0);
-            if (w <= 0) break;
-            off += w;
-        }
-        if (ufl >= 0) fcntl(nfdu, F_SETFL, nb ? (ufl | O_NONBLOCK) : ufl);
-    }
-    /* 进入隧道泵：上游切非阻塞 + 注册 kqueue 读事件；up_parse=TUNNEL
-     * 让泵只做裸字节透传，不再做 HTTP 解析。任一侧 EOF/错误 →
-     * pr_mac_conn_close 统一关双端。 */
-    int uf = fcntl(nfdu, F_GETFL, 0);
-    if (uf >= 0 && !(uf & O_NONBLOCK)) fcntl(nfdu, F_SETFL, uf | O_NONBLOCK);
-    eng->pr_fd_upstream[idx] = nfdu;
-    eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
-    eng->pr_state[idx] = PR_ST_DIR_W | PR_ST_ACTIVE;   /* KA/DRAIN 全清：不回 KA 复用 */
-    eng->pr_route_idx[idx] = -1;
-    eng->pr_remain[idx] = 0;
-    eng->pr_hdr_len[idx] = 0;   /* 请求头已消费，之后字节全是隧道负载 */
-    struct kevent uev;
-    EV_SET(&uev, nfdu, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
-    kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
+    int tail = hlen - (int)(che + 4 - hbuf);
+    if (tail > 0) memmove(hbuf, che + 4, (size_t)tail);
+    eng->pr_hdr_len[idx] = tail;
+    eng->pr_phase[idx] = PRM_PHASE_CONNECT_REPLY;
+    eng->pr_remain[idx] = sizeof(NL_PX_CONNECT_OK_HDR)-1;
+    pr_mac_first_write(eng, idx);
 }
 
 /* 反代路由：上游连接就绪后的统一后续（构造上游请求 / HTTPS 移交 / 首包发送 /
@@ -4078,11 +4096,13 @@ static void pr_mac_proxy_established(nl_web_macos_engine_t* eng, int idx, int nf
         else
             eng->pr_up_key[idx][0] = '\0';
     }
-    /* 第98轮：池取出的 fd 本就是非阻塞（归还前设置的不变式），跳过重复
-     * GET+SET —— 每池化请求省 2 次 fcntl。新建 fd 仍需设非阻塞注册 kqueue。 */
-    if (!from_pool) {
-        int uf_flags = fcntl(nfdu, F_GETFL, 0);
-        if (uf_flags >= 0) fcntl(nfdu, F_SETFL, uf_flags | O_NONBLOCK);
+    /* 池命中跳过建连，首包排空之前同样暂停客户端读。 */
+    if (from_pool) {
+        struct kevent pause;
+        EV_SET(&pause, eng->pr_fd_client[idx], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        if (kevent(eng->kqfd, &pause, 1, NULL, 0, NULL) < 0 && errno != ENOENT) {
+            pr_mac_proxy_fail(eng, idx, 1); return;
+        }
     }
 
     int build_n = pr_build_upstream_http(eng, idx, method, path, proto,
@@ -4100,6 +4120,7 @@ static void pr_mac_proxy_established(nl_web_macos_engine_t* eng, int idx, int nf
             build_n += (int)req_body_len;
         }
     }
+    if (build_n <= 0) { pr_mac_proxy_fail(eng, idx, 1); return; }
     // HTTPS 上游：优先事件循环非阻塞握手，完成后再移交 TLS 隧道线程中继
     if (route_proto == NL_PROXY_HTTPS) {
         if (pr_tls_begin_macos(eng, idx, eng->pr_fd_client[idx], nfdu, up_host,
@@ -4110,37 +4131,9 @@ static void pr_mac_proxy_established(nl_web_macos_engine_t* eng, int idx, int nf
         eng->pr_hdr_len[idx] = 0;
         return;
     }
-    if (build_n > 0) {
-        /* 第98轮：非阻塞直发（此处 fd 恒非阻塞：新建即设 O_NONBLOCK /
-         * 池取本就非阻塞）—— 首包 ≤8KB 进空发送缓冲不会 EAGAIN，热路径省
-         * 原"临时切阻塞发+发完恢复"2 次 fcntl；仅 EAGAIN/EWOULDBLOCK 时才
-         * 临时切阻塞补发剩余字节再恢复（补发与旧实现等价，不丢字节）。 */
-        ssize_t off = 0;
-        int need_block = 0;
-        while (off < build_n) {
-            ssize_t w = send(nfdu, ubuf + off, (size_t)(build_n - off), 0);
-            if (w > 0) { off += w; continue; }
-            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) need_block = 1;
-            break;
-        }
-        if (need_block && off < build_n) {
-            int blk_fl = fcntl(nfdu, F_GETFL, 0);
-            if (blk_fl >= 0) fcntl(nfdu, F_SETFL, blk_fl & ~O_NONBLOCK);
-            while (off < build_n) {
-                ssize_t w = send(nfdu, ubuf + off, (size_t)(build_n - off), 0);
-                if (w <= 0) break;
-                off += w;
-            }
-            if (blk_fl >= 0) fcntl(nfdu, F_SETFL, blk_fl | O_NONBLOCK);
-        }
-    }
-    eng->pr_hdr_len[idx] = 0;   // 首包已消费（请求头与 body 均已发往上游）
-    struct kevent uev;
-    EV_SET(&uev, nfdu, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
-    kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
-    /* 第204轮：保留 PR_ST_KA（proxy 响应完成点据此判定客户端连接
-     * 能否复用），清 DRAIN/UP_EOF 等旧状态 */
-    eng->pr_state[idx] = (eng->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
+    eng->pr_phase[idx] = PRM_PHASE_PROXY_SEND;
+    eng->pr_remain[idx] = eng->pr_hdr_len[idx] = build_n;
+    pr_mac_first_write(eng, idx);
 }
 
 /* 异步阶段事件统一的收口入口：RESOLVING 阶段忽略任何事件（上游 fd 尚未
@@ -4149,9 +4142,15 @@ static void pr_mac_proxy_established(nl_web_macos_engine_t* eng, int idx, int nf
 static void pr_mac_connect_event(nl_web_macos_engine_t* eng, int idx, int is_up,
                                  const struct kevent* kev) {
     uint8_t ph = eng->pr_phase[idx];
+    if (ph == PRM_PHASE_PROXY_SEND || ph == PRM_PHASE_CONNECT_REPLY || ph == PRM_PHASE_CONNECT_TAIL) {
+        if (is_up != (ph != PRM_PHASE_CONNECT_REPLY) || kev->filter != EVFILT_WRITE) return;
+        if (kev->flags & EV_ERROR) pr_mac_proxy_fail(eng, idx, ph == PRM_PHASE_PROXY_SEND);
+        else pr_mac_first_write(eng, idx);
+        return;
+    }
     if (ph == PRM_PHASE_PROXY_RESOLVING || ph == PRM_PHASE_CONNECT_RESOLVING)
         return;
-    if (!is_up) return;
+    if (!is_up || kev->filter != EVFILT_WRITE) return;
     int ufd = eng->pr_fd_upstream[idx];
     int err = 0;
     socklen_t el = sizeof(err);
@@ -4166,10 +4165,6 @@ static void pr_mac_connect_event(nl_web_macos_engine_t* eng, int idx, int is_up,
     struct kevent dw;
     EV_SET(&dw, ufd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     kevent(eng->kqfd, &dw, 1, NULL, 0, NULL);
-    int cfd = eng->pr_fd_client[idx];
-    struct kevent rev;
-    EV_SET(&rev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
-    kevent(eng->kqfd, &rev, 1, NULL, 0, NULL);
     eng->pr_phase[idx] = PRM_PHASE_NORMAL;
     if (ph == PRM_PHASE_CONNECT_CONNECTING)
         pr_mac_connect_tunnel_established(eng, idx, ufd);
@@ -4255,7 +4250,12 @@ static int pr_dns_start(nl_web_macos_engine_t* eng, int idx, int is_tunnel,
     if (cfd >= 0) {   /* 等待期间摘除客户端读事件（kqueue 无半关闭探测器） */
         struct kevent dev;
         EV_SET(&dev, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        kevent(eng->kqfd, &dev, 1, NULL, 0, NULL);
+        if (kevent(eng->kqfd, &dev, 1, NULL, 0, NULL) < 0 && errno != ENOENT) {
+            eng->pr_dns_req[idx] = NULL;
+            free(job);
+            pr_mac_proxy_fail(eng, idx, 1);
+            return 0;
+        }
     }
 
     pthread_mutex_lock(&eng->pr_dns_mu);
@@ -4269,14 +4269,9 @@ static int pr_dns_start(nl_web_macos_engine_t* eng, int idx, int is_tunnel,
 
 /* 应用一个解析完成结果到槽位（引擎线程调用，已确认任务仍属该槽位）。 */
 static void pr_dns_job_apply(nl_web_macos_engine_t* eng, int idx, pr_dns_job_t* job) {
-    int cfd = eng->pr_fd_client[idx];
     if (job->rc == 0 && job->fd >= 0) {
         int fd = job->fd;
         job->fd = -1;
-        /* 恢复客户端读 */
-        struct kevent rev;
-        EV_SET(&rev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
-        kevent(eng->kqfd, &rev, 1, NULL, 0, NULL);
         eng->pr_fd_upstream[idx] = fd;
         eng->pr_phase[idx] = PRM_PHASE_NORMAL;
         if (job->is_tunnel)
@@ -4292,14 +4287,31 @@ static void pr_dns_job_apply(nl_web_macos_engine_t* eng, int idx, pr_dns_job_t* 
         eng->pr_fd_upstream[idx] = ufd;
         eng->pr_phase[idx] = job->is_tunnel ? PRM_PHASE_CONNECT_CONNECTING
                                             : PRM_PHASE_PROXY_CONNECTING;
-        eng->pr_last_active_ms[idx] = pr_pool_now_ms();
         struct kevent uev;
         EV_SET(&uev, ufd, EVFILT_WRITE, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
-        kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
+        if (kevent(eng->kqfd, &uev, 1, NULL, 0, NULL) < 0) pr_mac_proxy_fail(eng, idx, 1);
         return;
     }
     if (job->fd >= 0) close(job->fd);
     pr_mac_proxy_fail(eng, idx, 1);
+}
+
+/* 数字地址不入 DNS 队列。立即成功和 EINPROGRESS 复用解析结果处理。 */
+static void pr_mac_dial(nl_web_macos_engine_t* eng, int idx, int tunnel, const char* host, int port) {
+    pr_dns_job_t result = {0};
+    result.is_tunnel = tunnel;
+    eng->pr_last_active_ms[idx] = pr_pool_now_ms();
+    result.rc = pr_nb_connect_fast(host, port, &result.fd);
+    if (result.rc == 2) {
+        if (eng->wake_pipe[1] > 0 && pr_dns_start(eng, idx, tunnel, host, port) == 0) return;
+        result.rc = pr_nb_connect(host, port, &result.fd);
+    }
+    if (result.rc >= 0) {
+        struct kevent ev;
+        EV_SET(&ev, eng->pr_fd_client[idx], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        if (kevent(eng->kqfd, &ev, 1, NULL, 0, NULL) < 0 && errno != ENOENT) result.rc = -1;
+    }
+    pr_dns_job_apply(eng, idx, &result);
 }
 
 /* 收取完成队列：结果仍对应槽位则应用，否则视为过期结果丢弃（关闭 fd）。 */
@@ -4836,7 +4848,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     if (eng->pr_phase[si] != PRM_PHASE_NORMAL) {
                         int64_t last = eng->pr_last_active_ms[si];
                         if (last <= 0 || (now_ms - last) >= PR_CONNECT_TIMEOUT_MS)
-                            pr_mac_proxy_fail(eng, si, 1);
+                            pr_mac_proxy_fail(eng, si, eng->pr_phase[si] != PRM_PHASE_CONNECT_REPLY &&
+                                                     eng->pr_phase[si] != PRM_PHASE_CONNECT_TAIL);
                         continue;
                     }
                     int64_t last = eng->pr_last_active_ms[si];
@@ -4876,7 +4889,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             if (idx >= eng->cap || !(eng->pr_state[idx] & PR_ST_ACTIVE)) continue;
             int cfd = eng->pr_fd_client[idx];
             int ufd = eng->pr_fd_upstream[idx];
-            if (cfd <= 0) continue;
+            if (cfd <= 0 || (int)events[i].ident != (is_up ? ufd : cfd)) continue;
             if (eng->pr_state[idx] & PR_ST_TLS) continue;   // 已移交隧道，忽略迟到事件
 
             /* TLS 非阻塞握手：只处理上游方向，完成后移交隧道线程 */
@@ -5093,61 +5106,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                             }
                             continue;
                         }
-                        /* b. 建连：阻塞 connect（5 秒超时），不走 route/up_pool */
-                        int nfdu = nl_px_connect_timeout(thost, tport, 5);
-                        if (nfdu < 0) {
-                            send_http_error(cfd, 502, "Bad Gateway");
-                            pr_mac_conn_close(eng, idx);
-                            continue;
-                        }
-                        /* c. 回 200 Connection Established（临时切阻塞保证一次写完） */
-                        /* 第206轮去重：隧道 200 响应头统一用 NL_PX_CONNECT_OK_HDR（三平台同一份） */
-                    static const char ok_hdr[] = NL_PX_CONNECT_OK_HDR;
-                        int cfl = fcntl(cfd, F_GETFL, 0);
-                        fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
-                        size_t ok_sent = 0;
-                        while (ok_sent < sizeof(ok_hdr) - 1) {
-                            ssize_t w = send(cfd, ok_hdr + ok_sent,
-                                             sizeof(ok_hdr) - 1 - ok_sent, 0);
-                            if (w <= 0) break;
-                            ok_sent += (size_t)w;
-                        }
-                        fcntl(cfd, F_SETFL, cfl);   /* 恢复原非阻塞态 */
-                        if (ok_sent != sizeof(ok_hdr) - 1) {
-                            pr_mac_conn_close(eng, idx);
-                            close(nfdu);
-                            continue;
-                        }
-                        pr_acc_status(eng, idx, 200);   /* CONNECT 隧道建立成功：INFO 档结果码 */
-                        /* 头后与 CONNECT 同包到达的残留字节属于隧道负载，转给上游 */
-                        int hdr_total = (int)(che + 4 - hbuf);
-                        int leftn = *hlen - hdr_total;
-                        if (leftn > 0) {
-                            int ufl = fcntl(nfdu, F_GETFL, 0);
-                            fcntl(nfdu, F_SETFL, ufl & ~O_NONBLOCK);
-                            ssize_t off = 0;
-                            while (off < leftn) {
-                                ssize_t w = send(nfdu, hbuf + hdr_total + off,
-                                                 (size_t)(leftn - off), 0);
-                                if (w <= 0) break;
-                                off += w;
-                            }
-                            fcntl(nfdu, F_SETFL, ufl | O_NONBLOCK);
-                        }
-                        /* d. 进入隧道泵：上游切非阻塞 + 注册 kqueue 读事件；
-                         *    up_parse=TUNNEL 让泵只做裸字节透传，不再做 HTTP 解析。
-                         *    任一侧 EOF/错误 → pr_mac_conn_close 统一关双端。 */
-                        int uf = fcntl(nfdu, F_GETFL, 0);
-                        fcntl(nfdu, F_SETFL, uf | O_NONBLOCK);
-                        eng->pr_fd_upstream[idx] = nfdu;
-                        eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
-                        eng->pr_state[idx] = PR_ST_DIR_W | PR_ST_ACTIVE;   /* KA/DRAIN 全清：不回 KA 复用 */
-                        eng->pr_route_idx[idx] = -1;
-                        eng->pr_remain[idx] = 0;
-                        *hlen = 0;   /* 请求头已消费，之后字节全是隧道负载 */
-                        struct kevent uev;
-                        EV_SET(&uev, nfdu, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
-                        kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
+                        pr_mac_dial(eng, idx, 1, thost, tport);
                         continue;
                     }
                     /* ---- REST 动态路由（静态表未命中前，数据驱动引擎路径）----
@@ -5255,13 +5214,6 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         continue;
                     }
 
-                    // 上游请求的原始头与 body 区间（TCP 透传整段首包）
-                    char*  raw      = is_tcp_proxy ? hbuf : (line_end + 1);
-                    size_t raw_len  = is_tcp_proxy ? (size_t)*hlen : (size_t)(hdr_end - raw);
-                    size_t body_off = is_tcp_proxy ? (size_t)*hlen
-                                                   : (size_t)(hdr_end - hbuf) + 4;
-                    size_t req_body_len = ((size_t)*hlen > body_off) ? ((size_t)*hlen - body_off) : 0;
-
                     /* 第204轮缺陷1：keep-alive / Content-Length 判定（公共层统一
                      * 规则：HTTP/1.1 默认持久、Connection: close 则关；HTTP/1.0
                      * 默认关、Connection: keep-alive 才持久；chunked 或非法 CL
@@ -5325,7 +5277,7 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                      * 剥离 —— body 已全到 → 压缩保留其后的管道化残留；未到全 →
                      * 记入 drain 等响应完成后收齐（DRAIN 阶段）。proxy 路由不剥离：
                      * hdr_end 之后的首包 body 还要转发给上游。
-                     * 剥离必须放在所有 hdr_end/line_end 使用（上方 raw 计算、h2
+                     * 剥离必须放在所有 hdr_end/line_end 使用（上方 h2
                      * 升级检查）之后 —— memmove 会使这些指针失效。 */
                     if (!is_tcp_proxy && r->type != NL_ROUTE_TYPE_PROXY) {
                         int boff = (int)(hdr_end + 4 - hbuf);
@@ -5507,105 +5459,18 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                         continue;
                     }
                     eng->pr_up[idx].req_is_head = (strcmp(method, "HEAD") == 0) ? 1 : 0;
-                    char up_host[512];
-                    int  up_port = 0;
-                    {
-                        char uc[512];
-                        snprintf(uc, sizeof(uc), "%s", r->upstream);
-                        char* colon = strrchr(uc, ':');
-                        if (colon) { *colon = '\0'; up_port = atoi(colon + 1); snprintf(up_host, sizeof(up_host), "%s", uc); }
-                        else { up_port = (r->protocol == NL_PROXY_HTTPS) ? 443 : 80; snprintf(up_host, sizeof(up_host), "%s", uc); }
-                        if (up_port <= 0) up_port = (r->protocol == NL_PROXY_HTTPS) ? 443 : 80;
-                    }
-                    int nfdu = -1;
-                    int from_pool = 0;
-                    // HTTPS 上游带 TLS 会话状态，不能复用裸 socket 池
-                    if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS && eng->up_pool) {
-                        nfdu = (int)nl_px_pool_get(eng->up_pool, up_host, up_port, (int)r->protocol);
-                        if (nfdu >= 0) from_pool = 1;   /* 池取出的 fd 保持非阻塞不变式 */
-                    }
-                    if (nfdu < 0) nfdu = nl_proxy_connect_upstream(r);
-                    if (nfdu < 0) {
-                        send_http_error(cfd, 502, "Bad Gateway");
-                        pr_mac_conn_close(eng, idx);   // 第204轮：错误响应固定 close
-                        continue;
-                    }
-                    eng->pr_fd_upstream[idx] = nfdu;
-                    // 记录池 key（tcp/https 不参与池，置空），响应完成归还池时使用
-                    if (eng->pr_up_key[idx]) {
-                        if (r->protocol != NL_PROXY_TCP && r->protocol != NL_PROXY_HTTPS)
-                            nl_px_pool_make_key(eng->pr_up_key[idx], 576, up_host, up_port, (int)r->protocol);
-                        else
-                            eng->pr_up_key[idx][0] = '\0';
-                    }
-                    /* 第98轮：池取出的 fd 本就是非阻塞（归还前设置的不变式），跳过重复
-                     * GET+SET —— 每池化请求省 2 次 fcntl。新建 fd 仍需设非阻塞注册 kqueue。 */
-                    if (!from_pool) {
-                        int uf_flags = fcntl(nfdu, F_GETFL, 0);
-                        fcntl(nfdu, F_SETFL, uf_flags | O_NONBLOCK);
-                    }
                     eng->pr_route_idx[idx] = ridx;
-
-                    char* ubuf = eng->pr_hbuf_out[idx];
-                    int build_n = pr_build_upstream_http(eng, idx, method, path, proto,
-                                                         raw, raw_len, ubuf, 8192);
-                    if (build_n > 0 && req_body_len > 0) {
-                        // 首包里的 body（如小 POST）必须紧随请求头一起发给上游，不能丢
-                        size_t need = (size_t)build_n + req_body_len;
-                        if (need > 8192) {
-                            char* nb = (char*)realloc(ubuf, need);
-                            if (!nb) build_n = -1;
-                            else { ubuf = nb; eng->pr_hbuf_out[idx] = nb; }
-                        }
-                        if (build_n > 0) {
-                            memcpy(ubuf + build_n, hbuf + body_off, req_body_len);
-                            build_n += (int)req_body_len;
-                        }
-                    }
-                    // HTTPS 上游：优先事件循环非阻塞握手，完成后再移交 TLS 隧道线程中继
-                    if (r->protocol == NL_PROXY_HTTPS) {
-                        if (pr_tls_begin_macos(eng, idx, cfd, nfdu, up_host,
-                                               ubuf, build_n)) {
-                            continue;
-                        }
-                        (void)pr_tls_start_tunnel_macos(eng, idx, cfd, nfdu, up_host,
-                                                        ubuf, build_n);
-                        *hlen = 0;
-                        continue;
-                    }
-                    if (build_n > 0) {
-                        /* 第98轮：非阻塞直发（此处 fd 恒非阻塞：新建即设 O_NONBLOCK /
-                         * 池取本就非阻塞）—— 首包 ≤8KB 进空发送缓冲不会 EAGAIN，
-                         * 热路径省原"临时切阻塞发+发完恢复"2 次 fcntl；仅
-                         * EAGAIN/EWOULDBLOCK 时才临时切阻塞补发剩余字节再恢复
-                         *（补发与旧实现等价，不丢字节），真错误 break 交给后续
-                         * EOF/错误路径处理。 */
-                        ssize_t off = 0;
-                        int need_block = 0;
-                        while (off < build_n) {
-                            ssize_t w = send(nfdu, ubuf + off, (size_t)(build_n - off), 0);
-                            if (w > 0) { off += w; continue; }
-                            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) need_block = 1;
-                            break;
-                        }
-                        if (need_block && off < build_n) {
-                            int blk_fl = fcntl(nfdu, F_GETFL, 0);
-                            if (blk_fl >= 0) fcntl(nfdu, F_SETFL, blk_fl & ~O_NONBLOCK);
-                            while (off < build_n) {
-                                ssize_t w = send(nfdu, ubuf + off, (size_t)(build_n - off), 0);
-                                if (w <= 0) break;
-                                off += w;
-                            }
-                            if (blk_fl >= 0) fcntl(nfdu, F_SETFL, blk_fl | O_NONBLOCK);
-                        }
-                    }
-                    *hlen = 0;   // 首包已消费（请求头与 body 均已发往上游）
-                    struct kevent uev;
-                    EV_SET(&uev, nfdu, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
-                    kevent(eng->kqfd, &uev, 1, NULL, 0, NULL);
-                    /* 第204轮：保留 PR_ST_KA（proxy 响应完成点据此判定客户端连接
-                     * 能否复用），清 DRAIN/UP_EOF 等旧状态 */
-                    eng->pr_state[idx] = (eng->pr_state[idx] & PR_ST_KA) | PR_ST_DIR_W | PR_ST_ACTIVE;
+                    char up_host[512];
+                    int up_port;
+                    int route_proto = (int)r->protocol;
+                    pr_mac_upstream_hostport(r->upstream, route_proto, up_host, sizeof(up_host), &up_port);
+                    int pooled = -1;
+                    if (route_proto == NL_PROXY_HTTP && eng->up_pool)
+                        pooled = (int)nl_px_pool_get(eng->up_pool, up_host, up_port, route_proto);
+                    if (pooled >= 0)
+                        pr_mac_proxy_established(eng, idx, pooled, 1);
+                    else
+                        pr_mac_dial(eng, idx, 0, up_host, up_port);
                     continue;
                 }
             }

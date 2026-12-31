@@ -1396,7 +1396,18 @@ static void case_connect(void) {
 #endif
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
+/* macOS 在启动时决定是否进入 kqueue。预先注册反代路由且固定单实例，
+ * 避免多引擎或 worker 池掩盖 owner 被阻塞。 */
+static nl_web_server_t* connect_test_start(int port, const char* path, const char* upstream) {
+    nl_web_server_t* s = nl_web_create(port);
+    if (!s) return NULL;
+    nl_web_set_engine_threads(s, 1);
+    nl_web_add_proxy(s, path, upstream);
+    if (nl_web_start(s) != NL_OK) { nl_web_destroy(s); return NULL; }
+    return s;
+}
+
 /* r. 上游非阻塞建连（第132轮）：占满 listen backlog 让上游 connect 挂起
  *    （SYN 被丢弃），验证：挂起期间引擎仍快速服务本地路由；5s 建连超时回 502；
  *    上游拒绝连接时快速回 502（走 EPOLLOUT + SO_ERROR 失败分支）。 */
@@ -1458,7 +1469,9 @@ static void case_upstream_connect_nonblocking(void) {
     }
 
     int port = g_port++;
-    nl_web_server_t* s = engine_start(port, 0, 0);
+    char target[64];
+    snprintf(target, sizeof(target), "http://127.0.0.1:%d", stall_up_port);
+    nl_web_server_t* s = connect_test_start(port, "/stall", target);
     if (!s) {
         expect("start nonblock proxy server", 0);
         for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
@@ -1466,9 +1479,6 @@ static void case_upstream_connect_nonblocking(void) {
         return;
     }
     nl_web_add_route(s, "/c", "fast-ok", "text/plain");
-    char target[64];
-    snprintf(target, sizeof(target), "http://127.0.0.1:%d", stall_up_port);
-    nl_web_add_proxy(s, "/stall", target);
     if (refuse_port > 0) {
         char rtarget[64];
         snprintf(rtarget, sizeof(rtarget), "http://127.0.0.1:%d", refuse_port);
@@ -1605,7 +1615,9 @@ static void case_dns_async_proxy(void) {
     }
 
     int port = g_port++;
-    nl_web_server_t* s = engine_start(port, 0, 0);
+    char t_up[64], t_dead[64], t_stall[64];
+    snprintf(t_up, sizeof(t_up), "http://localhost:%d", up_port);
+    nl_web_server_t* s = connect_test_start(port, "/p", t_up);
     if (!s) {
         expect("start dns proxy server", 0);
         for (int i = 0; i < nfill; i++) nl_sock_close(fill[i]);
@@ -1614,9 +1626,6 @@ static void case_dns_async_proxy(void) {
         return;
     }
     nl_web_add_route(s, "/c", "dns-fast-ok", "text/plain");
-    char t_up[64], t_dead[64], t_stall[64];
-    snprintf(t_up, sizeof(t_up), "http://localhost:%d", up_port);
-    nl_web_add_proxy(s, "/p", t_up);
     if (dead_port > 0) {
         snprintf(t_dead, sizeof(t_dead), "http://localhost:%d", dead_port);
         nl_web_add_proxy(s, "/dead", t_dead);
@@ -2002,11 +2011,20 @@ static void case_ws_upgrade(void) {
     engine_stop(s);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif
     printf("NetLeaf Web Engine Integration Test (P12)\n");
+#if defined(__linux__) || defined(__APPLE__)
+    if (argc == 2 && !strcmp(argv[1], "--proxy-connect")) {
+        case_upstream_connect_nonblocking();
+        case_dns_async_proxy();
+        return g_fail != 0;
+    }
+#else
+    (void)argc; (void)argv;
+#endif
 
     case_content();
     case_file();
@@ -2027,9 +2045,11 @@ int main(void) {
     case_trace();                /* 第205轮 TRACE 回显 */
     case_connect();              /* 第205轮 CONNECT 真隧道 + 目标白名单 */
     case_ws_upgrade();           /* 第206轮 WS 同端口升级（HTTP/WS 混合） */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
     case_dns_async_proxy();                /* 第133轮：域名异步解析 */
+#endif
+#if defined(__linux__)
     case_legacy_proxy_connect_timeout();   /* 7a：legacy worker 反代建连限时 */
 #endif
 
