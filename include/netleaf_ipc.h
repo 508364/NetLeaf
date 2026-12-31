@@ -70,7 +70,8 @@ NL_IPC_API int nl_ipc_connect(nl_ipc_t* ipc, void** conn);
 
 /* 带超时的 connect（POSIX：非阻塞 connect + 等待可写 + SO_ERROR；
  * Windows：WaitNamedPipe/CreateFile 限时重试）。
- * timeout_ms <= 0 表示使用默认/立即判断；返回 0 成功、-1 失败或超时。 */
+ * POSIX：timeout_ms < 0 使用普通阻塞连接，0 立即判断，正数为毫秒预算。
+ * 返回 0 成功、-1 失败或超时。 */
 NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms);
 
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len);

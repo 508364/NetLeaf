@@ -64,67 +64,24 @@ NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
     }
     
     ipc->server_fd = sock_fd;
+    /* accept_timeout(..., 0) is used from event owners. The listener itself
+     * must be nonblocking or a drained backlog race can park the owner. */
+    int fl = fcntl(sock_fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(sock_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(sock_fd);
+        unlink(ipc->endpoint);
+        ipc->server_fd = -1;
+        return -1;
+    }
     ipc->listening = 1;
     return 0;
 }
 
-NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn) {
-    if (!ipc || !conn) return -1;
-    
-    nl_ipc_conn_t* c = (nl_ipc_conn_t*)calloc(1, sizeof(nl_ipc_conn_t));
-    if (!c) return -1;
-    
-    if (ipc->listening && ipc->server_fd >= 0) {
-        // Server side: accept a new client connection
-        struct sockaddr_un client_addr;
-        socklen_t addr_len = sizeof(client_addr);
-        int client_fd = accept(ipc->server_fd, (struct sockaddr*)&client_addr, &addr_len);
-        
-        if (client_fd < 0) {
-            free(c);
-            return -1;
-        }
-        
-        c->sock_fd = client_fd;
-    } else {
-        // Client side: connect to server
-        int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (sock_fd < 0) {
-            free(c);
-            return -1;
-        }
-        
-        struct sockaddr_un addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        memcpy(addr.sun_path, ipc->endpoint, strnlen(ipc->endpoint, sizeof(addr.sun_path) - 1));
-        
-        if (connect(sock_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-            close(sock_fd);
-            free(c);
-            return -1;
-        }
-        
-        c->sock_fd = sock_fd;
-    }
-    
-    *conn = c;
-    return 0;
-}
-
-NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
-    if (!ipc || !conn) return -1;
-    if (!(ipc->listening && ipc->server_fd >= 0)) return nl_ipc_accept(ipc, conn);
-    if (timeout_ms >= 0) {
-        int r = nl_px_wait_fd((intptr_t)ipc->server_fd, NL_PX_WANT_READ, timeout_ms);
-        if (r <= 0) return -1;
-    }
-    return nl_ipc_accept(ipc, conn);
-}
+#include "../../ipc/nl_ipc_posix.inc.c"
 
 NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
     if (!ipc || !conn) return -1;
-    if (timeout_ms <= 0) return nl_ipc_connect(ipc, conn);
+    if (timeout_ms < 0) return nl_ipc_connect(ipc, conn);
     signal(SIGPIPE, SIG_IGN);
 
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -143,7 +100,7 @@ NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms
 
     int rc = connect(sock_fd, (struct sockaddr*)&addr, sizeof(addr));
     if (rc < 0) {
-        if (errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+        if (errno != EINPROGRESS) {
             close(sock_fd);
             return -1;
         }
@@ -204,71 +161,11 @@ static int write_all(int fd, const void* data, size_t len) {
     return (int)sent;
 }
 
-static long long nl_ipc_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
-NL_IPC_API int nl_ipc_send_timeout(void* conn, const void* data, size_t len, int timeout_ms) {
-    if (!conn || !data || len == 0) return -1;
-    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
-    size_t sent = 0;
-    long long deadline = 0;
-    if (timeout_ms >= 0) deadline = nl_ipc_now_ms() + (long long)timeout_ms;
-    while (sent < len) {
-        int flags = (timeout_ms >= 0) ? MSG_DONTWAIT : 0;
-        ssize_t n = send(c->sock_fd, (const char*)data + sent, len - sent, flags);
-        if (n > 0) {
-            sent += (size_t)n;
-            continue;
-        }
-        if (n == 0) return -1;
-        if (errno == EINTR) continue;
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
-        if (timeout_ms < 0) continue;
-        /* 限时路径：MSG_DONTWAIT 发送不会阻塞，按总预算等待可写 */
-        long long now = nl_ipc_now_ms();
-        if (now >= deadline) return -1;
-        int remaining = (int)(deadline - now);
-        int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_WRITE, remaining);
-        if (r <= 0) return -1;
-    }
-    return 0;
-}
-
-NL_IPC_API int nl_ipc_recv_timeout(void* conn, void* buf, size_t buf_len, size_t* out_len, int timeout_ms) {
-    if (!conn || !buf) return -1;
-    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
-    if (timeout_ms >= 0) {
-        int r = nl_px_wait_fd((intptr_t)c->sock_fd, NL_PX_WANT_READ, timeout_ms);
-        if (r <= 0) return -1;
-    }
-    ssize_t n = recv(c->sock_fd, buf, buf_len, 0);
-    if (n < 0) return -1;
-    if (n == 0) { if (out_len) *out_len = 0; return 0; }
-    if (out_len) *out_len = (size_t)n;
-    return 0;
-}
-
 NL_IPC_API int nl_ipc_send(void* conn, const void* data, size_t len) {
     if (!conn || !data || len == 0) return -1;
     
     nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
     return write_all(c->sock_fd, data, len);
-}
-
-NL_IPC_API int nl_ipc_recv(void* conn, void* buf, size_t buf_len, size_t* out_len) {
-    if (!conn || !buf) return -1;
-    
-    nl_ipc_conn_t* c = (nl_ipc_conn_t*)conn;
-    
-    ssize_t n = recv(c->sock_fd, buf, buf_len, 0);
-    if (n < 0) return -1;
-    if (n == 0) return 0; // Connection closed
-    
-    if (out_len) *out_len = (size_t)n;
-    return 0;
 }
 
 NL_IPC_API int nl_ipc_close(void* conn) {

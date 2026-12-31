@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-12/31-8h（2026-12-31）
+
+### POSIX IPC：竞争接入与限时读写
+
+- Linux Unix socket 与 macOS TCP IPC 统一非阻塞接入和限时收发。先尝试操作，就绪后重试，其他线程先取走连接或数据时只等剩余预算。普通 accept 仍等待连接，普通 recv 遇 EOF 将长度清零。
+- 零超时 connect 不再调用阻塞版本；Linux Unix socket 队列已满时不将 EAGAIN 当作已在建连。macOS 拒绝无法解析为数字 IPv4 的地址。
+- 新增 `IpcDeadlineTest`，覆盖零超时探测、双消费者竞争、阻塞接入、EOF 和写入超时。
+- glibc、musl 全量各 33/33；macOS TCP 源码在 Linux 兼容环境通过同一专项测试。
+
 ## v3.1.2-12/31-8g（2026-12-31）
 
 ### LinkAgg 事件模式：等待错误回退与响应续发

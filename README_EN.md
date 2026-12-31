@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-31)
 
+- **IPC deadlines**: on Linux and macOS, competing accepts and reads retain their original timeout budget. A zero timeout probes without blocking. LinkAgg logs a warning and switches to threads on reactor wait failure.
 - **Linux Web proxy**: partial initial writes, CONNECT replies and tunnel bytes received with the request now resume on epoll writable events instead of switching to blocking sends.
 - **macOS Web proxy**: the kqueue engine now uses writable events for upstream connection completion and partial first writes. DNS normally runs on a resolver thread, with synchronous fallback when asynchronous resolution is unavailable.
 - **All IPv4 and IPv6 interfaces on one port**: call `nl_web_set_listen_mode(s, NL_WEB_LISTEN_ALL)` before startup or set `NETLEAF_LISTEN_MODE=all`. Startup fails if dual-stack listening is unavailable. Use `NL_WEB_LISTEN_DUAL` to allow IPv4 fallback.

@@ -109,6 +109,11 @@ endif()
 
 # 6k：池服务宿主连接事件化端到端回归（POSIX；Windows 命名管道保持线程）
 if(NOT WIN32)
+    add_executable(test_ipc_deadline test_ipc_deadline.c)
+    target_link_libraries(test_ipc_deadline PRIVATE netleaf_core ${NL_TEST_LANG_LINKS} netleaf_ipc Threads::Threads)
+    add_test(NAME IpcDeadlineTest COMMAND test_ipc_deadline)
+    set_tests_properties(IpcDeadlineTest PROPERTIES TIMEOUT 12)
+
     add_executable(test_linkagg_pool_event test_linkagg_pool_event.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_target_properties(test_linkagg_pool_event PROPERTIES ENABLE_EXPORTS ON)
