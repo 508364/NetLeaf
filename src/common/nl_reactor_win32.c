@@ -23,6 +23,8 @@ typedef struct reactor_win_backend {
     SOCKET wake_write;
     WSAPOLLFD* pfds;
     ULONG pfd_cap;
+    ULONG used;  /* 包含唤醒 socket 和尚未压缩的空洞，不依赖公共层 watch_count */
+    ULONG holes;
     int wsa_started;
 } reactor_win_backend_t;
 
@@ -118,74 +120,84 @@ void nl_reactor_backend_destroy(nl_reactor_t* r) {
     r->backend = NULL;
 }
 
-static WSAPOLLFD* find_pfd(reactor_win_backend_t* b, nl_reactor_fd_t fd, ULONG count) {
-    for (ULONG i = 0; i < count; i++)
+static WSAPOLLFD* find_pfd(reactor_win_backend_t* b, nl_reactor_fd_t fd) {
+    for (ULONG i = 1; i < b->used; i++)
         if ((nl_reactor_fd_t)b->pfds[i].fd == fd) return &b->pfds[i];
     return NULL;
 }
 
-static int ensure_pfds(reactor_win_backend_t* b, size_t count) {
-    if ((ULONG)count <= b->pfd_cap) return 0;
-    ULONG ncap = b->pfd_cap ? b->pfd_cap : 256;
-    while ((ULONG)count > ncap) ncap *= 2;
-    WSAPOLLFD* p = (WSAPOLLFD*)realloc(b->pfds, ncap * sizeof(*p));
-    if (!p) return -1;
-    b->pfds = p;
-    b->pfd_cap = ncap;
-    return 0;
+static short poll_events(uint32_t events) {
+    return (short)(((events & NL_REACTOR_READ) ? POLLRDNORM : 0) |
+                   ((events & NL_REACTOR_WRITE) ? POLLWRNORM : 0));
 }
 
 int nl_reactor_backend_add(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events) {
     reactor_win_backend_t* b = (reactor_win_backend_t*)r->backend;
-    if (ensure_pfds(b, r->watch_count + 2) != 0) return -1;
-    for (size_t i = 0; i < r->watch_count + 1; i++) {
-        if (b->pfds[i].fd == 0) {
-            b->pfds[i].fd = (SOCKET)fd;
-            b->pfds[i].events = 0;
-            if (events & NL_REACTOR_READ) b->pfds[i].events |= POLLRDNORM;
-            if (events & NL_REACTOR_WRITE) b->pfds[i].events |= POLLWRNORM;
-            return 0;
+    if ((SOCKET)fd == INVALID_SOCKET || (b->used && (SOCKET)fd == b->wake_read)) return -1;
+    WSAPOLLFD* slot = NULL;
+    if (b->holes) {
+        slot = find_pfd(b, (nl_reactor_fd_t)INVALID_SOCKET);
+        if (!slot) return -1;
+        --b->holes;
+    } else {
+        if (b->used == b->pfd_cap) {
+            if (b->pfd_cap > UINT32_MAX / 2) return -1;
+#if SIZE_MAX <= UINT32_MAX
+            if (b->pfd_cap > SIZE_MAX / sizeof(*slot) / 2) return -1;
+#endif
+            ULONG cap = b->pfd_cap * 2;
+            WSAPOLLFD* grown = (WSAPOLLFD*)realloc(b->pfds, cap * sizeof(*grown));
+            if (!grown) return -1;
+            b->pfds = grown;
+            b->pfd_cap = cap;
         }
+        slot = &b->pfds[b->used++];
     }
-    return -1;
+    slot->fd = (SOCKET)fd;
+    slot->events = poll_events(events);
+    slot->revents = 0; /* 回调中复用槽位也不能继承上一轮的就绪位 */
+    return 0;
 }
 
 int nl_reactor_backend_mod(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events) {
     reactor_win_backend_t* b = (reactor_win_backend_t*)r->backend;
-    WSAPOLLFD* p = find_pfd(b, fd, (ULONG)r->watch_count + 1);
+    WSAPOLLFD* p = find_pfd(b, fd);
     if (!p) return -1;
-    p->events = 0;
-    if (events & NL_REACTOR_READ) p->events |= POLLRDNORM;
-    if (events & NL_REACTOR_WRITE) p->events |= POLLWRNORM;
+    p->events = poll_events(events);
+    p->revents &= (short)(p->events | POLLERR | POLLHUP | POLLNVAL);
     return 0;
 }
 
 int nl_reactor_backend_del(nl_reactor_t* r, nl_reactor_fd_t fd) {
     reactor_win_backend_t* b = (reactor_win_backend_t*)r->backend;
-    for (size_t i = 0; i < r->watch_count + 1; i++) {
-        if ((nl_reactor_fd_t)b->pfds[i].fd == fd) {
-            b->pfds[i].fd = 0;
-            b->pfds[i].events = 0;
-            return 0;
-        }
-    }
-    return -1;
+    WSAPOLLFD* p = find_pfd(b, fd);
+    if (!p) return -1;
+    p->fd = INVALID_SOCKET;
+    p->events = p->revents = 0;
+    ++b->holes;
+    return 0;
 }
 
 int nl_reactor_backend_wait(nl_reactor_t* r, int timeout_ms) {
     reactor_win_backend_t* b = (reactor_win_backend_t*)r->backend;
-    ULONG count = 0;
-    for (size_t i = 0; i < r->watch_count + 1; i++) {
-        if (b->pfds[i].fd != 0) {
-            if (count != i) b->pfds[count] = b->pfds[i];
-            count++;
+    /* 仅在新一轮等待前压缩，当前派发批次的下标保持稳定。 */
+    if (b->holes) {
+        ULONG dst = 1;
+        for (ULONG i = 1; i < b->used; ++i) {
+            if (b->pfds[i].fd == INVALID_SOCKET) continue;
+            if (dst != i) b->pfds[dst] = b->pfds[i];
+            ++dst;
         }
+        b->used = dst;
+        b->holes = 0;
     }
+    ULONG count = b->used;
     int n = WSAPoll(b->pfds, count, timeout_ms);
     if (n == SOCKET_ERROR) return WSAGetLastError() == WSAEINTR ? 0 : -1;
-    for (ULONG i = 0; i < count; i++) {
+    for (ULONG i = 0; i < count && n > 0; i++) {
         WSAPOLLFD* p = &b->pfds[i];
         if (!p->revents) continue;
+        --n;
         nl_reactor_fd_t fd = (nl_reactor_fd_t)p->fd;
         if (fd == (nl_reactor_fd_t)b->wake_read) {
             char buf[128];

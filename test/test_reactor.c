@@ -234,6 +234,7 @@ static int make_test_socketpair(SOCKET sv[2]) {
     sv[1] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sv[1] == INVALID_SOCKET ||
         connect(sv[1], (struct sockaddr*)&a, sizeof(a)) == SOCKET_ERROR) {
+        if (sv[1] != INVALID_SOCKET) closesocket(sv[1]);
         closesocket(ls);
         return -1;
     }
@@ -261,8 +262,10 @@ static void test_reactor(void) {
 #endif
 
 #ifdef _WIN32
-    SOCKET sv[2];
-    expect("测试 socketpair", make_test_socketpair(sv) == 0);
+    SOCKET sv[2] = {INVALID_SOCKET, INVALID_SOCKET};
+    int paired = make_test_socketpair(sv) == 0;
+    expect("测试 socketpair", paired);
+    if (!paired) { nl_reactor_destroy(r); return; }
 #else
     int sv[2];
     expect("测试 socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);

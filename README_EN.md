@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2026-12-31)
 
+- **Windows Reactor**: fixed the first socket registration in the WSAPoll backend and prevented missed or stale events when callbacks remove and re-register sockets.
 - **Reactor scheduling**: bounded task batches and coalesced wakeups keep self-posting callbacks from starving I/O and timers. Stopped reactors reject new timers.
 - **IPC deadlines**: on Linux and macOS, competing accepts and reads retain their original timeout budget. A zero timeout probes without blocking. LinkAgg logs a warning and switches to threads on reactor wait failure.
 - **Linux Web proxy**: partial initial writes, CONNECT replies and tunnel bytes received with the request now resume on epoll writable events instead of switching to blocking sends.

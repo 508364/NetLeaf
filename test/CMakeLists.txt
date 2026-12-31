@@ -395,6 +395,16 @@ endif()
 add_test(NAME ReactorRingTest COMMAND test_reactor)
 set_tests_properties(ReactorRingTest PROPERTIES TIMEOUT 30)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # 使用 POSIX socket/poll 代替 Winsock 系统调用，实际编译 Windows 后端源码。
+    add_executable(test_wsapoll_backend test_wsapoll_backend.c
+        ../src/common/nl_reactor.c ../src/common/nl_mpmc_ring.c)
+    target_include_directories(test_wsapoll_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/winsock_compat)
+    target_link_libraries(test_wsapoll_backend PRIVATE Threads::Threads)
+    add_test(NAME WsaPollBackendTest COMMAND test_wsapoll_backend)
+    set_tests_properties(WsaPollBackendTest PROPERTIES TIMEOUT 15)
+endif()
+
 # ----------------------------------------------------------------
 # 15. test_http_event — 事件驱动明文 HTTP/1.1 与 WS 服务端回归
 # ----------------------------------------------------------------
