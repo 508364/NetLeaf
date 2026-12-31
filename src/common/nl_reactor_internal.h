@@ -39,6 +39,7 @@ struct nl_reactor {
     size_t watch_count;
     nl_mpmc_ring_t posts;
     volatile int stopped;
+    int wake_pending; /* 同一批投递只需一次后端唤醒 */
     volatile uint64_t next_timer_id;
     nl_reactor_timer_t* timers;
     uint64_t active_timer;
@@ -56,6 +57,5 @@ void nl_reactor_backend_wakeup(nl_reactor_t* r);
 void nl_reactor_backend_drain_wakeup(nl_reactor_t* r);
 
 void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events);
-int nl_reactor_drain_posts(nl_reactor_t* r);
 
 #endif /* NL_REACTOR_INTERNAL_H */

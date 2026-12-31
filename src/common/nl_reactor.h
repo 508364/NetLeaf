@@ -41,11 +41,13 @@ int nl_reactor_add(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events,
 int nl_reactor_mod(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events);
 int nl_reactor_del(nl_reactor_t* r, nl_reactor_fd_t fd);
 
-/* timeout_ms < 0 表示直到有事件或 stop；正常返回 0，stop 返回 STOPPED。 */
+/* timeout_ms < 0 表示直到有事件、任务或 stop；正常返回 0，stop 返回 STOPPED。
+ * 投递队列分批处理；有剩余任务时本轮不阻塞，调用方应继续驱动下一轮。 */
 int nl_reactor_run_once(nl_reactor_t* r, int timeout_ms);
 void nl_reactor_stop(nl_reactor_t* r);
 
-/* 跨线程投递任务；任务堆内存由 reactor 接管并在执行后释放。 */
+/* 跨线程投递任务；stop 可跳过未执行的任务，user_data 始终由调用方管理。
+ * 销毁前必须先结束 owner 并等待所有投递线程退出。 */
 int nl_reactor_post(nl_reactor_t* r, nl_reactor_task_cb cb, void* user_data);
 
 /* 返回非 0 的 timer id，失败返回 0。一次性与周期定时器共用接口。 */

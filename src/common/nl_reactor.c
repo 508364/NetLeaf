@@ -39,6 +39,7 @@ static nl_reactor_watch_t* watch_find(nl_reactor_t* r, nl_reactor_fd_t fd) {
 }
 
 void nl_reactor_dispatch(nl_reactor_t* r, nl_reactor_fd_t fd, uint32_t events) {
+    if (__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return;
     nl_reactor_watch_t* w = watch_find(r, fd);
     if (w && w->cb) w->cb(r, fd, w->user_data, events);
 }
@@ -141,6 +142,11 @@ int nl_reactor_del(nl_reactor_t* r, nl_reactor_fd_t fd) {
     return NL_REACTOR_OK;
 }
 
+static void notify_posts(nl_reactor_t* r) {
+    if (!__atomic_exchange_n(&r->wake_pending, 1, __ATOMIC_ACQ_REL))
+        nl_reactor_backend_wakeup(r);
+}
+
 int nl_reactor_post(nl_reactor_t* r, nl_reactor_task_cb cb, void* user_data) {
     if (!r || !cb || __atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE))
         return NL_REACTOR_FAIL;
@@ -152,14 +158,14 @@ int nl_reactor_post(nl_reactor_t* r, nl_reactor_task_cb cb, void* user_data) {
         free(p);
         return NL_REACTOR_FAIL;
     }
-    nl_reactor_backend_wakeup(r);
+    notify_posts(r);
     return NL_REACTOR_OK;
 }
 
 static uint64_t reactor_schedule(nl_reactor_t* r, int delay_ms,
                                  int interval_ms, nl_reactor_task_cb cb,
                                  void* user_data) {
-    if (!r || !cb || delay_ms < 0) return 0;
+    if (!r || !cb || delay_ms < 0 || __atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return 0;
     nl_reactor_timer_t* t = (nl_reactor_timer_t*)calloc(1, sizeof(*t));
     if (!t) return 0;
     t->id = __atomic_add_fetch(&r->next_timer_id, 1, __ATOMIC_ACQ_REL);
@@ -170,13 +176,15 @@ static uint64_t reactor_schedule(nl_reactor_t* r, int delay_ms,
     nl_reactor_post_t* p = (nl_reactor_post_t*)calloc(1, sizeof(*p));
     if (!p) { free(t); return 0; }
     p->timer = t;
+    /* 成功入队后 owner 可能立即执行并释放零延时定时器。 */
+    uint64_t id = t->id;
     if (nl_ring_push(&r->posts, p) != NL_RING_OK) {
         free(p);
         free(t);
         return 0;
     }
-    nl_reactor_backend_wakeup(r);
-    return t->id;
+    notify_posts(r);
+    return id;
 }
 
 uint64_t nl_reactor_call_later(nl_reactor_t* r, int delay_ms,
@@ -212,14 +220,18 @@ int nl_reactor_cancel_timer(nl_reactor_t* r, uint64_t id) {
     return NL_REACTOR_OK;
 }
 
-int nl_reactor_drain_posts(nl_reactor_t* r) {
+#define NL_POST_BATCH 1024
+static int drain_posts(nl_reactor_t* r, int budget, int* executed) {
     int count = 0;
-    for (;;) {
+    while (count < budget && !__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         void* item = NULL;
         if (nl_ring_pop(&r->posts, &item) != NL_RING_OK) break;
         nl_reactor_post_t* p = (nl_reactor_post_t*)item;
         if (p->timer) timer_insert(r, p->timer);
-        else if (p->cb) p->cb(r, p->user_data);
+        else if (p->cb) {
+            *executed = 1;
+            p->cb(r, p->user_data);
+        }
         free(p);
         count++;
     }
@@ -229,7 +241,8 @@ int nl_reactor_drain_posts(nl_reactor_t* r) {
 static int run_due_timers(nl_reactor_t* r) {
     int count = 0;
     int64_t now = nl_reactor_now_ms();
-    while (r->timers && r->timers->due_ms <= now) {
+    while (r->timers && r->timers->due_ms <= now &&
+           !__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         nl_reactor_timer_t* t = r->timers;
         r->timers = t->next;
         r->active_timer = t->id;
@@ -252,16 +265,14 @@ static int run_due_timers(nl_reactor_t* r) {
 int nl_reactor_run_once(nl_reactor_t* r, int timeout_ms) {
     if (!r) return NL_REACTOR_FAIL;
     if (__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return NL_REACTOR_STOPPED;
-    nl_reactor_drain_posts(r);
+    int executed = 0;
+    int used = drain_posts(r, NL_POST_BATCH, &executed);
+    /* 先清通知再允许新唤醒。清标志前合并的投递由下方复查捕获；
+     * 清标志后入队的生产者负责写唤醒。stop 也必须在清通知后复查。 */
+    nl_reactor_backend_drain_wakeup(r);
+    __atomic_exchange_n(&r->wake_pending, 0, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return NL_REACTOR_STOPPED;
-    /* 已取走的任务在唤醒通道里留下的字节没有意义：不清掉会让下面的
-     * 等待立即返回，未到期的定时器就要到下一轮才被重新计时。post 的顺序
-     * 是先入队再写字节，所以清空后复查队列即可不漏掉任何任务。 */
-    for (;;) {
-        nl_reactor_backend_drain_wakeup(r);
-        if (nl_ring_size(&r->posts) == 0) break;
-        nl_reactor_drain_posts(r);
-    }
+    if (executed || nl_ring_size(&r->posts)) timeout_ms = 0;
 
     if (r->timers) {
         int64_t remain = r->timers->due_ms - nl_reactor_now_ms();
@@ -270,7 +281,7 @@ int nl_reactor_run_once(nl_reactor_t* r, int timeout_ms) {
     }
     int rc = nl_reactor_backend_wait(r, timeout_ms);
     if (rc != 0) return rc;
-    nl_reactor_drain_posts(r);
+    drain_posts(r, NL_POST_BATCH - used, &executed);
     run_due_timers(r);
     if (__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) return NL_REACTOR_STOPPED;
     return NL_REACTOR_OK;
@@ -278,6 +289,6 @@ int nl_reactor_run_once(nl_reactor_t* r, int timeout_ms) {
 
 void nl_reactor_stop(nl_reactor_t* r) {
     if (!r) return;
-    __atomic_store_n(&r->stopped, 1, __ATOMIC_RELEASE);
-    nl_reactor_backend_wakeup(r);
+    if (!__atomic_exchange_n(&r->stopped, 1, __ATOMIC_ACQ_REL))
+        nl_reactor_backend_wakeup(r);
 }

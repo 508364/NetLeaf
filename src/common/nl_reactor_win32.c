@@ -65,8 +65,11 @@ static int make_wakeup_pair(SOCKET* out_read, SOCKET* out_write) {
         return -1;
     }
     u_long nb = 1;
-    ioctlsocket(client, FIONBIO, &nb);
-    ioctlsocket(server, FIONBIO, &nb);
+    if (ioctlsocket(client, FIONBIO, &nb) || ioctlsocket(server, FIONBIO, &nb)) {
+        close_socket(client);
+        close_socket(server);
+        return -1;
+    }
     *out_read = server;
     *out_write = client;
     return 0;
@@ -202,8 +205,8 @@ void nl_reactor_backend_wakeup(nl_reactor_t* r) {
     reactor_win_backend_t* b = (reactor_win_backend_t*)r->backend;
     if (!b || b->wake_write == INVALID_SOCKET) return;
     char c = 1;
-    int n = send(b->wake_write, &c, 1, 0);
-    (void)n;
+    int n;
+    do { n = send(b->wake_write, &c, 1, 0); } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
 }
 
 void nl_reactor_backend_drain_wakeup(nl_reactor_t* r) {

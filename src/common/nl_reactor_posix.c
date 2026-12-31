@@ -87,12 +87,11 @@ int nl_reactor_backend_init(nl_reactor_t* r) {
         free(b);
         return -1;
     }
-    set_nonblock(p[0]);
-    set_nonblock(p[1]);
     b->wake_read = p[0];
     b->wake_write = p[1];
     r->backend = b;
-    if (nl_reactor_backend_add(r, (nl_reactor_fd_t)p[0], NL_REACTOR_READ) != 0) {
+    if (set_nonblock(p[0]) != 0 || set_nonblock(p[1]) != 0 ||
+        nl_reactor_backend_add(r, (nl_reactor_fd_t)p[0], NL_REACTOR_READ) != 0) {
         nl_reactor_backend_destroy(r);
         return -1;
     }
@@ -212,8 +211,8 @@ void nl_reactor_backend_wakeup(nl_reactor_t* r) {
     reactor_posix_backend_t* b = (reactor_posix_backend_t*)r->backend;
     if (!b || b->wake_write < 0) return;
     char c = 1;
-    ssize_t n = write(b->wake_write, &c, 1);
-    (void)n;
+    ssize_t n;
+    do { n = write(b->wake_write, &c, 1); } while (n < 0 && errno == EINTR);
 }
 
 void nl_reactor_backend_drain_wakeup(nl_reactor_t* r) {

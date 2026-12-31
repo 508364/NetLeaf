@@ -17,6 +17,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <process.h>
 typedef HANDLE test_thread_t;
@@ -310,6 +311,27 @@ static void test_reactor(void) {
     expect("跨线程 post 无投递失败", g_post_fail == 0);
     expect("跨线程 post 全部执行", g_post_count == 1000);
 
+    /* 上面覆盖先入队再驱动；这里让消费者与生产者同时运行，检验合并通知。 */
+    g_post_count = 0;
+#ifdef _WIN32
+    poster = (HANDLE)_beginthreadex(NULL, 0, poster_main, r, 0, NULL);
+    int started = poster != NULL;
+#else
+    int started = pthread_create(&poster, NULL, poster_main, r) == 0;
+#endif
+    int64_t deadline = nl_reactor_now_ms() + 2000;
+    while (started && g_post_count < 1000 && nl_reactor_now_ms() < deadline)
+        if (nl_reactor_run_once(r, 250) != NL_REACTOR_OK) break;
+    if (started) {
+#ifdef _WIN32
+        WaitForSingleObject(poster, INFINITE);
+        CloseHandle(poster);
+#else
+        pthread_join(poster, NULL);
+#endif
+    }
+    expect("并发消费与合并唤醒不丢任务", started && !g_post_fail && g_post_count == 1000);
+
     test_thread_t stopper;
 #ifdef _WIN32
     stopper = (HANDLE)_beginthreadex(NULL, 0, stopper_main, r, 0, NULL);
@@ -330,6 +352,37 @@ static void test_reactor(void) {
     nl_reactor_destroy(r);
 }
 
+static void repost_cb(nl_reactor_t* r, void* data) {
+    int* count = data;
+    if (++*count < 8192 && nl_reactor_post(r, repost_cb, data) != NL_REACTOR_OK)
+        *count = -1;
+}
+
+static void stop_cb(nl_reactor_t* r, void* unused) {
+    (void)unused;
+    nl_reactor_stop(r);
+}
+
+static void test_fairness(void) {
+    nl_reactor_t* r = NULL;
+    int count = 0, fired = 0;
+    expect("公平性 reactor 创建", nl_reactor_create(&r, 8) == NL_REACTOR_OK);
+    if (!r) return;
+    expect("注册零延时定时器", nl_reactor_call_later(r, 0, post_cb, &fired) != 0);
+    expect("启动有限自投递链", nl_reactor_post(r, repost_cb, &count) == NL_REACTOR_OK);
+    expect("自投递未耗尽前已让出执行权并处理定时器",
+           nl_reactor_run_once(r, 0) == NL_REACTOR_OK && count > 0 && count < 8192 && fired == 1);
+    for (int i = 0; i < 32 && count > 0 && count < 8192; ++i)
+        if (nl_reactor_run_once(r, 0) != NL_REACTOR_OK) break;
+    expect("跨轮自投递不丢失且定时器不重复", count == 8192 && fired == 1);
+    nl_reactor_post(r, stop_cb, NULL);
+    nl_reactor_post(r, post_cb, &fired);
+    expect("回调停止后不再执行排队任务", nl_reactor_run_once(r, 100) == NL_REACTOR_STOPPED && fired == 1);
+    expect("停止后拒绝新定时器", !nl_reactor_call_later(r, 0, post_cb, &fired) &&
+           !nl_reactor_call_every(r, 10, post_cb, &fired));
+    nl_reactor_destroy(r);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -339,6 +392,7 @@ int main(void) {
     test_ring_basic();
     test_ring_mpsc();
     test_reactor();
+    test_fairness();
     printf("\n汇总: %d/%d 通过\n", g_pass, g_total);
     return g_pass == g_total ? 0 : 1;
 }
