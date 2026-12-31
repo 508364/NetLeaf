@@ -416,6 +416,10 @@ ctest --test-dir build --output-on-failure
 
 ## 更新日志
 
+### v3.1.2（2026-12-31）
+
+- **LinkAgg 启动与停止**：事件模式初始化失败时，WARN 会标明前端或数据池、端口和失败步骤，随后回退线程模式。IPC 池不可用时仍支持进程内拉取。修复超时、宿主断开和迟到响应的资源回收，HTTP 转发连接也计入连接上限。
+
 ### v3.1.2（2026-12-30）
 
 - **错误日志补强**：背压触发（ring full/accept paused，三平台 WARN）、accept 链断损（EMFILE 等静默即死点，`accept4`/`AcceptEx` ERROR+errno）、槽耗尽拒绝、不可达路径防御诊断——只补 ERROR/WARN 诊断缺口，不加热路径高频行，不回退 7f 的 printf 收敛。

@@ -20,6 +20,25 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef NL_TEST_TIMER_FAILURE
+#include "netleaf.h"
+#include "../src/common/nl_reactor.h"
+/* 仅故障测试可执行文件覆盖动态符号，不给运行库增加测试开关。 */
+static int fe_fallback, pool_fallback;
+uint64_t nl_reactor_call_every(nl_reactor_t* r, int ms, nl_reactor_task_cb cb, void* ud) {
+    (void)r; (void)ms; (void)cb; (void)ud;
+    return 0;
+}
+static void capture_fallback(nl_log_level_t level, const char* msg, void* ud) {
+    (void)ud;
+    if (level != NL_LOG_WARN || !strstr(msg, "falling back to thread mode")) return;
+    if (strstr(msg, "frontend reactor failed to schedule timer"))
+        __atomic_store_n(&fe_fallback, 1, __ATOMIC_RELAXED);
+    if (strstr(msg, "pool reactor failed to schedule timer"))
+        __atomic_store_n(&pool_fallback, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 #ifdef _WIN32
     #include <winsock2.h>
     #include <ws2tcpip.h>
@@ -164,6 +183,9 @@ static int read_all(test_sock_t s, char* buf, int cap) {
 }
 
 int main(void) {
+#ifdef NL_TEST_TIMER_FAILURE
+    nl_log_set_callback(capture_fallback, NULL);
+#endif
     if (net_init() != 0) {
         printf("FAIL: network init\n");
         return 1;
@@ -572,11 +594,11 @@ int main(void) {
                     if (leaked) {
                         printf("FAIL: over-cap request entered pool\n");
                         failures++;
-                        nl_lagg_request_respond(leaked, "HTTP/1.1 503 X\r\nConnection: close\r\n\r\n", 40);
+                        nl_lagg_request_free(leaked);
                     }
                     char buf[512];
                     read_all(b, buf, sizeof(buf));
-                    if (strstr(buf, "503") == NULL) {
+                    if (!strstr(buf, "503 Service Unavailable") || !strstr(buf, "\r\n\r\n")) {
                         printf("FAIL: expected 503 over conn cap, got: %s\n", buf);
                         failures++;
                     }
@@ -673,6 +695,14 @@ int main(void) {
 
     nl_lagg_destroy(server);
 
+#ifdef NL_TEST_TIMER_FAILURE
+    nl_log_set_callback(NULL, NULL);
+    if (!__atomic_load_n(&fe_fallback, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&pool_fallback, __ATOMIC_RELAXED)) {
+        printf("FAIL: missing frontend or pool timer fallback warning\n");
+        failures++;
+    }
+#endif
     if (failures == 0) {
         printf("PASS: linkagg pull pool tests\n");
         return 0;

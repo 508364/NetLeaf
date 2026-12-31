@@ -21,6 +21,7 @@
 
 #include "netleaf_linkagg.h"
 #include "netleaf_ipc.h"
+#include "netleaf.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,13 @@
 #endif
 
 static int g_total = 0, g_pass = 0;
+static int mismatch_logs;
+static void capture(nl_log_level_t level, const char* msg, void* arg) {
+    (void)arg;
+    if (level == NL_LOG_DEBUG && strstr(msg, "LinkAgg: pool protocol mismatch") &&
+        strstr(msg, "expected=") && strstr(msg, "received=0,") && !strstr(msg, "private-data"))
+        __atomic_add_fetch(&mismatch_logs, 1, __ATOMIC_RELAXED);
+}
 static void expect(const char* what, int ok) {
     g_total++;
     if (ok) { g_pass++; printf("  PASS: %s\n", what); }
@@ -149,8 +157,9 @@ static int host_fetch_item(host_t* h, const char* endpoint, int timeout_ms,
     if (strcmp(line, "NONE") == 0) return 0;
     unsigned long long i = 0; size_t l = 0;
     if (sscanf(line, "ITEM %llu %zu", &i, &l) != 2) return -1;
-    if (l > data_cap) return -1;
+    if (l >= data_cap) return -1;
     if (l > 0 && host_exact(h, data, l, 3000) != 0) return -1;
+    data[l] = '\0';
     *id = i; *len = l;
     return 1;
 }
@@ -166,6 +175,8 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     printf("=== LinkAggPoolEventTest (6k) ===\n");
     setenv("NETLEAF_LINKAGG_EVENT", "1", 1);
+    nl_log_set_callback(capture, NULL);
+    nl_log_set_level(NL_LOG_DEBUG);
 
     int port = 0;
     nl_lagg_server_t* s = NULL;
@@ -235,13 +246,13 @@ int main(void) {
         expect("c: 先 FETCH", host_send(&h, cmd) == 0);
         msleep(300);
         expect("c: 晚到请求", http_get(c, "/late") == 0);
-        char line[640];
+        char line[640] = {0};
         expect("c: tick 重试后收到 ITEM", host_line(&h, line, sizeof(line), 4000) == 0 &&
                strncmp(line, "ITEM ", 5) == 0);
         unsigned long long id = 0; size_t len = 0;
         sscanf(line, "ITEM %llu %zu", &id, &len);
-        char data[8192];
-        expect("c: ITEM 数据", len <= sizeof(data) && host_exact(&h, data, len, 3000) == 0 &&
+        char data[8192] = {0};
+        expect("c: ITEM 数据", len < sizeof(data) && host_exact(&h, data, len, 3000) == 0 &&
                strstr(data, "GET /late") != NULL);
         expect("c: RESP", host_resp(&h, id, resp200, strlen(resp200)) == 0);
         char buf[1024];
@@ -266,6 +277,22 @@ int main(void) {
         char buf[1024];
         int n = c >= 0 ? read_all(c, buf, sizeof(buf)) : 0;
         expect("d: 客户端 503（abort 语义）", n > 0 && strstr(buf, "503") != NULL);
+        if (c >= 0) close(c);
+        host_close(&h);
+    }
+
+    /* 错误 ID 只终止当前宿主连接；下一组验证其他请求仍可完成。 */
+    {
+        host_t h = {0};
+        int c = http_client(port);
+        char data[8192], buf[512];
+        unsigned long long id = 0;
+        size_t len = 0;
+        int ok = c >= 0 && host_open(&h, ep) == 0 && http_get(c, "/bad-id") == 0 &&
+                 host_fetch_item(&h, "ev.a", 3000, &id, &len, data, sizeof(data)) == 1 && id &&
+                 host_send(&h, "RESP 0 0 private-data\n") == 0;
+        expect("错误 ID 触发 503", ok && read_all(c, buf, sizeof(buf)) > 0 && strstr(buf, "503"));
+        expect("仅记录一次 DEBUG 错序元数据", __atomic_load_n(&mismatch_logs, __ATOMIC_RELAXED) == 1);
         if (c >= 0) close(c);
         host_close(&h);
     }
@@ -299,7 +326,7 @@ int main(void) {
 
     /* f. 在途 stop：WAIT_ITEM + 已取 ITEM 两种状态 */
     {
-        host_t h1, h2;
+        host_t h1 = {0}, h2 = {0};
         expect("f: 宿主连接", host_open(&h1, ep) == 0 && host_open(&h2, ep) == 0);
         /* h1 挂 WAIT_ITEM（长 timeout）；h2 取 ITEM 不回 RESP */
         char cmd[640];
@@ -319,6 +346,7 @@ int main(void) {
         host_close(&h1); host_close(&h2);
     }
     nl_lagg_destroy(s);
+    nl_log_set_callback(NULL, NULL);
     unsetenv("NETLEAF_LINKAGG_EVENT");
 
     printf("\n[%s] 断言 %d 项，通过 %d，失败 %d\n",
