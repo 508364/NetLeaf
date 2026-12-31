@@ -3,6 +3,7 @@
 #include <mswsock.h>
 #include <windows.h>
 #include <ws2tcpip.h>
+#include "nl_iocp_schedule.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2283,6 +2284,7 @@ struct nl_web_server {
     uint8_t* pr_tls_probe_active; // [idx] -> 1=MSG_PEEK 读探针在途
     char*  pr_tls_probe_buf;    // [cap] 每槽 1 字节读探针缓冲（MSG_PEEK 不消费数据）
     LONG   pr_tls_wr_pending;   // TLS 握手及中继等待可写的槽数（用于缩短 IOCP 等待）
+    nl_iocp_schedule pr_schedule; /* 维护时间戳按引擎共享，避免每个消费者扫描一遍 */
     // P6/P7 配置字段（与 Linux 对齐；Windows IOCP 引擎暂不启用多实例，仅记字段不生效）
     int engine_threads_cfg;   // P6: 引擎实例数（0=默认 2 个 IOCP 消费线程，第109轮；
                               // 显式 nl_web_set_engine_threads(n) 按用户值）
@@ -2978,6 +2980,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_tls_probe_buf = NULL;
     s->pr_iocp_tls_ctx = NULL;
     s->pr_tls_wr_pending = 0;
+    nl_iocp_schedule_init(&s->pr_schedule, pr_pool_now_ms());
     s->pr_fd_client   = (SOCKET*)calloc((size_t)cap, sizeof(SOCKET));
     s->pr_fd_upstream = (SOCKET*)calloc((size_t)cap, sizeof(SOCKET));
     s->pr_route_idx   = (int*)calloc((size_t)cap, sizeof(int));
@@ -5254,38 +5257,19 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
     // P7: 空闲超时（slowloris 防护）。0=默认 30s；<=0 视为默认
     int idle_ms = s->idle_timeout_ms;
     if (idle_ms <= 0) idle_ms = 30000;
-    int64_t last_scan_ms = pr_pool_now_ms();
-    int64_t last_retry_ms = last_scan_ms;
+    int wait_failed = 0;
     while (__atomic_load_n(&s->running, __ATOMIC_RELAXED)) {
-        DWORD bytes_trans;
-        ULONG_PTR compkey;
-        LPOVERLAPPED p_ov = NULL;
-        /* 有 TLS 握手在等可写（want=2）时缩短等待，最快 20ms 重试一次；
-         * 其余时间保持 200ms 空闲退避。 */
-        DWORD wait_ms = 200;
-        if (__atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0)
-            wait_ms = 20;
-        BOOL ok = GetQueuedCompletionStatus(s->iocp, &bytes_trans, &compkey, &p_ov, wait_ms);
-        DWORD gle = GetLastError();
-        /* 连续有其他完成包时也要推进待写槽，不能只等 WAIT_TIMEOUT。 */
-        if (__atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0) {
-            int64_t now = pr_pool_now_ms();
-            if (now - last_retry_ms >= 20) {
-                last_retry_ms = now;
-                EnterCriticalSection(&s->pr_loop_cs);
-                pr_tls_retry_writes(s);
-                LeaveCriticalSection(&s->pr_loop_cs);
-            }
-        }
-        if (!ok && gle == WAIT_TIMEOUT) {
-            // 空闲退避：持锁回收空闲超时池连接 + P7 空闲连接扫描（每 ~500ms 一轮）
+        /* 取包之前处理到期工作，不能在取包后、分派前回收其槽位。
+         * 即使每轮都有完成包而从不返回 WAIT_TIMEOUT，也会进入这里。 */
+        unsigned due = nl_iocp_due(&s->pr_schedule, pr_pool_now_ms(),
+            __atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0);
+        if (due) {
             pr_defer_t tdefer[PR_DEFER_CLOSE_MAX];   // 第191轮：pending 接管的 WSARecv 锁外 post
             int ntdefer = 0;
             EnterCriticalSection(&s->pr_loop_cs);
-            // AcceptEx 停摆自愈：上一次 post 失败（WSASocket 耗尽/AcceptEx 同步错误）
-            // 后 pr_accept_socks[] 全为空且无完成事件驱动，只有超时分支能补投
+            if (due & NL_IOCP_RETRY) pr_tls_retry_writes(s);
             // 第190轮：背压恢复 —— ring 满暂存的连接拿到空槽后接管并恢复 accept
-            if (s->pr_accept_paused) {
+            if ((due & NL_IOCP_MAINTAIN) && s->pr_accept_paused) {
                 if (s->pr_pending_client != INVALID_SOCKET) {
                     int pidx = pr_alloc_slot(s);
                     if (pidx >= 0) {
@@ -5318,63 +5302,60 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                     LeaveCriticalSection(&s->pr_accept_cs);
                 }
             }
-            nl_px_pool_reap(s->up_pool, pr_pool_now_ms());
-            {
+            if (due & NL_IOCP_MAINTAIN) nl_px_pool_reap(s->up_pool, pr_pool_now_ms());
+            if (due & NL_IOCP_SCAN) {
                 int64_t now_ms = pr_pool_now_ms();
-                if (now_ms - last_scan_ms >= 500) {
-                    last_scan_ms = now_ms;
-                    for (int si = 0; si < cap; si++) {
-                        if (!(s->pr_state[si] & PR_ST_ACTIVE)) continue;
-                        if (s->pr_state[si] & PR_ST_TLS) continue;   // TLS 隧道自管超时
-                        /* 7d：中继槽 —— 无进展 WANT 由扫描重试（约 500ms），
-                         * 60s 无进展整体关闭（与 Linux 6i 同口径）。 */
-                        if (s->pr_phase && s->pr_phase[si] == PR_WIN_PHASE_TLS_RELAY) {
-                            int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
-                            if (last <= 0 || (now_ms - last) >= 60000)
-                                pr_tls_relay_close_win(s, si);
-                            else if (s->pr_tls_want[si] != 2)
-                                (void)pr_tls_relay_step_win(s, si);
-                            continue;
-                        }
-                        /* H2 的读由探针推进，写由短周期重试；扫描不重复发起 I/O。 */
-                        if (s->pr_phase && s->pr_phase[si] == PR_WIN_PHASE_TLS_H2RELAY) {
-                            int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
-                            if (last <= 0 || (now_ms - last) >= 60000)
-                                pr_tls_relay_close_win(s, si);
-                            continue;
-                        }
-                        /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接
-                         * 语义由应用层 PING/PONG 与 EOF 管理（见 pr_ws_on_read）。 */
-                        if (s->pr_state[si] & PR_ST_WS) continue;
+                for (int si = 0; si < cap; si++) {
+                    if (!(s->pr_state[si] & PR_ST_ACTIVE)) continue;
+                    if (s->pr_state[si] & PR_ST_TLS) continue;   // TLS 隧道自管超时
+                    /* 7d：中继槽 —— 无进展 WANT 由扫描重试（约 500ms），
+                     * 60s 无进展整体关闭（与 Linux 6i 同口径）。 */
+                    if (s->pr_phase && s->pr_phase[si] == PR_WIN_PHASE_TLS_RELAY) {
                         int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
-                        /* 第135轮：异步解析/建连阶段按 5 秒预算超时（同 Linux 语义），
-                         * 到期回 502 并回收槽位；未到期跳过 idle 判定。解析线程/ConnectEx
-                         * 的迟到结果在 pr_conn_id 递增后被丢弃。 */
-                        if (s->pr_phase && s->pr_phase[si] != 0) {
-                            if (last > 0 && (now_ms - last) < 5000) continue;
-                            SOCKET ufd_t = s->pr_fd_upstream[si];
-                            SOCKET cfd_t = s->pr_fd_client[si];
-                            if (cfd_t != INVALID_SOCKET) send_http_error(cfd_t, 502, "Bad Gateway");
-                            if (ufd_t > 0) { closesocket(ufd_t); s->pr_fd_upstream[si] = 0; }
-                            if (cfd_t != INVALID_SOCKET) closesocket(cfd_t);
-                            pr_free_slot(s, si);
-                            continue;
-                        }
-                        if (last <= 0 || (now_ms - last) >= idle_ms) {
-                            SOCKET ufd_t = s->pr_fd_upstream[si];
-                            SOCKET cfd_t = s->pr_fd_client[si];
-                            if (ufd_t > 0) { closesocket(ufd_t); s->pr_fd_upstream[si] = 0; }
-                            if (cfd_t != INVALID_SOCKET) closesocket(cfd_t);
-                            // 空闲强关：pr_free_slot 内递增 conn_id，迟到完成事件将被丢弃
-                            pr_free_slot(s, si);
-                        }
+                        if (last <= 0 || (now_ms - last) >= 60000)
+                            pr_tls_relay_close_win(s, si);
+                        else if (s->pr_tls_want[si] != 2)
+                            (void)pr_tls_relay_step_win(s, si);
+                        continue;
+                    }
+                    /* H2 的读由探针推进，写由短周期重试；扫描不重复发起 I/O。 */
+                    if (s->pr_phase && s->pr_phase[si] == PR_WIN_PHASE_TLS_H2RELAY) {
+                        int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
+                        if (last <= 0 || (now_ms - last) >= 60000)
+                            pr_tls_relay_close_win(s, si);
+                        continue;
+                    }
+                    /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接
+                     * 语义由应用层 PING/PONG 与 EOF 管理（见 pr_ws_on_read）。 */
+                    if (s->pr_state[si] & PR_ST_WS) continue;
+                    int64_t last = s->pr_last_active_ms ? s->pr_last_active_ms[si] : 0;
+                    /* 第135轮：异步解析/建连阶段按 5 秒预算超时（同 Linux 语义），
+                     * 到期回 502 并回收槽位；未到期跳过 idle 判定。解析线程/ConnectEx
+                     * 的迟到结果在 pr_conn_id 递增后被丢弃。 */
+                    if (s->pr_phase && s->pr_phase[si] != 0) {
+                        if (last > 0 && (now_ms - last) < 5000) continue;
+                        SOCKET ufd_t = s->pr_fd_upstream[si];
+                        SOCKET cfd_t = s->pr_fd_client[si];
+                        if (cfd_t != INVALID_SOCKET) send_http_error(cfd_t, 502, "Bad Gateway");
+                        if (ufd_t > 0) { closesocket(ufd_t); s->pr_fd_upstream[si] = 0; }
+                        if (cfd_t != INVALID_SOCKET) closesocket(cfd_t);
+                        pr_free_slot(s, si);
+                        continue;
+                    }
+                    if (last <= 0 || (now_ms - last) >= idle_ms) {
+                        SOCKET ufd_t = s->pr_fd_upstream[si];
+                        SOCKET cfd_t = s->pr_fd_client[si];
+                        if (ufd_t > 0) { closesocket(ufd_t); s->pr_fd_upstream[si] = 0; }
+                        if (cfd_t != INVALID_SOCKET) closesocket(cfd_t);
+                        // 空闲强关：pr_free_slot 内递增 conn_id，迟到完成事件将被丢弃
+                        pr_free_slot(s, si);
                     }
                 }
             }
             LeaveCriticalSection(&s->pr_loop_cs);
             // 第191轮：全量补投 AcceptEx 与接管连接的 WSARecv 移到锁外执行
             //（WSASocket/AcceptEx/WSARecv 合计 ~450us，锁内串行会拖垮读处理）
-            pr_repost_accept_slots(s, listen_sock);
+            if (due & NL_IOCP_MAINTAIN) pr_repost_accept_slots(s, listen_sock);
             for (int i = 0; i < ntdefer; i++) {
                 WSABUF wb;
                 wb.buf = s->pr_hbuf[tdefer[i].idx];
@@ -5383,9 +5364,24 @@ static void pr_iocp_consume_loop(nl_web_server_t* s, SOCKET listen_sock) {
                 WSARecv(tdefer[i].fd, &wb, 1, &dm, &fl,
                         (LPOVERLAPPED)&((pr_iocp_ctx_t*)s->pr_iocp_client_ctx)[tdefer[i].idx], NULL);
             }
-            continue;   // 空闲退避
         }
-        if (!p_ov) continue;   // 空 OVERLAPPED：跳过（仅 GQCS 自身失败/超时）
+        DWORD bytes_trans = 0;
+        ULONG_PTR compkey = 0;
+        LPOVERLAPPED p_ov = NULL;
+        DWORD wait_ms = __atomic_load_n(&s->pr_tls_wr_pending, __ATOMIC_RELAXED) > 0 ? 20 : 200;
+        BOOL ok = GetQueuedCompletionStatus(s->iocp, &bytes_trans, &compkey, &p_ov, wait_ms);
+        if (!ok && !p_ov) {
+            DWORD err = GetLastError();
+            if (err != WAIT_TIMEOUT) {
+                if (!__atomic_load_n(&s->running, __ATOMIC_RELAXED)) break;
+                if (!wait_failed) nl_log(NL_LOG_ERROR, "IOCP: completion wait failed (gle=%lu); backing off", err);
+                wait_failed = 1;
+                Sleep(200); /* 避免空转，也不能让主消费线程提前释放共享槽位 */
+                continue;
+            }
+        }
+        wait_failed = 0;
+        if (!p_ov) continue;
         if (compkey == (ULONG_PTR)IOCP_DNS_KEY) {
             // DNS 解析完成：应用结果（投递 ConnectEx 或回 502），持引擎临界区处理
             EnterCriticalSection(&s->pr_loop_cs);

@@ -406,6 +406,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_win_tls_pump test_win_tls_pump.c)
     add_test(NAME WinTlsPumpTest COMMAND test_win_tls_pump)
     set_tests_properties(WinTlsPumpTest PROPERTIES TIMEOUT 10)
+    add_executable(test_iocp_schedule test_iocp_schedule.c)
+    target_link_libraries(test_iocp_schedule PRIVATE Threads::Threads)
+    add_test(NAME IocpScheduleTest COMMAND test_iocp_schedule)
+    set_tests_properties(IocpScheduleTest PROPERTIES TIMEOUT 10)
 endif()
 
 # ----------------------------------------------------------------
