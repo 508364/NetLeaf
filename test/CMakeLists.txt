@@ -384,6 +384,11 @@ endif()
 target_include_directories(test_platforms PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME PlatformMetadataTest COMMAND test_platforms)
 
+add_executable(test_lazy_atomic test_lazy_atomic.c)
+target_link_libraries(test_lazy_atomic PRIVATE netleaf_core Threads::Threads)
+add_test(NAME LazyAtomicTest COMMAND test_lazy_atomic)
+set_tests_properties(LazyAtomicTest PROPERTIES TIMEOUT 15)
+
 # ----------------------------------------------------------------
 # 14. test_reactor — 无锁队列 / 跨平台事件层回归
 # ----------------------------------------------------------------

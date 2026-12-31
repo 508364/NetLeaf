@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-01/01-9b"
+#define NETLEAF_VERSION "3.1.2-01/01-9c"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -1459,6 +1459,9 @@ NL_API void nl_lazy_clear_all_cache(void);
  * @brief Preload a module
  */
 NL_API void nl_lazy_preload_module(nl_lazy_module_t module);
+
+/** Mark selected modules stopped and invalidate the system cache if selected. */
+NL_API void nl_lazy_stop_module(nl_lazy_module_t module);
 
 /**
  * @brief Get the load status of a module

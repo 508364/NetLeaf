@@ -17,7 +17,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-01/01-9b")
+set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-01/01-9c")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -177,7 +177,6 @@ if(WIN32)
         src/windows/netleaf_windows.c
         src/windows/nl_px_wait_windows.c
         src/windows/encoding/netleaf_encoding_windows.c
-        src/windows/lazy/netleaf_lazy_windows.c
         src/windows/sysinfo/netleaf_sysinfo_windows.c
     )
     if(NETLEAF_LEGACY_WORKER_POOL)
@@ -202,7 +201,6 @@ elseif(APPLE)
         src/macos/nl_px_wait_macos.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
-        src/macos/lazy/netleaf_lazy_macos.c
         src/macos/sysinfo/netleaf_sysinfo_macos.c
     )
     set(NL_OPTIMIZE_HTTP_SOURCES
@@ -228,7 +226,6 @@ elseif(ANDROID)
         src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
         src/android/encoding/netleaf_encoding_bionic.c
-        src/linux/lazy/netleaf_lazy_linux.c
         src/linux/sysinfo/netleaf_sysinfo_linux.c
         src/android/sysinfo/netleaf_sysinfo_version_bionic.c
     )
@@ -252,7 +249,6 @@ elseif(UNIX)
         src/linux/nl_px_wait_linux.c
         src/common/nl_encoding_posix.c
         src/common/nl_encoding_iconv.c
-        src/linux/lazy/netleaf_lazy_linux.c
         src/linux/sysinfo/netleaf_sysinfo_linux.c
         src/linux/sysinfo/netleaf_sysinfo_version_libc.c
     )
@@ -284,6 +280,7 @@ endif()
 set(NETLEAF_COMMON_SOURCES
     src/common/nl_util.c
     src/common/nl_proxy_core.c
+    src/common/nl_lazy.c
     src/common/nl_px_tunnel.c
     src/common/nl_px_pool.c
     src/common/nl_px_io.c

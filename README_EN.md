@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Lazy module state**: all platforms now use a shared atomic implementation. Batch changes publish in one update without racing to initialize a Windows lock on first use.
 - **Windows IOCP maintenance**: idle and upstream connection checks and accept recovery no longer depend on an empty completion queue. Consumers share scheduling timestamps to avoid duplicate scans.
 - **Reactor callbacks**: Linux and macOS discard stale events after a callback re-registers a descriptor or switches its read/write interest in the same batch.
 - **Windows Reactor**: fixed the first socket registration in the WSAPoll backend and prevented missed or stale events when callbacks remove and re-register sockets.
