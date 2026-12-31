@@ -403,6 +403,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_wsapoll_backend PRIVATE Threads::Threads)
     add_test(NAME WsaPollBackendTest COMMAND test_wsapoll_backend)
     set_tests_properties(WsaPollBackendTest PROPERTIES TIMEOUT 15)
+    add_executable(test_win_tls_pump test_win_tls_pump.c)
+    add_test(NAME WinTlsPumpTest COMMAND test_win_tls_pump)
+    set_tests_properties(WinTlsPumpTest PROPERTIES TIMEOUT 10)
 endif()
 
 # ----------------------------------------------------------------

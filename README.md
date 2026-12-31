@@ -447,7 +447,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2026-12-30）
 
-- **Web 引擎 TLS 中继事件化 Windows IOCP 同构**：`NETLEAF_WEB_TLS_EVENT=1` 在 Windows 复用 IOCP 原语（MSG_PEEK 探针驱动 conn_read/感知客户端可读、WSASend 补发余量、want=2 缩短 GQCS 等待）实现同口径中继；三平台 TLS 中继全部事件化收官。MinGW 语法检查通过（无实机）。
+- **Windows Web TLS 中继**：启用 `NETLEAF_WEB_TLS_EVENT=1` 后，HTTP/1.1 中继按实际发送量保留偏移，避免重复发送。客户端空闲读仍依赖扫描，尚待 Windows 原生运行验证。
 
 ### v3.1.2（2026-12-30）
 
