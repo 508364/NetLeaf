@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-01/01-9c"
+#define NETLEAF_VERSION "3.1.2-01/01-9d"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -1373,7 +1373,10 @@ NL_API int nl_encoding_is_traditional_chinese(const char* input, size_t input_le
 // =========================================
 
 /**
- * @brief Clear system info cache
+ * @brief Invalidate the system info cache; the next query refreshes it.
+ * @details System info strings below are borrowed from the calling thread.
+ * They remain valid until that thread refreshes its snapshot or exits.
+ * Copy the string before passing it to another thread or retaining it longer.
  */
 NL_API void nl_sys_info_clear_cache(void);
 

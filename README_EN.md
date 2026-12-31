@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **System information**: invalidating the cache on another thread no longer clears previously returned strings. Copy these thread-local strings before sharing them or retaining them beyond the next refresh.
 - **Lazy module state**: all platforms now use a shared atomic implementation. Batch changes publish in one update without racing to initialize a Windows lock on first use.
 - **Windows IOCP maintenance**: idle and upstream connection checks and accept recovery no longer depend on an empty completion queue. Consumers share scheduling timestamps to avoid duplicate scans.
 - **Reactor callbacks**: Linux and macOS discard stale events after a callback re-registers a descriptor or switches its read/write interest in the same batch.
