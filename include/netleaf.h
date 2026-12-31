@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-12/31-8b"
+#define NETLEAF_VERSION "3.1.2-12/31-8c"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -1065,18 +1065,25 @@ NL_API int nl_web_set_response_header_filter(nl_web_server_t* server, const char
  * @brief 监听地址族模式（IPv4 / IPv6 / 双栈）
  */
 typedef enum {
-    NL_WEB_LISTEN_DUAL = 0,  /**< 双栈：IPv6 socket + IPV6_V6ONLY=0（默认，失败回退 IPv4） */
+    NL_WEB_LISTEN_DUAL = 0,  /**< 显式双栈通配监听，失败回退 IPv4 */
     NL_WEB_LISTEN_V4   = 1,  /**< 仅 IPv4 */
     NL_WEB_LISTEN_V6   = 2   /**< 仅 IPv6（IPV6_V6ONLY=1，不做 IPv4 回退） */
 } nl_web_listen_mode_t;
 
 /**
  * @brief 设置监听地址族模式，须在 nl_web_start 之前调用。
- * @details 未调用时读取环境变量 NETLEAF_LISTEN_MODE=v4|v6|dual（默认 dual），
- *          兼容旧开关 NETLEAF_LISTEN_IPV6=0（等价 v4）。
+ * @details 不配置时仅监听 127.0.0.1。仅明确设置模式时仍监听该族所有地址。
+ *          兼容 NETLEAF_LISTEN_MODE=v4|v6|dual 和 NETLEAF_LISTEN_IPV6=0。
  * @return NL_OK / NL_EINVAL
  */
 NL_API int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode);
+
+/** 启动前指定 IPv4/IPv6 数字地址，NULL 清除。显式地址族须匹配。 */
+NL_API int nl_web_set_bind_address(nl_web_server_t* server, const char* address);
+/** 启动前按 MAC 选网卡的本地 IP（非二层过滤），NULL 清除。格式 aa:bb:cc:dd:ee:ff
+ * 或 aa-bb-cc-dd-ee-ff。仅 MAC 默认 IPv4；同时指定 IP 时须属于该网卡。
+ * 无可用匹配地址则启动失败，绝不改绑通配地址。 */
+NL_API int nl_web_set_bind_mac(nl_web_server_t* server, const char* mac);
 
 /**
  * @brief Add a route to web server

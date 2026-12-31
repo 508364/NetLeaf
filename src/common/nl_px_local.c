@@ -949,5 +949,5 @@ int nl_px_listen_mode_resolve(int configured) {
     /* 旧开关兼容：NETLEAF_LISTEN_IPV6=0 → 仅 IPv4 */
     const char* legacy = getenv("NETLEAF_LISTEN_IPV6");
     if (legacy && legacy[0] == '0' && legacy[1] == '\0') return NL_PX_LISTEN_V4;
-    return NL_PX_LISTEN_DUAL;
+    return -1; /* 未指定：Web 仅监听 IPv4 回环 */
 }

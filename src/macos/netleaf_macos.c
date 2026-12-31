@@ -2090,6 +2090,9 @@ struct nl_web_server {
     int sock;
     int af;                 // 监听地址族（AF_INET6 双栈 / AF_INET）
     int listen_mode;        // -1 = 未设置（读环境变量）；NL_PX_LISTEN_* 见 nl_px_local.h
+    int active_mode, bind_family, has_mac;
+    unsigned char bind_ip[16], bind_mac[6];
+    struct sockaddr_storage listen_addr; /* 启动时快照，扩容不重新选择网卡 */
     pthread_t thread;
     int running;
     nl_web_route_t* routes;
@@ -6611,7 +6614,7 @@ nl_web_server_t* nl_web_create(int port) {
     
     server->port = port;
     server->routes = NULL;
-    server->listen_mode = -1;  // 未显式设置：启动时读 NETLEAF_LISTEN_MODE（默认双栈）
+    server->listen_mode = -1;  // 未显式设置：启动时读 NETLEAF_LISTEN_MODE（默认 IPv4 回环）
     server->sock = -1;  // P6: listen socket 由 nl_web_start 创建
     server->redirect_type = NL_REDIRECT_TEMPORARY; // 默认 302
     pthread_mutex_init(&server->mutex, NULL);
@@ -6666,27 +6669,7 @@ void nl_web_destroy(nl_web_server_t* server) {
     free(server);
 }
 
-/* 监听地址：模式由 nl_px_listen_mode_resolve 决定（显式 API > 环境变量 > 双栈）。
- * DUAL = :: + IPV6_V6ONLY=0；V6 = :: + V6ONLY=1；V4 = 0.0.0.0。 */
-static int nl_web_listen_addr(nl_web_server_t* server, struct sockaddr_storage* ss,
-                              socklen_t* len) {
-    int mode = nl_px_listen_mode_resolve(server->listen_mode);
-    memset(ss, 0, sizeof(*ss));
-    if (mode != NL_PX_LISTEN_V4) {
-        struct sockaddr_in6* a6 = (struct sockaddr_in6*)ss;
-        a6->sin6_family = AF_INET6;
-        a6->sin6_addr = in6addr_any;
-        a6->sin6_port = htons((unsigned short)server->port);
-        *len = (socklen_t)sizeof(*a6);
-        return AF_INET6;
-    }
-    struct sockaddr_in* a4 = (struct sockaddr_in*)ss;
-    a4->sin_family = AF_INET;
-    a4->sin_addr.s_addr = INADDR_ANY;
-    a4->sin_port = htons((unsigned short)server->port);
-    *len = (socklen_t)sizeof(*a4);
-    return AF_INET;
-}
+#include "nl_web_bind.inc.c"
 
 /* 批量创建/绑定/监听 N 个 socket；DUAL 失败自动整体回退 IPv4。
  * macOS 要求所有 socket 在 bind 前已设好 SO_REUSEPORT，故分三步。 */
@@ -6694,7 +6677,7 @@ static int nl_web_open_listens(nl_web_server_t* server, int* fds, int n,
                                int* af_out, int opt) {
     struct sockaddr_storage addr;
     socklen_t alen = 0;
-    int mode = nl_px_listen_mode_resolve(server->listen_mode);
+    int mode = server->active_mode;
     int af = nl_web_listen_addr(server, &addr, &alen);
     for (int attempt = 0; attempt < 2; attempt++) {
         int cnt = 0, failed = 0;
@@ -6749,7 +6732,7 @@ static int nl_web_engine_slots_used(nl_web_server_t* s) {
 static int nl_web_engine_listen(nl_web_server_t* s, int opt) {
     struct sockaddr_storage addr;
     socklen_t alen = 0;
-    int mode = nl_px_listen_mode_resolve(s->listen_mode);
+    int mode = s->active_mode;
     int af = nl_web_listen_addr(s, &addr, &alen);
     for (int attempt = 0; attempt < 2; attempt++) {
         int sk = socket(af, SOCK_STREAM, 0);
@@ -6971,6 +6954,8 @@ int nl_web_start(nl_web_server_t* server) {
     int opt = 1;
     struct sockaddr_storage addr;
     socklen_t addr_len = 0;
+    int prepared = pr_prepare_listener(server);
+    if (prepared != NL_OK) return prepared;
     int af = nl_web_listen_addr(server, &addr, &addr_len);
     server->af = af;
     (void)addr;
@@ -7208,7 +7193,7 @@ int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
 
 // 监听地址族模式（须在 nl_web_start 之前设置）。
 int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
-    if (!server) return NL_EINVAL;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_ACQUIRE)) return NL_EINVAL;
     if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
         mode != NL_WEB_LISTEN_V6)
         return NL_EINVAL;

@@ -17,7 +17,7 @@ if(NOT CMAKE_C_COMPILER)
     endif()
 endif()
 
-set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/31-8b")
+set(NETLEAF_VERSION_STRING "${PROJECT_VERSION}-12/31-8c")
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -354,7 +354,7 @@ endif()
 
 # Platform-specific linking for core
 if(WIN32)
-    target_link_libraries(netleaf_core PRIVATE ws2_32 winmm mswsock bcrypt)
+    target_link_libraries(netleaf_core PRIVATE ws2_32 winmm mswsock bcrypt iphlpapi)
 elseif(APPLE)
     target_link_libraries(netleaf_core PRIVATE Threads::Threads iconv)
 elseif(ANDROID)

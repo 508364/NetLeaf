@@ -2199,6 +2199,9 @@ struct nl_web_server {
     SOCKET sock;
     int af;                   // 监听地址族（AF_INET / AF_INET6 双栈）
     int listen_mode;          // -1 = 未设置（读环境变量）；NL_PX_LISTEN_* 见 nl_px_local.h
+    int active_mode, bind_family, has_mac;
+    unsigned char bind_ip[16], bind_mac[6];
+    struct sockaddr_storage listen_addr; /* 启动时快照，扩容不重新选择网卡 */
     HANDLE thread;
     long running;
     nl_web_route_t* routes;
@@ -7143,7 +7146,7 @@ nl_web_server_t* nl_web_create(int port) {
     
     server->port = port;
     server->routes = NULL;
-    server->listen_mode = -1;   // 未显式设置：启动时读 NETLEAF_LISTEN_MODE（默认双栈）
+    server->listen_mode = -1;   // 未显式设置：启动时读 NETLEAF_LISTEN_MODE（默认 IPv4 回环）
     InitializeCriticalSection(&server->mutex);
     nl_route_hash_init(server);
     strncpy(server->encoding, "UTF-8", sizeof(server->encoding) - 1);
@@ -7237,19 +7240,19 @@ void nl_web_destroy(nl_web_server_t* server) {
     free(server);
 }
 
+#include "nl_web_bind.inc.c"
+
 int nl_web_start(nl_web_server_t* server) {
     if (!server || __atomic_load_n(&server->running, __ATOMIC_RELAXED)) return NL_EINVAL;
     
     if (init_winsock() != 0) return NL_ERROR;
     
-    // 监听地址族由 nl_px_listen_mode_resolve 决定（显式 API > 环境变量 > 双栈）：
-    //   DUAL = AF_INET6 + IPV6_V6ONLY=0，IPv4 仍可访问；失败自动回退 IPv4
-    //   V4   = AF_INET
-    //   V6   = AF_INET6 + IPV6_V6ONLY=1（不回退）
+    int prepared = pr_prepare_listener(server);
+    if (prepared != NL_OK) return prepared;
     server->af = AF_INET;
     server->sock = INVALID_SOCKET;
     {
-        int mode = nl_px_listen_mode_resolve(server->listen_mode);
+        int mode = server->active_mode;
         int try6 = (mode == NL_PX_LISTEN_DUAL || mode == NL_PX_LISTEN_V6);
         if (try6) {
             SOCKET s6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
@@ -7259,10 +7262,7 @@ int nl_web_start(nl_web_server_t* server) {
                 setsockopt(s6, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt6, sizeof(opt6));
                 setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
                 struct sockaddr_in6 a6;
-                memset(&a6, 0, sizeof(a6));
-                a6.sin6_family = AF_INET6;
-                a6.sin6_addr = in6addr_any;
-                a6.sin6_port = htons((u_short)server->port);
+                memcpy(&a6, &server->listen_addr, sizeof(a6));
                 if (bind(s6, (struct sockaddr*)&a6, sizeof(a6)) == 0 &&
                     listen(s6, SOMAXCONN) != SOCKET_ERROR) {
                     server->sock = s6;
@@ -7274,7 +7274,7 @@ int nl_web_start(nl_web_server_t* server) {
         }
     }
     if (server->sock == INVALID_SOCKET) {
-        if (nl_px_listen_mode_resolve(server->listen_mode) == NL_PX_LISTEN_V6)
+        if (server->active_mode == NL_PX_LISTEN_V6)
             return NL_ERROR;   // 显式要求 V6 时不静默回退
         server->sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (server->sock == INVALID_SOCKET) return NL_ERROR;
@@ -7285,7 +7285,8 @@ int nl_web_start(nl_web_server_t* server) {
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        if (server->active_mode == NL_PX_LISTEN_V4)
+            memcpy(&addr, &server->listen_addr, sizeof(addr));
         addr.sin_port = htons((u_short)server->port);
 
         if (bind(server->sock, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
@@ -7410,7 +7411,7 @@ int nl_web_force_legacy_pool(nl_web_server_t* server, int enable) {
 
 // 监听地址族模式（须在 nl_web_start 之前设置）。
 int nl_web_set_listen_mode(nl_web_server_t* server, nl_web_listen_mode_t mode) {
-    if (!server) return NL_EINVAL;
+    if (!server || __atomic_load_n(&server->running, __ATOMIC_ACQUIRE)) return NL_EINVAL;
     if (mode != NL_WEB_LISTEN_DUAL && mode != NL_WEB_LISTEN_V4 &&
         mode != NL_WEB_LISTEN_V6)
         return NL_EINVAL;
