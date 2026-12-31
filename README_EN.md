@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Logging callbacks**: callback and user data are published as a pair. Replacing a callback does not wait for previous invocations; keep old user data alive until those calls return.
 - **System information**: invalidating the cache on another thread no longer clears previously returned strings. Copy these thread-local strings before sharing them or retaining them beyond the next refresh.
 - **Lazy module state**: all platforms now use a shared atomic implementation. Batch changes publish in one update without racing to initialize a Windows lock on first use.
 - **Windows IOCP maintenance**: idle and upstream connection checks and accept recovery no longer depend on an empty completion queue. Consumers share scheduling timestamps to avoid duplicate scans.

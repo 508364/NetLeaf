@@ -65,14 +65,16 @@
 /* ============================================================
  * 全局状态
  * ============================================================ */
-/* 级别/调试开关原子读写（运行期可并发修改）。
- * 回调配置用 seqlock 发布：g_callback/g_callback_ud 只在写者持 g_cb_writing
- * 且写前后各递增一次 g_cb_seq 时修改；读者见偶数序号时读取并校验，不取锁。 */
+/* 写者串行更新非活动槽，发布前读者仍可使用上一版配置。两次切换可能
+ * 复用旧槽，因此字段本身也必须原子访问，不能只校验序号。 */
 static nl_log_level_t g_level = NL_LOG_INFO;
-static nl_log_callback g_callback = NULL;
-static void* g_callback_ud = NULL;
+typedef struct {
+    nl_log_callback fn;
+    void* userdata;
+} nl_cb_slot;
+static nl_cb_slot g_cb_slots[2];
 static int g_cb_writing = 0;     /* 写者互斥（回调设置串行化） */
-static unsigned g_cb_seq = 0;    /* seqlock 序号：偶数=稳定，奇数=写入中 */
+static uint64_t g_cb_seq = 0;   /* 最低位选择已发布的槽 */
 static int g_debug_mode = 0;
 
 /* 文件 sink 状态（第131轮：裸 fd 直写，写出路径不取锁）
@@ -124,7 +126,7 @@ static unsigned long nl__tid(void) {
 #if defined(_WIN32)
     cached = (unsigned long)GetCurrentThreadId();
 #elif defined(__APPLE__)
-    unsigned long long tid = 0;
+    uint64_t tid = 0;
     pthread_threadid_np(NULL, &tid);
     cached = (unsigned long)tid;
 #else
@@ -272,14 +274,14 @@ static void nl__yield_now(void) {
 #endif
 }
 
-/* 回调配置无锁快照（见 g_cb_seq 注释）。返回 1 表示已设置回调；
- * 并发 set_callback 时仅短暂让出重试，常见路径不取锁。 */
+/* 若读到后续写者复用槽位时写入的字段，acquire 与其 release 配对，
+ * 末次序号检查必能观察到此前已发布的版本变更。回调在快照外调用。 */
 static int nl__cb_snapshot(nl_log_callback* out_cb, void** out_ud) {
     for (;;) {
-        unsigned s1 = __atomic_load_n(&g_cb_seq, __ATOMIC_ACQUIRE);
-        if (s1 & 1u) { nl__yield_now(); continue; }
-        nl_log_callback cb = g_callback;
-        void* ud = g_callback_ud;
+        uint64_t s1 = __atomic_load_n(&g_cb_seq, __ATOMIC_ACQUIRE);
+        nl_cb_slot* slot = &g_cb_slots[s1 & 1u];
+        nl_log_callback cb = __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE);
+        void* ud = cb && out_ud ? __atomic_load_n(&slot->userdata, __ATOMIC_ACQUIRE) : NULL;
         if (s1 != __atomic_load_n(&g_cb_seq, __ATOMIC_ACQUIRE)) continue;
         if (out_cb) *out_cb = cb;
         if (out_ud) *out_ud = ud;
@@ -800,7 +802,7 @@ static void nl__acc_start(void) {
     nl__acc_lock();
     if (__atomic_load_n(&g_acc_running, __ATOMIC_ACQUIRE)) { nl__acc_unlock(); return; }
     if (nl__acc_rings_init() != 0) { nl__acc_unlock(); return; }   /* 分配失败：退化为同步写 */
-    g_acc_stop = 0;
+    __atomic_store_n(&g_acc_stop, 0, __ATOMIC_RELEASE);
 #if defined(_WIN32)
     g_acc_thread = CreateThread(NULL, 0, nl__acc_thread_fn, NULL, 0, NULL);
     if (!g_acc_thread) { nl__acc_unlock(); return; }
@@ -829,7 +831,7 @@ static void nl__acc_start(void) {
  * 扩展经 nl_log_set_source_ext(扩展识别 id) 接入——与 nl_extension
  * 注册表的 library_id 联动，id 未注册则拒绝设置。
  * ============================================================ */
-#if defined(_WIN32)
+#if defined(_MSC_VER)
 static __declspec(thread) const char* g_src = NULL;
 #else
 static __thread const char* g_src = NULL;
@@ -865,11 +867,11 @@ NL_API nl_log_level_t nl_log_get_level(void) {
 NL_API void nl_log_set_callback(nl_log_callback callback, void* user_data) {
     while (__atomic_exchange_n(&g_cb_writing, 1, __ATOMIC_ACQUIRE))
         nl__yield_now();
-    unsigned s = __atomic_load_n(&g_cb_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_cb_seq, s + 1, __ATOMIC_RELEASE);   /* 奇数：写入中 */
-    g_callback = callback;
-    g_callback_ud = user_data;
-    __atomic_store_n(&g_cb_seq, s + 2, __ATOMIC_RELEASE);   /* 偶数：稳定 */
+    uint64_t next = __atomic_load_n(&g_cb_seq, __ATOMIC_RELAXED) + 1;
+    nl_cb_slot* slot = &g_cb_slots[next & 1u];
+    __atomic_store_n(&slot->userdata, user_data, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->fn, callback, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cb_seq, next, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cb_writing, 0, __ATOMIC_RELEASE);
 }
 

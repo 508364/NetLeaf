@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-01/01-9d"
+#define NETLEAF_VERSION "3.1.2-01/01-9e"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2
@@ -771,7 +771,9 @@ typedef void (*nl_log_callback)(nl_log_level_t level, const char* message, void*
 NL_API void nl_log_set_level(nl_log_level_t level);
 
 /**
- * @brief Set log callback
+ * @brief Publish a synchronous log callback and its userdata as a pair.
+ * Replacing a callback does not wait for earlier invocations. Keep the old
+ * callback and userdata valid until all earlier logging calls have returned.
  */
 NL_API void nl_log_set_callback(nl_log_callback callback, void* userdata);
 

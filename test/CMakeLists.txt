@@ -342,6 +342,7 @@ else()
 endif()
 target_include_directories(test_log PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME LogSystemTest COMMAND test_log)
+set_tests_properties(LogSystemTest PROPERTIES TIMEOUT 30)
 
 # ----------------------------------------------------------------
 # 11. bench_web — P8 引擎压测工具（Linux/macOS/Windows 全平台，第189轮跨平台移植）

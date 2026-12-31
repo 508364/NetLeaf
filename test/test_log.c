@@ -43,21 +43,51 @@ static void test_cb(nl_log_level_t level, const char* message, void* userdata) {
 }
 
 #ifndef _WIN32
-/* 并发配置切换压力：回调只计数，避免共享测试状态 */
+/* 并发切换必须同时验证函数和上下文，不能只检查回调总数。 */
 static unsigned g_stress_a = 0;
 static unsigned g_stress_b = 0;
+static unsigned g_wrong_context;
+static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t start_cv = PTHREAD_COND_INITIALIZER;
+static int started_logging;
+static void wait_start(void) {
+    pthread_mutex_lock(&start_lock);
+    while (!started_logging) pthread_cond_wait(&start_cv, &start_lock);
+    pthread_mutex_unlock(&start_lock);
+}
 static void stress_cb_a(nl_log_level_t level, const char* message, void* userdata) {
-    (void)level; (void)message; (void)userdata;
+    (void)level; (void)message;
+    if (userdata != &g_stress_a) __atomic_add_fetch(&g_wrong_context, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_stress_a, 1, __ATOMIC_RELAXED);
 }
 static void stress_cb_b(nl_log_level_t level, const char* message, void* userdata) {
-    (void)level; (void)message; (void)userdata;
+    (void)level; (void)message;
+    if (userdata != &g_stress_b) __atomic_add_fetch(&g_wrong_context, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_stress_b, 1, __ATOMIC_RELAXED);
 }
 static void* stress_worker(void* arg) {
-    (void)arg;
+    const char* tag = (const char*)arg;
+    nl_log_set_source(tag);
+    wait_start();
     for (int i = 0; i < 3000; i++) nl_log(NL_LOG_ERROR, "stress %d", i);
+    if (strcmp(nl_log_get_source(), tag)) __atomic_add_fetch(&g_wrong_context, 1, __ATOMIC_RELAXED);
+    nl_log_set_source(NULL);
     return NULL;
+}
+static void* config_worker(void* arg) {
+    int flip = arg != NULL;
+    wait_start();
+    for (int i = 0; i < 4000; i++) {
+        int a = (i & 1) ^ flip;
+        nl_log_set_callback(a ? stress_cb_a : stress_cb_b, a ? &g_stress_a : &g_stress_b);
+        nl_log_set_level(a ? NL_LOG_ERROR : NL_LOG_WARN);
+    }
+    return NULL;
+}
+static void replace_self(nl_log_level_t level, const char* message, void* userdata) {
+    (void)level; (void)message; (void)userdata;
+    nl_log_set_callback(stress_cb_b, &g_stress_b);
+    nl_log(NL_LOG_ERROR, "nested callback");
 }
 #endif
 
@@ -217,28 +247,36 @@ int main(void) {
     remove("test_log_out.log.3");
 
 #ifndef _WIN32
-    /* 8. 并发切换级别/回调：ERROR 日志不得丢失（seqlock 快照 + 原子级别） */
+    /* 8. 两写者、四个日志线程：ERROR 不得丢失，回调配置必须成对。 */
     {
         printf("\n-- concurrent config --\n");
         g_stress_a = 0;
         g_stress_b = 0;
         /* 先装一个回调再启动工作线程：避免初始 NULL 回调把 ERROR 写向 stderr */
-        nl_log_set_callback(stress_cb_a, NULL);
+        nl_log_set_callback(stress_cb_a, &g_stress_a);
         nl_log_set_level(NL_LOG_ERROR);
-        pthread_t th[4];
+        pthread_t th[6];
+        static const char* tags[] = {"log-a", "log-b", "log-c", "log-d", NULL, "flip"};
         int started = 0;
-        for (int i = 0; i < 4; i++) {
-            if (pthread_create(&th[i], NULL, stress_worker, NULL) == 0) started++;
+        for (int i = 0; i < 6; i++) {
+            if (pthread_create(&th[started], NULL, i < 4 ? stress_worker : config_worker,
+                               (void*)tags[i]) == 0) started++;
         }
-        for (int i = 0; i < 500; i++) {
-            nl_log_set_callback((i & 1) ? stress_cb_a : stress_cb_b, NULL);
-            nl_log_set_level((i & 1) ? NL_LOG_ERROR : NL_LOG_WARN);
-        }
+        pthread_mutex_lock(&start_lock);
+        started_logging = 1;
+        pthread_cond_broadcast(&start_cv);
+        pthread_mutex_unlock(&start_lock);
         for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
         unsigned total = __atomic_load_n(&g_stress_a, __ATOMIC_RELAXED) +
                          __atomic_load_n(&g_stress_b, __ATOMIC_RELAXED);
-        CHECK(started == 4, "workers started");
+        CHECK(started == 6, "four loggers and two config writers started");
         CHECK(total == 4u * 3000u, "all ERROR logs delivered while toggling config");
+        CHECK(!__atomic_load_n(&g_wrong_context, __ATOMIC_RELAXED), "callback and userdata always paired");
+        unsigned before = __atomic_load_n(&g_stress_b, __ATOMIC_RELAXED);
+        nl_log_set_callback(replace_self, NULL);
+        nl_log(NL_LOG_ERROR, "replace inside callback");
+        CHECK(__atomic_load_n(&g_stress_b, __ATOMIC_RELAXED) == before + 1 &&
+              !__atomic_load_n(&g_wrong_context, __ATOMIC_RELAXED), "reentrant callback replacement");
         nl_log_set_callback(NULL, NULL);
         nl_log_set_level(NL_LOG_INFO);
     }
