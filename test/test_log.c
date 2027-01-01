@@ -15,6 +15,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 #include "netleaf.h"
@@ -84,6 +85,24 @@ static void* config_worker(void* arg) {
     }
     return NULL;
 }
+static int sink_go;
+static void sink_wait_go(void) {
+    while (!__atomic_load_n(&sink_go, __ATOMIC_ACQUIRE)) sched_yield();
+}
+static void* sink_worker(void* arg) {
+    int id = (int)(intptr_t)arg;
+    sink_wait_go();
+    for (int i = 0; i < 800; i++)
+        nl_log_warn("sink-switch marker %d-%04d", id, i);
+    return NULL;
+}
+static void* rot_worker(void* arg) {
+    int id = (int)(intptr_t)arg;
+    sink_wait_go();
+    for (int i = 0; i < 400; i++)
+        nl_log_warn("rot marker %d-%04d payload................", id, i);
+    return NULL;
+}
 static void replace_self(nl_log_level_t level, const char* message, void* userdata) {
     (void)level; (void)message; (void)userdata;
     nl_log_set_callback(stress_cb_b, &g_stress_b);
@@ -111,6 +130,16 @@ static int file_exists(const char* path) {
     FILE* f = fopen(path, "rb");
     if (f) { fclose(f); return 1; }
     return 0;
+}
+
+static int count_markers(const char* path, const char* marker) {
+    char* content = read_file(path);
+    if (!content) return 0;
+    int count = 0;
+    size_t len = strlen(marker);
+    for (const char* p = content; (p = strstr(p, marker)) != NULL; p += len) count++;
+    free(content);
+    return count;
 }
 
 int main(void) {
@@ -247,6 +276,61 @@ int main(void) {
     remove("test_log_out.log.3");
 
 #ifndef _WIN32
+    /* 9h：并发切换文件 sink 与并发轮转。验证等待不自旋、不丢行。 */
+    {
+        printf("\n-- concurrent sink --\n");
+        const char* a = "test_log_switch_a.log";
+        const char* b = "test_log_switch_b.log";
+        remove(a); remove(b);
+        nl_log_set_level(NL_LOG_WARN);
+        CHECK(nl_log_set_file(a, 0, 0) == NL_OK, "open switch sink A");
+        __atomic_store_n(&sink_go, 0, __ATOMIC_RELAXED);
+        pthread_t th[4];
+        int started = 0;
+        for (int i = 0; i < 4; i++)
+            if (!pthread_create(&th[started], NULL, sink_worker, (void*)(intptr_t)started)) started++;
+        if (started == 4) {
+            __atomic_store_n(&sink_go, 1, __ATOMIC_RELEASE);
+            for (int i = 0; i < 200; i++) {
+                const char* path = (i & 1) ? a : b;
+                if (nl_log_set_file(path, 0, 0) != NL_OK)
+                    CHECK(0, "switch sink path");
+            }
+        }
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+        nl_log_close_file();
+        int total = count_markers(a, "sink-switch marker") + count_markers(b, "sink-switch marker");
+        printf("  [INFO] switch markers=%d expected=%d\n", total, 4 * 800);
+        CHECK(started == 4, "four sink writers started");
+        CHECK(total == 4 * 800, "all log lines survive concurrent sink switching");
+        remove(a); remove(b);
+
+        const char* rot = "test_log_rot_stress.log";
+        char name[64];
+        for (int i = 0; i <= 64; i++) {
+            if (i == 0) snprintf(name, sizeof(name), "%s", rot);
+            else snprintf(name, sizeof(name), "%s.%d", rot, i);
+            remove(name);
+        }
+        CHECK(nl_log_set_file(rot, 4096, 64) == NL_OK, "open rotating stress sink");
+        __atomic_store_n(&sink_go, 0, __ATOMIC_RELAXED);
+        started = 0;
+        for (int i = 0; i < 4; i++)
+            if (!pthread_create(&th[started], NULL, rot_worker, (void*)(intptr_t)started)) started++;
+        if (started == 4) __atomic_store_n(&sink_go, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+        nl_log_close_file();
+        total = 0;
+        for (int i = 0; i <= 64; i++) {
+            if (i == 0) snprintf(name, sizeof(name), "%s", rot);
+            else snprintf(name, sizeof(name), "%s.%d", rot, i);
+            total += count_markers(name, "rot marker");
+            remove(name);
+        }
+        printf("  [INFO] rotation markers=%d expected=%d\n", total, 4 * 400);
+        CHECK(total == 4 * 400, "all log lines survive concurrent rotation");
+    }
+
     /* 8. 两写者、四个日志线程：ERROR 不得丢失，回调配置必须成对。 */
     {
         printf("\n-- concurrent config --\n");

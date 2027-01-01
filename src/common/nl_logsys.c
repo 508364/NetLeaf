@@ -54,7 +54,6 @@
     #include <pthread.h>
     #include <sys/time.h>
     #include <unistd.h>
-    #include <sched.h>
     #if defined(__APPLE__)
         #include <pthread.h>
     #else
@@ -73,9 +72,17 @@ typedef struct {
     void* userdata;
 } nl_cb_slot;
 static nl_cb_slot g_cb_slots[2];
-static int g_cb_writing = 0;     /* 写者互斥（回调设置串行化） */
 static uint64_t g_cb_seq = 0;   /* 最低位选择已发布的槽 */
 static int g_debug_mode = 0;
+#if defined(_WIN32)
+static SRWLOCK g_cb_lock = SRWLOCK_INIT;
+static void nl__cb_lock(void)   { AcquireSRWLockExclusive(&g_cb_lock); }
+static void nl__cb_unlock(void) { ReleaseSRWLockExclusive(&g_cb_lock); }
+#else
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static void nl__cb_lock(void)   { (void)pthread_mutex_lock(&g_cb_lock); }
+static void nl__cb_unlock(void) { (void)pthread_mutex_unlock(&g_cb_lock); }
+#endif
 
 /* 文件 sink 状态（第131轮：裸 fd 直写，写出路径不取锁）
  *   g_fd       当前日志文件描述符，-1 表示未开启/已关闭/轮转中（原子读写）
@@ -86,6 +93,7 @@ static int g_debug_mode = 0;
 static int    g_fd = -1;
 static int    g_inflight = 0;
 static int    g_rotating = 0;
+static int    g_wait_detach = 0; /* 原子：detach 等待在途写者归零 */
 static char   g_path[512];
 static size_t g_max_bytes = 0;   /* 0 = 不轮转 */
 static int    g_keep = 0;        /* 保留的历史文件个数 path.1 .. path.N */
@@ -95,14 +103,17 @@ static size_t g_written = 0;     /* 当前文件已写字节数（含换行） *
 #if defined(_WIN32)
 static INIT_ONCE      g_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_lock;
+static CONDITION_VARIABLE g_lock_cv;
 #else
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_lock_cv = PTHREAD_COND_INITIALIZER;
 #endif
 
 #if defined(_WIN32)
 static BOOL CALLBACK nl__lock_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_lock);
+    InitializeConditionVariable(&g_lock_cv);
     return TRUE;
 }
 static void nl__lock(void) {
@@ -110,9 +121,13 @@ static void nl__lock(void) {
     EnterCriticalSection(&g_lock);
 }
 static void nl__unlock(void) { LeaveCriticalSection(&g_lock); }
+static void nl__wait_locked(void) { SleepConditionVariableCS(&g_lock_cv, &g_lock, INFINITE); }
+static void nl__wake_locked(void) { WakeAllConditionVariable(&g_lock_cv); }
 #else
 static void nl__lock(void)   { pthread_mutex_lock(&g_lock); }
 static void nl__unlock(void) { pthread_mutex_unlock(&g_lock); }
+static void nl__wait_locked(void) { (void)pthread_cond_wait(&g_lock_cv, &g_lock); }
+static void nl__wake_locked(void) { (void)pthread_cond_broadcast(&g_lock_cv); }
 #endif
 
 /* ============================================================
@@ -263,17 +278,6 @@ static int nl__color_enabled(void) {
     return on;
 }
 
-/* ============================================================
- * 文件轮转 / 文件 sink 开关（第131轮：冷路径，持 g_lock）
- * ============================================================ */
-static void nl__yield_now(void) {
-#if defined(_WIN32)
-    SwitchToThread();
-#else
-    sched_yield();
-#endif
-}
-
 /* 若读到后续写者复用槽位时写入的字段，acquire 与其 release 配对，
  * 末次序号检查必能观察到此前已发布的版本变更。回调在快照外调用。 */
 static int nl__cb_snapshot(nl_log_callback* out_cb, void** out_ud) {
@@ -365,13 +369,15 @@ static void nl__rotate_files(void) {
 }
 
 /* 摘除当前 fd（调用方持 g_lock）：置 g_rotating、g_fd=-1，阻止新写者进入，
- * 等待已在途的写者写完退出后关闭旧 fd。调用方随后用 nl__publish_fd_locked
- * 发布新 fd（或 -1）并清除 g_rotating。 */
+ * 在条件变量上等待已在途的写者写完退出后关闭旧 fd。调用方随后用
+ * nl__publish_fd_locked 发布新 fd（或 -1）、清除 g_rotating 并唤醒等待者。 */
 static void nl__detach_fd_locked(void) {
     __atomic_store_n(&g_rotating, 1, __ATOMIC_SEQ_CST);
     int old = __atomic_exchange_n(&g_fd, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_wait_detach, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&g_inflight, __ATOMIC_SEQ_CST) != 0)
-        nl__yield_now();
+        nl__wait_locked();
+    __atomic_store_n(&g_wait_detach, 0, __ATOMIC_SEQ_CST);
     if (old >= 0) nl__fd_close(old);
     __atomic_store_n(&g_written, 0, __ATOMIC_RELAXED);
 }
@@ -381,6 +387,7 @@ static void nl__publish_fd_locked(int fd, size_t written) {
     __atomic_store_n(&g_written, written, __ATOMIC_RELAXED);
     __atomic_store_n(&g_fd, fd, __ATOMIC_RELEASE);
     __atomic_store_n(&g_rotating, 0, __ATOMIC_RELEASE);
+    nl__wake_locked();
 }
 
 /* 阈值触发的轮转（写者已退出 inflight 段后调用）：在 g_lock 内复检，
@@ -562,8 +569,9 @@ static void nl__emit(nl_log_level_t level, const char* fmt, va_list ap) {
         }
     }
 
-    /* 文件 sink 独立于 callback：只要开着就落盘（永不着色） */
-    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0) {
+    /* 文件 sink 独立于 callback：只要开着或正在轮转就进入等待写出（永不着色） */
+    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0 ||
+        __atomic_load_n(&g_rotating, __ATOMIC_ACQUIRE)) {
         char line[2300];
         int n = nl__format_line(line, sizeof(line), level, msg, 0);
         if (n < 0) return;
@@ -650,10 +658,21 @@ static long long nl__acc_now_ms(void) {
 #endif
 }
 
+/* 退出 inflight 段；仅当最后一个写者退出且有 detach 等待时短暂取锁唤醒。 */
+static void nl__drop_inflight(void) {
+    __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_inflight, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&g_wait_detach, __ATOMIC_ACQUIRE)) {
+        nl__lock();
+        nl__wake_locked();
+        nl__unlock();
+    }
+}
+
 /* 文件 sink 落盘（第131轮：写出热路径不取锁）。
  * 写者公告 inflight → 复核 fd 未被换走 → write() → 退出公告；g_written 原子累加。
  * 达到阈值时先退出 inflight 段，再经 nl__rotate_now 持锁串行轮转，随后重试写新文件。
- * 轮转窗口（g_fd==-1 且 g_rotating）短暂让出重试，不丢行；sink 关闭则直接返回。
+ * 轮转窗口（g_fd==-1 且 g_rotating）等待条件变量后重试，不丢行；sink 关闭则直接返回。
  * nl__emit（单行）与访问日志后台线程（批量）共用同一 sink 语义。 */
 static void nl__file_sink_write(const char* b, size_t n) {
     if (n == 0) return;
@@ -661,7 +680,10 @@ static void nl__file_sink_write(const char* b, size_t n) {
         int fd = __atomic_load_n(&g_fd, __ATOMIC_ACQUIRE);
         if (fd < 0) {
             if (__atomic_load_n(&g_rotating, __ATOMIC_ACQUIRE)) {
-                nl__yield_now();
+                nl__lock();
+                while (__atomic_load_n(&g_rotating, __ATOMIC_ACQUIRE))
+                    nl__wait_locked();
+                nl__unlock();
                 continue;
             }
             return;   /* sink 未开启或已关闭 */
@@ -669,19 +691,19 @@ static void nl__file_sink_write(const char* b, size_t n) {
         __atomic_add_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) != fd) {
             /* 取号期间旧 fd 已被轮转摘走：退出重试 */
-            __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+            nl__drop_inflight();
             continue;
         }
         size_t cur = __atomic_load_n(&g_written, __ATOMIC_RELAXED);
         size_t maxb = __atomic_load_n(&g_max_bytes, __ATOMIC_RELAXED);
         if (maxb > 0 && cur > 0 && cur + n > maxb) {
-            __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+            nl__drop_inflight();
             nl__rotate_now(fd, n);
             continue;
         }
         if (nl__fd_write(fd, b, n) == 0)
             __atomic_add_fetch(&g_written, n, __ATOMIC_RELAXED);
-        __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_RELEASE);
+        nl__drop_inflight();
         return;
     }
 }
@@ -693,7 +715,8 @@ static void nl__file_sink_write(const char* b, size_t n) {
 static void nl__acc_write_batch(const char* b, size_t n) {
     if (n == 0) return;
     if (!nl__cb_snapshot(NULL, NULL)) (void)nl__fd_write(2, b, n);
-    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0)
+    if (__atomic_load_n(&g_fd, __ATOMIC_ACQUIRE) >= 0 ||
+        __atomic_load_n(&g_rotating, __ATOMIC_ACQUIRE))
         nl__file_sink_write(b, n);
 }
 
@@ -865,14 +888,13 @@ NL_API nl_log_level_t nl_log_get_level(void) {
 }
 
 NL_API void nl_log_set_callback(nl_log_callback callback, void* user_data) {
-    while (__atomic_exchange_n(&g_cb_writing, 1, __ATOMIC_ACQUIRE))
-        nl__yield_now();
+    nl__cb_lock();
     uint64_t next = __atomic_load_n(&g_cb_seq, __ATOMIC_RELAXED) + 1;
     nl_cb_slot* slot = &g_cb_slots[next & 1u];
     __atomic_store_n(&slot->userdata, user_data, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->fn, callback, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cb_seq, next, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_cb_writing, 0, __ATOMIC_RELEASE);
+    nl__cb_unlock();
 }
 
 NL_API void nl_log(nl_log_level_t level, const char* format, ...) {
