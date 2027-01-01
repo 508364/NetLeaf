@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10i（2027-01-01）
+
+### macOS Web 引擎：裸 TCP 代理包装头异步发送
+
+- macOS kqueue 引擎的 `tcp://` 上游响应包装头不再临时切阻塞 socket：先非阻塞直发 200 包装头，遇到 `EAGAIN` 时剩余字节保存在 `pr_up_buf`/`pr_remain`，进入新阶段 `PRM_PHASE_TCP_REPLY`；等待期间移除客户端与上游 `EVFILT_READ`、仅关注客户端 `EVFILT_WRITE` 防水平触发忙循环。
+- 包装头发完后恢复双端读关注、设置 `PR_ST_TCP_HDR` 并回到正常代理泵；等待阶段跳过 HTTP 空闲扫描，写错误/事件错误关闭两端回收槽位，访问日志记录 200。
+- 为 macOS 原生 kqueue 慢客户端续发场景补充了实现但本机仍无法运行验证。Linux glibc 42/42（136.14 秒），musl 42/42（136.57 秒）；clang macOS 桩头条件语法检查通过。
+
 ## v3.1.2-01/01-10h（2027-01-01）
 
 ### macOS Web 引擎：WebSocket 101 握手改为异步发送

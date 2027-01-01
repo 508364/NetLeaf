@@ -2221,6 +2221,7 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PRM_PHASE_CONNECT_REPLY      8
 #define PRM_PHASE_CONNECT_TAIL       9
 #define PRM_PHASE_WS_UPGRADE        10  // 101 异步发送中（发完后切 PR_ST_WS）
+#define PRM_PHASE_TCP_REPLY         11  // 裸 TCP 路由 200 包装头异步发送中
 #define PR_CONNECT_TIMEOUT_MS        5000   /* 解析+建连共用超时预算 */
 
 /* TLS/H2 隧道所有权句柄的生命周期与迁移状态机已收敛到公共层
@@ -4557,6 +4558,24 @@ static void pr_ws_enter_mac(nl_web_macos_engine_t* eng, int idx, int ridx) {
     (void)pr_ws_on_read(eng, idx);
 }
 
+/* 10i：裸 TCP 包装头完成后恢复双端读关注并回到正常泵阶段。 */
+static void pr_tcp_hdr_done_mac(nl_web_macos_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    int ufd = eng->pr_fd_upstream[idx];
+    eng->pr_state[idx] |= PR_ST_TCP_HDR;
+    eng->pr_remain[idx] = 0;
+    eng->pr_phase[idx] = PRM_PHASE_NORMAL;
+    struct kevent ev;
+    EV_SET(&ev, cfd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+    EV_SET(&ev, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
+    kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+    if (ufd > 0) {
+        EV_SET(&ev, ufd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 1));
+        kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+    }
+}
+
 /* 第206轮/10h：WS 升级判定与 101 异步切换。
  * 返回 1 = 已接管（101 已发/等待 EVFILT_WRITE 续发，或发送失败已关连接），调用方必须 continue；
  * 返回 0 = 非合法升级请求，继续按普通 HTTP 路由处理（回 404，与现状一致）。 */
@@ -4862,7 +4881,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接语义
                      * 由应用层 PING/PONG 与 EOF 管理（半开连接随写错误回收）。 */
                     if ((eng->pr_state[si] & PR_ST_WS) ||
-                        eng->pr_phase[si] == PRM_PHASE_WS_UPGRADE) continue;
+                        eng->pr_phase[si] == PRM_PHASE_WS_UPGRADE ||
+                        eng->pr_phase[si] == PRM_PHASE_TCP_REPLY) continue;
                     /* 6j：事件中继槽 —— 无进展 WANT 余量每轮扫描重试，
                      * 60s 无进展整体关闭（与 Linux 6i 同口径）。 */
                     if (eng->pr_phase[si] == PRM_PHASE_TLS_RELAY) {
@@ -4967,6 +4987,35 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     if (werr) { pr_mac_conn_close(eng, idx); continue; }
                     if (remain[idx] == 0)
                         pr_ws_enter_mac(eng, idx, eng->pr_route_idx[idx]);
+                }
+                continue;
+            }
+            /* 10i：裸 TCP 包装头异步续发阶段（仅等待客户端 EVFILT_WRITE）。 */
+            if (eng->pr_phase[idx] == PRM_PHASE_TCP_REPLY) {
+                if (events[i].flags & EV_ERROR) {
+                    pr_mac_conn_close(eng, idx);
+                    continue;
+                }
+                if (!is_up && events[i].filter == EVFILT_WRITE) {
+                    int* remain = eng->pr_remain;
+                    int werr = 0;
+                    while (remain[idx] > 0) {
+                        ssize_t w = send(cfd, eng->pr_up_buf[idx],
+                                         (size_t)remain[idx], 0);
+                        if (w < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            werr = 1;
+                            break;
+                        }
+                        if (w == 0) break;
+                        if (w < remain[idx])
+                            memmove(eng->pr_up_buf[idx],
+                                    eng->pr_up_buf[idx] + w,
+                                    (size_t)(remain[idx] - w));
+                        remain[idx] -= (int)w;
+                    }
+                    if (werr) { pr_mac_conn_close(eng, idx); continue; }
+                    if (remain[idx] == 0) pr_tcp_hdr_done_mac(eng, idx);
                 }
                 continue;
             }
@@ -5555,11 +5604,39 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
             int is_tcp_up = eng->pr_up_key[idx] && eng->pr_up_key[idx][0] == '\0';
             if (is_tcp_up && !(eng->pr_state[idx] & PR_ST_TCP_HDR)) {
                 static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-                int fl = fcntl(cfd, F_GETFL, 0);   /* 临时阻塞发头，同上游首包手法 */
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-                (void)send(cfd, th, sizeof(th) - 1, 0);
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-                eng->pr_state[idx] |= PR_ST_TCP_HDR;
+                memcpy(eng->pr_up_buf[idx], th, sizeof(th) - 1);
+                eng->pr_remain[idx] = (int)(sizeof(th) - 1);
+                int werr = 0;
+                while (eng->pr_remain[idx] > 0) {
+                    ssize_t w = send(cfd, eng->pr_up_buf[idx],
+                                     (size_t)eng->pr_remain[idx], 0);
+                    if (w < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        werr = 1;
+                        break;
+                    }
+                    if (w == 0) { werr = 1; break; }
+                    if (w < eng->pr_remain[idx])
+                        memmove(eng->pr_up_buf[idx], eng->pr_up_buf[idx] + w,
+                                (size_t)(eng->pr_remain[idx] - w));
+                    eng->pr_remain[idx] -= (int)w;
+                }
+                if (werr) { pr_mac_conn_close(eng, idx); continue; }
+                pr_acc_status(eng, idx, 200);
+                if (eng->pr_remain[idx] > 0) {
+                    eng->pr_phase[idx] = PRM_PHASE_TCP_REPLY;
+                    struct kevent ev;
+                    EV_SET(&ev, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+                    kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+                    if (ufd > 0) {
+                        EV_SET(&ev, ufd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+                        kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+                    }
+                    EV_SET(&ev, cfd, EVFILT_WRITE, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
+                    kevent(eng->kqfd, &ev, 1, NULL, 0, NULL);
+                    continue;
+                }
+                pr_tcp_hdr_done_mac(eng, idx);
             }
             int rc = pr_pump_once(eng, idx, ufd, cfd, eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, is_tcp_up ? 0 : 1);
             if (rc == 0 || rc < 0) {
