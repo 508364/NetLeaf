@@ -134,6 +134,16 @@ static int nlh_client_recv(nl_http_client_t* client, char* buf, size_t len,
     }
 }
 
+static int nlh_client_handshake_timeout_ms(void) {
+    int ms = 10000;
+    const char* v = getenv("NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS");
+    if (v && v[0]) {
+        int parsed = atoi(v);
+        if (parsed > 0) ms = parsed;
+    }
+    return ms;
+}
+
 /* 第206轮：流式裸收发导出（WS/自定义协议；复用上面两个阻塞收发函数）。 */
 int nlh_client_write(nl_http_client_t* client, const void* data, size_t len) {
     if (!client || (!data && len > 0)) return -1;
@@ -183,8 +193,8 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
     }
     freeaddrinfo(res);
     if (!NL_HTTPS_SOCK_VALID(sock)) return NULL;
-    /* 恢复阻塞态：后续 TLS 握手（10s 超时）与阻塞收发保持原语义 */
-    (void)NL_HTTPS_SET_NONBLOCK(sock, 0);
+    /* 连接保持非阻塞：TLS 握手由调用方按 WANT 方向限时推进，明文收发也使用
+     * 非阻塞等待循环；不再临时切回阻塞态。 */
 
     /* 读写超时（毫秒）：默认 30 秒，可用 NETLEAF_HTTP_CLIENT_TIMEOUT_MS 覆盖。
      * SO_RCVTIMEO/SO_SNDTIMEO 是单次读写等待上限，防止服务端接受连接后不响应
@@ -199,6 +209,7 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
 
     NL_HTTPS_TLS_CTX* tls_ctx = NULL;
     if (cfg) {
+        int hs_timeout_ms = nlh_client_handshake_timeout_ms();
         tls_ctx = NL_HTTPS_TLS_create();
         if (!tls_ctx) {
             NL_HTTPS_CLOSOBJ(sock);
@@ -212,18 +223,34 @@ nl_http_client_t* nl_http_client_connect(const char* host, int port,
         tls_cfg.key_file   = cfg->key_file;
         tls_cfg.verify_peer = cfg->verify ? 1 : 0;
         tls_cfg.is_server  = 0;
-        tls_cfg.handshake_timeout_ms = 10000;
+        tls_cfg.handshake_timeout_ms = hs_timeout_ms;
 
-        if (NL_HTTPS_TLS_configure(tls_ctx, &tls_cfg) != NL_HTTPS_TLS_OK ||
-            NL_HTTPS_TLS_set_hostname(tls_ctx, host) != NL_HTTPS_TLS_OK ||
-            NL_HTTPS_TLS_handshake_ex(tls_ctx, NL_HTTPS_TO_INT(sock), 10000) != NL_HTTPS_TLS_OK) {
+        int hs_ok = (NL_HTTPS_TLS_configure(tls_ctx, &tls_cfg) == NL_HTTPS_TLS_OK &&
+                     NL_HTTPS_TLS_set_hostname(tls_ctx, host) == NL_HTTPS_TLS_OK &&
+                     NL_HTTPS_TLS_set_nonblocking(tls_ctx, 1) == NL_HTTPS_TLS_OK);
+        if (hs_ok) {
+            long long hs_deadline = NL_HTTPS_NOW_MS() + hs_timeout_ms;
+            for (;;) {
+                int hr = NL_HTTPS_TLS_handshake_ex(tls_ctx, NL_HTTPS_TO_INT(sock), 0);
+                if (hr == NL_HTTPS_TLS_OK) break;
+                long long remain = hs_deadline - NL_HTTPS_NOW_MS();
+                if (remain <= 0) { hs_ok = 0; break; }
+                int wait_ms = remain > 0x7fffffffLL ? 0x7fffffff : (int)remain;
+                if (hr == NL_HTTPS_TLS_WANT_READ) {
+                    if (NL_HTTPS_WAIT_READABLE(sock, wait_ms) <= 0) { hs_ok = 0; break; }
+                } else if (hr == NL_HTTPS_TLS_WANT_WRITE) {
+                    if (NL_HTTPS_WAIT_WRITABLE(sock, wait_ms) <= 0) { hs_ok = 0; break; }
+                } else {
+                    hs_ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!hs_ok) {
             NL_HTTPS_TLS_destroy(tls_ctx);
             NL_HTTPS_CLOSOBJ(sock);
             return NULL;
         }
-        /* 握手完成后切非阻塞语义：客户端收发由带时限的等待循环驱动，
-         * 使单次读写超时与请求总时限在 TLS 上也生效。 */
-        (void)NL_HTTPS_TLS_set_nonblocking(tls_ctx, 1);
     }
 
     nl_http_client_t* client = calloc(1, sizeof(nl_http_client_t));

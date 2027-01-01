@@ -1,5 +1,12 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10g（2027-01-01）
+
+### HTTP 客户端：TLS 握手保持非阻塞并按总时限推进
+
+- `nl_http_client_connect` 不再在 TCP 建连后切回阻塞态；TLS 握手以 `set_nonblocking + handshake_ex` 按 `WANT_READ/WANT_WRITE` 方向等待，全部步骤共用同一总时限。默认 10 秒，可用 `NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS` 覆盖；超时/错误回收 TLS 上下文与 socket。明文与 TLS 后续收发继续沿用现有非阻塞限时循环。
+- `HttpsWsTest` 新增静默 TLS 监听用例：设置 200ms 握手总时限，连接只监听不返回握手数据的端口，断言返回 NULL 且耗时 <1.5 秒（旧实现会等待约 10 秒）。glibc 42/42（134.49 秒），musl 42/42（134.76 秒）。
+
 ## v3.1.2-01/01-10f（2027-01-01）
 
 ### 日志访问通道：空闲等待退避与可靠唤醒

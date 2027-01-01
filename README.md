@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2027-01-01）
 
+- **HTTP 客户端 TLS 握手**：握手保持非阻塞，按读写等待共享总时限推进，避免阻塞 socket 的单步等待叠加超时；可用 `NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS` 配置总预算。
 - **访问日志空闲等待**：访问日志后台线程在静默后延长等待超时，新日志入队仍可靠唤醒，空闲唤醒频率由约 200 次/秒降至约 5 次/秒。
 - **Linux 裸 TCP 代理包装头**：`tcp://` 上游响应头改由非阻塞输出状态机发送，背压时等待可写事件续发，不再临时切阻塞 socket。
 - **共享开关原子化**：优化开关、Web 自动清理开关与 IPC listening 标志统一原子读写，移除若干已使用原子操作字段上的 volatile。

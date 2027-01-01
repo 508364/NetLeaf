@@ -324,6 +324,36 @@ int main(void) {
     }
 
 #ifndef _WIN32
+    /* c2b. TLS 握手改为非阻塞总时限：仅监听不 accept 的 TCP 端口不返回 TLS
+     * 握手数据，应于 200ms 总预算附近失败（旧阻塞实现会等待约 10 秒）。 */
+    {
+        setenv("NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS", "200", 1);
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in la;
+        memset(&la, 0, sizeof(la));
+        la.sin_family = AF_INET;
+        la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        la.sin_port = htons(0);
+        int ok = (ls >= 0 && bind(ls, (struct sockaddr*)&la, sizeof(la)) == 0 &&
+                  listen(ls, 4) == 0);
+        socklen_t llen = sizeof(la);
+        if (ok) ok = (getsockname(ls, (struct sockaddr*)&la, &llen) == 0);
+        int sport = ntohs(la.sin_port);
+        expect("静默 TLS 服务监听", ok && sport > 0);
+        if (ok && sport > 0) {
+            double t0 = https_test_now_ms();
+            nl_http_client_t* cslow = nlh_client_connect("127.0.0.1", sport, &ccfg);
+            double dms = https_test_now_ms() - t0;
+            expect("慢 TLS 握手超时返回 NULL", cslow == NULL);
+            expect("TLS 握手总时限内失败 (<1.5s)", dms < 1500.0);
+            if (cslow) nlh_client_close(cslow);
+        }
+        if (ls >= 0) close(ls);
+        unsetenv("NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS");
+    }
+#endif
+
+#ifndef _WIN32
     /* 上游 H2 由独立帧层处理；本用例只验证 TLS 握手非阻塞 + H1 收发，
      * 故关闭 ALPN h2，避免服务端按 h2 期待帧却收到 HTTP/1.1 文本。 */
     setenv("NETLEAF_DISABLE_UPSTREAM_H2", "1", 1);
