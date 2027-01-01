@@ -1309,6 +1309,44 @@ static void* echo_proc(void* p) {
 #endif
 }
 
+/* 裸 TCP 上游：读入请求后回固定数据并关闭，便于验证 200 包装头 + 原始字节。 */
+#ifdef _WIN32
+static unsigned __stdcall raw_reply_proc(void* p) {
+#else
+static void* raw_reply_proc(void* p) {
+#endif
+    echo_ctx_t* ctx = (echo_ctx_t*)p;
+    nl_sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls == NL_SOCK_INVALID) return 0;
+    {
+        int yes = 1;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)ctx->port);
+    a.sin_addr.s_addr = htonl(0x7F000001);
+    if (bind(ls, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(ls, 4) != 0) {
+        nl_sock_close(ls);
+        return 0;
+    }
+    ctx->ready = 1;
+    nl_sock_t c = accept(ls, NULL, NULL);
+    if (c != NL_SOCK_INVALID) {
+        char b[1024];
+        int m = nl_sock_recv(c, b, (int)sizeof(b), 0);
+        if (m > 0) (void)nl_sock_send(c, "RAW-OK", 6, 0);
+        nl_sock_close(c);
+    }
+    nl_sock_close(ls);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
 /* p. CONNECT 真隧道 + 目标白名单（第205轮）：
  *    白名单命中 → 200 Connection Established + 同连接裸字节 echo 往返；
  *    白名单未命中（注册别的 host）→ 403 Forbidden（默认安全语义）。 */
@@ -1323,6 +1361,7 @@ ssize_t send(int fd, const void* data, size_t n, int flags) {
         if (n >= 7 && !memcmp(data, "GET /p ", 7)) kind=1;
         else if (n >= 23 && !memcmp(data, "HTTP/1.1 200 Connection", 23)) kind=2;
         else if (n >= 12 && !memcmp(data, "HTTP/1.1 101", 12)) kind=8;
+        else if (n == 38 && !memcmp(data, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", 38)) kind=16;
         else if (n == 9 && !memcmp(data,"tail-data",9)) {
             struct sockaddr_in peer;
             socklen_t size=sizeof(peer);
@@ -2057,6 +2096,49 @@ static void case_ws_upgrade(void) {
     engine_stop(s);
 }
 
+static void case_tcp_raw(void) {
+    printf("\n[用例] r. 裸 TCP 代理 200 包装头异步输出\n");
+    int uport = g_port++;
+    echo_ctx_t ectx;
+    memset(&ectx, 0, sizeof(ectx));
+    ectx.port = uport;
+#ifdef _WIN32
+    HANDLE uth = (HANDLE)_beginthreadex(NULL, 0, raw_reply_proc, &ectx, 0, NULL);
+#else
+    pthread_t uth;
+    pthread_create(&uth, NULL, raw_reply_proc, &ectx);
+#endif
+    for (int i = 0; i < 100 && !ectx.ready; i++) nl_sleep_ms(10);
+    expect("裸 TCP 上游就绪", ectx.ready != 0);
+
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) { expect("start raw TCP server", 0); return; }
+    char upstream[64];
+    snprintf(upstream, sizeof(upstream), "tcp://127.0.0.1:%d", uport);
+    expect("注册裸 TCP 路由", nl_web_add_proxy(s, "/raw", upstream) == 0);
+    nl_sleep_ms(50);
+    nl_sock_t fd = ka_connect(port);
+    expect("裸 TCP 客户端连接", fd != NL_SOCK_INVALID);
+    if (fd != NL_SOCK_INVALID) {
+        const char* req = "GET /raw HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+        expect("裸 TCP 请求发送", nl_sock_send(fd, req, (int)strlen(req), 0) > 0);
+        char buf[4096];
+        int n = 0;
+        buf[0] = '\0';
+        while (n < (int)sizeof(buf) - 1) {
+            int r = nl_sock_recv(fd, buf + n, (int)sizeof(buf) - 1 - n, 0);
+            if (r <= 0) break;
+            n += r;
+            buf[n] = '\0';
+        }
+        expect("包装头 200 OK", n > 0 && strstr(buf, "HTTP/1.1 200 OK") != NULL);
+        expect("包装头后原始响应字节", n > 0 && strstr(buf, "\r\n\r\nRAW-OK") != NULL);
+        nl_sock_close(fd);
+    }
+    engine_stop(s);
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
@@ -2066,9 +2148,10 @@ int main(int argc, char** argv) {
     case_proxy();
     case_connect();
     case_ws_upgrade();
-    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
-    expect("代理首包、CONNECT 200、隧道余量和 WS 101 均遇到短写并恢复",
-           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 15);
+    case_tcp_raw();
+    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8, tcpwrap=16)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
+    expect("代理首包、CONNECT 200、隧道余量、WS 101 与裸 TCP 包装头均遇到短写并恢复",
+           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 31);
     expect("补发全程保持非阻塞", !__atomic_load_n(&blocking,__ATOMIC_RELAXED));
     return g_fail != 0;
 #endif
@@ -2101,6 +2184,7 @@ int main(int argc, char** argv) {
     case_trace();                /* 第205轮 TRACE 回显 */
     case_connect();              /* 第205轮 CONNECT 真隧道 + 目标白名单 */
     case_ws_upgrade();           /* 第206轮 WS 同端口升级（HTTP/WS 混合） */
+    case_tcp_raw();              /* 10e 裸 TCP 包装头异步输出 */
 #if defined(__linux__) || defined(__APPLE__)
     case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
     case_dns_async_proxy();                /* 第133轮：域名异步解析 */

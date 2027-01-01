@@ -13,7 +13,7 @@
 #include "netleaf_module.h"
 
 // Version macros
-#define NETLEAF_VERSION "3.1.2-01/01-10d"
+#define NETLEAF_VERSION "3.1.2-01/01-10e"
 #define NETLEAF_VERSION_MAJOR 3
 #define NETLEAF_VERSION_MINOR 1
 #define NETLEAF_VERSION_PATCH 2

@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10e（2027-01-01）
+
+### Linux Web 引擎：裸 TCP 代理包装头异步发送
+
+- Linux epoll 引擎的 `tcp://` 上游响应包装头不再临时切阻塞 socket 发送，改为 `PR_PHASE_TCP_REPLY` 异步输出：先暂停上游读关注，包装头立即发送或经 `EPOLLOUT` 续发，完成后恢复客户端/上游读关注并进入正常代理 pump；访问日志记录 200。
+- 同时限制 WS 101 与裸 TCP 包装头的等待关注为仅 `EPOLLOUT`，避免等待期间客户端 `EPOLLIN` 水平触发反复唤醒导致忙循环。
+- `ProxyFirstWriteTest` 注入覆盖裸 TCP 包装头首次 3 字节短写与一次 `EAGAIN`（掩码 31），断言响应完整且全程保持非阻塞；`WebEngineTest` 新增普通裸 TCP 代理包装头与原始响应体用例。glibc 42/42（134.01 秒），musl 42/42（133.92 秒）。
+
 ## v3.1.2-01/01-10d（2027-01-01）
 
 ### 共享开关原子化收尾：优化开关、Web 自动清理与 IPC listening

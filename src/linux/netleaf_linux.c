@@ -2874,6 +2874,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_CONNECT_REPLY 16
 #define PR_PHASE_CONNECT_TAIL  17
 #define PR_PHASE_WS_UPGRADE   18  // 101 异步发送中（发完后切 PR_PHASE_WS）
+#define PR_PHASE_TCP_REPLY    19  // 裸 TCP 路由 200 包装头异步发送中
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -5242,6 +5243,54 @@ static void pr_ws_begin(nl_web_engine_t* eng, int idx) {
     (void)pr_ws_on_read(eng, idx);
 }
 
+/* 裸 TCP 包装头续发一次；1=发完，0=EAGAIN，-1=错误。 */
+static int pr_tcp_reply_try(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    char* b = eng->pr_outbuf[idx];
+    while (eng->pr_out_off[idx] < eng->pr_out_len[idx]) {
+        ssize_t w = send(cfd, b + eng->pr_out_off[idx],
+                         (size_t)(eng->pr_out_len[idx] - eng->pr_out_off[idx]),
+                         MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -1;
+        }
+        if (w == 0) return -1;
+        eng->pr_out_off[idx] += (int)w;
+    }
+    return 1;
+}
+
+static void pr_tcp_hdr_done(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    int ufd = eng->pr_fd_upstream[idx];
+    eng->pr_state[idx] |= PR_ST_TCP_HDR;
+    eng->pr_state[idx] &= (uint8_t)~PR_ST_EPOUT;
+    eng->pr_phase[idx] = PR_PHASE_PROXY_CONN;
+    eng->pr_out_len[idx] = 0;
+    eng->pr_out_off[idx] = 0;
+    struct epoll_event ce;
+    memset(&ce, 0, sizeof(ce));
+    ce.events = EPOLLIN | EPOLLRDHUP;
+    ce.data.u64 = pr_ev_pack(idx, 0, cfd);
+    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ce);
+    if (ufd > 0) {
+        struct epoll_event ue;
+        memset(&ue, 0, sizeof(ue));
+        ue.events = EPOLLIN | EPOLLRDHUP;
+        ue.data.u64 = pr_ev_pack(idx, 1, ufd);
+        (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, ufd, &ue);
+    }
+}
+
+static void pr_ws_wait_write_only(nl_web_engine_t* eng, int idx) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLOUT;
+    ev.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
+    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_client[idx], &ev);
+}
+
 /* 第206轮/10c：WS 升级判定与 101 异步切换。
  * 返回 1 = 已接管（101 已发或已在 EPOLLOUT 续发，或发送失败已关连接），调用方必须 return；
  * 返回 0 = 非合法升级请求，继续按普通 HTTP 路由处理（回 404，与现状一致）。 */
@@ -5282,6 +5331,7 @@ static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
 
     int fr = pr_flush_local_out(eng, idx);
     if (fr > 0) pr_ws_begin(eng, idx);
+    else if (fr == 0) pr_ws_wait_write_only(eng, idx);
     else if (fr < 0) pr_conn_close(eng, idx);
     return 1;
 }
@@ -6689,9 +6739,25 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     pr_conn_close(eng, idx);
                     continue;
                 }
-                int fr = pr_flush_local_out(eng, idx);
-                if (fr < 0) { pr_conn_close(eng, idx); continue; }
-                if (fr > 0) pr_ws_begin(eng, idx);
+                if (events[i].events & EPOLLOUT) {
+                    int fr = pr_flush_local_out(eng, idx);
+                    if (fr < 0) { pr_conn_close(eng, idx); continue; }
+                    if (fr > 0) pr_ws_begin(eng, idx);
+                    else pr_ws_wait_write_only(eng, idx);
+                }
+                continue;
+            }
+            /* 10e：裸 TCP 路由 200 包装头异步续发阶段。 */
+            if (eng->pr_phase[idx] == PR_PHASE_TCP_REPLY) {
+                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+                    pr_conn_close(eng, idx);
+                    continue;
+                }
+                if (!is_up && (events[i].events & EPOLLOUT)) {
+                    int r = pr_tcp_reply_try(eng, idx);
+                    if (r < 0) pr_conn_close(eng, idx);
+                    else if (r > 0) pr_tcp_hdr_done(eng, idx);
+                }
                 continue;
             }
 
@@ -6964,11 +7030,42 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
             if (is_tcp_up && !(eng->pr_state[idx] & PR_ST_TCP_HDR)) {
                 static const char th[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
                 int cfd = eng->pr_fd_client[idx];
-                int fl = fcntl(cfd, F_GETFL, 0);   /* 临时阻塞发头，同上游首包手法 */
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-                (void)send(cfd, th, sizeof(th) - 1, MSG_NOSIGNAL);
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-                eng->pr_state[idx] |= PR_ST_TCP_HDR;
+                if (!eng->pr_outbuf[idx]) eng->pr_outbuf[idx] = (char*)malloc(8192);
+                if (!eng->pr_outbuf[idx]) {
+                    int ufd = eng->pr_fd_upstream[idx];
+                    if (ufd > 0) close(ufd);
+                    close(cfd);
+                    pr_free_slot(eng, idx);
+                    continue;
+                }
+                memcpy(eng->pr_outbuf[idx], th, sizeof(th) - 1);
+                eng->pr_out_len[idx] = (int)(sizeof(th) - 1);
+                eng->pr_out_off[idx] = 0;
+                eng->pr_phase[idx] = PR_PHASE_TCP_REPLY;
+                pr_acc_status(eng, idx, 200);
+                struct epoll_event uev;   /* 暂停上游读关注，等包装头发完再恢复 */
+                memset(&uev, 0, sizeof(uev));
+                uev.events = 0;
+                uev.data.u64 = pr_ev_pack(idx, 1, eng->pr_fd_upstream[idx]);
+                (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, eng->pr_fd_upstream[idx], &uev);
+                int r = pr_tcp_reply_try(eng, idx);
+                if (r < 0) {
+                    int ufd = eng->pr_fd_upstream[idx];
+                    if (ufd > 0) close(ufd);
+                    close(cfd);
+                    pr_free_slot(eng, idx);
+                    continue;
+                }
+                if (r == 0) {
+                    struct epoll_event cev;
+                    memset(&cev, 0, sizeof(cev));
+                    cev.events = EPOLLOUT;
+                    cev.data.u64 = pr_ev_pack(idx, 0, cfd);
+                    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &cev);
+                    eng->pr_state[idx] |= PR_ST_EPOUT;
+                    continue;
+                }
+                pr_tcp_hdr_done(eng, idx);
             }
             int rc = pr_pump_once(eng, idx, eng->pr_fd_upstream[idx], eng->pr_fd_client[idx], eng->pr_up_buf[idx], PR_PROXY_BUF_SZ, is_tcp_up ? 0 : 1);
             if (rc == 0 || rc < 0) {
