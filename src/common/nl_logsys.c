@@ -658,6 +658,14 @@ static long long nl__acc_now_ms(void) {
 #endif
 }
 
+/* 访问日志后台线程空闲退避：活跃突发仍按 5ms 安全超时，静默 50ms 后
+ * 拉长到 200ms；新入队仍通过条件变量立即唤醒，降低空闲唤醒频率。 */
+static unsigned long nl__acc_wait_ms(void) {
+    unsigned now = (unsigned)nl__acc_now_ms();
+    unsigned last = __atomic_load_n(&g_acc_last_sig_ms, __ATOMIC_RELAXED);
+    return ((unsigned)(now - last) >= 50u) ? 200u : 5u;
+}
+
 /* 退出 inflight 段；仅当最后一个写者退出且有 detach 等待时短暂取锁唤醒。 */
 static void nl__drop_inflight(void) {
     __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST);
@@ -754,7 +762,7 @@ static DWORD WINAPI nl__acc_thread_fn(LPVOID arg) {
         nl__acc_lock();
         int stop = __atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE);
         if (!stop && nl_ring_size(&g_acc_data) == 0)
-            SleepConditionVariableCS(&g_acc_cv, &g_acc_cs, 5);   /* 5ms 批量窗口 */
+            SleepConditionVariableCS(&g_acc_cv, &g_acc_cs, (DWORD)nl__acc_wait_ms());
         stop = __atomic_load_n(&g_acc_stop, __ATOMIC_ACQUIRE);
         nl__acc_unlock();
         nl__acc_drain();
@@ -771,7 +779,7 @@ static void* nl__acc_thread_fn(void* arg) {
             nl_ring_size(&g_acc_data) == 0) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 5 * 1000 * 1000;
+            ts.tv_nsec += (long)(nl__acc_wait_ms() * 1000UL * 1000UL);
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&g_acc_cv, &g_acc_cs, &ts);
         }
@@ -972,11 +980,15 @@ static void nl__acc_enqueue(char* buf, int n) {
         unsigned expected = last;
         if (__atomic_compare_exchange_n(&g_acc_last_sig_ms, &expected, now, 0,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            /* 与等待侧阻塞判断共用 g_acc_cs，避免唤醒发生在检查空队列与
+             * cond_wait 之间而丢失（空闲 200ms 超时下不能依赖短超时兜底）。 */
+            nl__acc_lock();
 #if defined(_WIN32)
             WakeAllConditionVariable(&g_acc_cv);
 #else
             pthread_cond_signal(&g_acc_cv);
 #endif
+            nl__acc_unlock();
         }
     }
 }

@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
 /*
  * test_log.c - 统一日志系统回归测试（第193轮）
  *
@@ -16,6 +19,7 @@
 #ifndef _WIN32
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
 #endif
 
 #include "netleaf.h"
@@ -329,6 +333,30 @@ int main(void) {
         }
         printf("  [INFO] rotation markers=%d expected=%d\n", total, 4 * 400);
         CHECK(total == 4 * 400, "all log lines survive concurrent rotation");
+    }
+
+    /* 访问日志异步线程：静默后新入队应立刻被唤醒，不等 200ms 空闲超时。 */
+    {
+        printf("\n-- access log idle wake --\n");
+        const char* ap = "test_log_acc_idle.log";
+        remove(ap);
+        nl_log_set_level(NL_LOG_INFO);
+        nl_log_set_callback(NULL, NULL);
+        CHECK(nl_log_set_file(ap, 0, 0) == NL_OK, "open access log sink");
+        nl_log_acc_line("acc-idle-warmup");
+        nl_log_flush();
+        usleep(60 * 1000);   /* 等待后台线程进入 200ms 空闲等待 */
+        nl_log_acc_line("acc-idle-wake-marker");
+        int seen = 0;
+        for (int k = 0; k < 75 && !seen; k++) {
+            usleep(2000);
+            char* c = read_file(ap);
+            if (c) { seen = strstr(c, "acc-idle-wake-marker") != NULL; free(c); }
+        }
+        CHECK(seen, "access log enqueue wakes idle background thread promptly");
+        nl_log_close_file();
+        remove(ap);
+        nl_log_set_level(NL_LOG_WARN);
     }
 
     /* 8. 两写者、四个日志线程：ERROR 不得丢失，回调配置必须成对。 */
