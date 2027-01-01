@@ -23,7 +23,7 @@ NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
 
     memcpy(ipc->endpoint, endpoint, strlen(endpoint) + 1);
     ipc->server_fd = -1;
-    ipc->listening = 0;
+    __atomic_store_n(&ipc->listening, 0, __ATOMIC_RELEASE);
 
     return ipc;
 }
@@ -39,7 +39,7 @@ NL_IPC_API void nl_ipc_destroy(nl_ipc_t* ipc) {
 
 NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
     if (!ipc) return -1;
-    if (ipc->listening) return 0;
+    if (__atomic_load_n(&ipc->listening, __ATOMIC_ACQUIRE)) return 0;
     signal(SIGPIPE, SIG_IGN);   /* 写已断开连接不触发 SIGPIPE */
     
     int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -73,7 +73,7 @@ NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
         ipc->server_fd = -1;
         return -1;
     }
-    ipc->listening = 1;
+    __atomic_store_n(&ipc->listening, 1, __ATOMIC_RELEASE);
     return 0;
 }
 

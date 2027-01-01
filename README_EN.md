@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Shared flag atomics**: optimization toggles, Web auto-cleanup and IPC listening now use atomic accesses consistently; misleading `volatile` qualifiers were removed from fields already accessed with atomic builtins.
 - **Linux WebSocket upgrade**: the 101 handshake now uses the non-blocking output state machine; partial writes and backpressure resume on writable events instead of temporarily switching the socket to blocking mode.
 - **MQTT save thread**: periodic persistence now waits on a condition variable or event instead of polling every 20ms while idle; lock-busy retry and synchronous fallback remain.
 - **Windows TLS relay client probe**: the client and upstream have independent read-probe contexts, so idle uploads no longer depend only on periodic scanning. The relay never reads the client socket concurrently while its probe is outstanding.

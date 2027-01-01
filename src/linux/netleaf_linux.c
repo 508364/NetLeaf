@@ -9175,11 +9175,10 @@ static void cleanup_all_web_servers(void) {
 }
 
 void nl_web_set_auto_cleanup(int enable) {
-    if (enable && !g_auto_cleanup_enabled) {
-        g_auto_cleanup_enabled = 1;
+    int prev = __atomic_exchange_n(&g_auto_cleanup_enabled, enable ? 1 : 0, __ATOMIC_ACQ_REL);
+    if (enable && !prev) {
         atexit(cleanup_all_web_servers);
     }
-    g_auto_cleanup_enabled = enable;
 }
 
 NL_API void nl_web_enable_auto_encoding(nl_web_server_t* server, int enable) {

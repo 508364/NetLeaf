@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2027-01-01）
 
+- **共享开关原子化**：优化开关、Web 自动清理开关与 IPC listening 标志统一原子读写，移除若干已使用原子操作字段上的 volatile。
 - **Linux WebSocket 升级**：WebSocket 101 握手改为非阻塞输出状态机，短写或背压时通过可写事件续发，不再临时切阻塞发送。
 - **MQTT 落盘线程**：周期落盘改由条件变量/事件唤醒，空闲时不再每 20ms 轮询；保留 trylock 失败退避与同步回退。
 - **Windows TLS 中继客户端探针**：客户端与上游各有独立读探针上下文，空闲上传不再依赖周期扫描；探针在途时不并发读同一 socket。

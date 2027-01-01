@@ -21,7 +21,7 @@
 #define ALIGN_SIZE 64
 #define CACHE_LINE_SIZE 64
 
-static volatile int optimization_enabled = 1;
+static int optimization_enabled = 1;
 
 struct nl_memory_block {
     struct nl_memory_block* next;
@@ -507,13 +507,13 @@ void nl_zero_copy_unmap(void* addr, size_t size) {
 }
 
 void nl_optimize_enable(void) {
-    optimization_enabled = 1;
+    __atomic_store_n(&optimization_enabled, 1, __ATOMIC_RELEASE);
 }
 
 void nl_optimize_disable(void) {
-    optimization_enabled = 0;
+    __atomic_store_n(&optimization_enabled, 0, __ATOMIC_RELEASE);
 }
 
 int nl_optimize_is_enabled(void) {
-    return optimization_enabled;
+    return __atomic_load_n(&optimization_enabled, __ATOMIC_ACQUIRE);
 }

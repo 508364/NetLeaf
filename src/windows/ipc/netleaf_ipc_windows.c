@@ -19,7 +19,7 @@ NL_IPC_API nl_ipc_t* nl_ipc_create(const char* endpoint) {
 
     memcpy(ipc->endpoint, endpoint, strlen(endpoint) + 1);
     ipc->pipe_handle = INVALID_HANDLE_VALUE;
-    ipc->listening = 0;
+    __atomic_store_n(&ipc->listening, 0, __ATOMIC_RELEASE);
 
     return ipc;
 }
@@ -272,12 +272,12 @@ static int ipc_server_accept(nl_ipc_t* ipc, void** conn, int timeout_ms) {
 
 NL_IPC_API int nl_ipc_listen(nl_ipc_t* ipc) {
     if (!ipc) return -1;
-    if (ipc->listening) return 0; // Already listening
+    if (__atomic_load_n(&ipc->listening, __ATOMIC_ACQUIRE)) return 0; // Already listening
 
     ipc->pipe_handle = create_pipe_instance(ipc->endpoint);
     if (ipc->pipe_handle == INVALID_HANDLE_VALUE) return -1;
 
-    ipc->listening = 1;
+    __atomic_store_n(&ipc->listening, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -293,13 +293,14 @@ NL_IPC_API int nl_ipc_connect_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms
 
 NL_IPC_API int nl_ipc_accept(nl_ipc_t* ipc, void** conn) {
     if (!ipc || !conn) return -1;
-    if (!ipc->listening) return nl_ipc_connect(ipc, conn);
+    if (!__atomic_load_n(&ipc->listening, __ATOMIC_ACQUIRE)) return nl_ipc_connect(ipc, conn);
     return ipc_server_accept(ipc, conn, -1);
 }
 
 NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
     if (!ipc || !conn) return -1;
-    if (!ipc->listening) return nl_ipc_connect_timeout(ipc, conn, timeout_ms);
+    if (!__atomic_load_n(&ipc->listening, __ATOMIC_ACQUIRE))
+        return nl_ipc_connect_timeout(ipc, conn, timeout_ms);
     return ipc_server_accept(ipc, conn, timeout_ms);
 }
 

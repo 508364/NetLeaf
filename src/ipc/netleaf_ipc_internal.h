@@ -24,7 +24,7 @@ struct nl_ipc {
     int server_fd;
     char endpoint[512];        // macOS: TCP "host:port"，无已验证硬上限
 #endif
-    volatile int listening;
+    int listening;
 };
 
 // IPC connection structure

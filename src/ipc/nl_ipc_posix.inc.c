@@ -20,7 +20,8 @@ static int ipc_wait_again(int fd, int want, long long deadline) {
 
 NL_IPC_API int nl_ipc_accept_timeout(nl_ipc_t* ipc, void** conn, int timeout_ms) {
     if (!ipc || !conn) return -1;
-    if (!ipc->listening) return nl_ipc_connect_timeout(ipc, conn, timeout_ms);
+    if (!__atomic_load_n(&ipc->listening, __ATOMIC_ACQUIRE))
+        return nl_ipc_connect_timeout(ipc, conn, timeout_ms);
     if (ipc->server_fd < 0) return -1;
     long long deadline = timeout_ms > 0 ? nl_ipc_now_ms() + timeout_ms : timeout_ms;
     int fd;

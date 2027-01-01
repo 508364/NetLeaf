@@ -39,9 +39,9 @@ struct nl_reactor {
     size_t bucket_count;
     size_t watch_count;
     nl_mpmc_ring_t posts;
-    volatile int stopped;
+    int stopped;
     int wake_pending; /* 同一批投递只需一次后端唤醒 */
-    volatile uint64_t next_timer_id;
+    uint64_t next_timer_id;
     nl_reactor_timer_t* timers;
     uint64_t active_timer;
     int cancel_active_timer;

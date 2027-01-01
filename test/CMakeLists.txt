@@ -69,6 +69,18 @@ target_include_directories(test_module_init_atomic PRIVATE
 add_test(NAME ModuleInitAtomicTest COMMAND test_module_init_atomic)
 set_tests_properties(ModuleInitAtomicTest PROPERTIES TIMEOUT 20)
 
+add_executable(test_global_flags_atomic test_global_flags_atomic.c)
+target_link_libraries(test_global_flags_atomic PRIVATE netleaf_core)
+if(WIN32)
+    target_link_libraries(test_global_flags_atomic PRIVATE ${NL_TEST_SYS_LIBS})
+else()
+    target_link_libraries(test_global_flags_atomic PRIVATE Threads::Threads)
+endif()
+target_include_directories(test_global_flags_atomic PRIVATE
+    ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME GlobalFlagsAtomicTest COMMAND test_global_flags_atomic)
+set_tests_properties(GlobalFlagsAtomicTest PROPERTIES TIMEOUT 20)
+
 # ----------------------------------------------------------------
 # 2. test_full — 全功能特性测试
 # ----------------------------------------------------------------

@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10d（2027-01-01）
+
+### 共享开关原子化收尾：优化开关、Web 自动清理与 IPC listening
+
+- `nl_optimize_enable/disable/is_enabled` 的 POSIX 实现从 `volatile` 普通读写改为 `__atomic_store_n`/`__atomic_load_n`；Windows 实现统一使用原子访问替代 `InterlockedExchange` + 普通 volatile 读。
+- Linux/macOS `nl_web_set_auto_cleanup` 与 Windows 一致改为原子交换注册 `atexit`，避免并发启用时重复注册。
+- IPC `listening` 标志（内部结构、POSIX 公共 accept_timeout、Linux/macOS/Windows 平台创建/监听/连接路径）统一原子读写；移除 `nl_mpmc_ring.closed`、reactor `stopped`/`next_timer_id` 的误导性 `volatile`（这些字段已通过原子内建函数访问）。
+- 新增 `GlobalFlagsAtomicTest`（8 线程并发切换优化与自动清理开关）并运行双树全量回归：glibc 42/42（132.39 秒），musl 42/42（133.47 秒）；MinGW 目标文件与 clang macOS 条件语法检查通过；未做原生平台运行验证。
+
 ## v3.1.2-01/01-10c（2027-01-01）
 
 ### Linux Web 引擎：WebSocket 101 握手异步发送

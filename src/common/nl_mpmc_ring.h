@@ -35,7 +35,7 @@ typedef struct nl_mpmc_ring {
     size_t mask;
     volatile size_t head;   /* 消费位置 */
     volatile size_t tail;   /* 生产位置 */
-    volatile int closed;
+    int closed;
 } nl_mpmc_ring_t;
 
 /* capacity <= 0 时取默认 4096；最大 2^30（防止容量算术溢出）。 */
