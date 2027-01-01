@@ -306,6 +306,38 @@ int main(void) {
         host_close(&h);
     }
 
+    /* c2: 宿主已挂 WAIT_ITEM 时，新请求入池应立即唤醒池事件线程。 */
+    {
+        host_t h;
+        expect("c2: 宿主连接", host_open(&h, ep) == 0);
+        long long total = 0;
+        int ok = 1;
+        for (int i = 0; i < 8; i++) {
+            char cmd[64], line[640] = {0};
+            snprintf(cmd, sizeof(cmd), "FETCH ev.a 3000\n");
+            if (host_send(&h, cmd) != 0) { ok = 0; break; }
+            msleep(30);   /* 让宿主进入 WAIT_ITEM */
+            int c = http_client(port);
+            if (c < 0 || http_get(c, "/wake-item") != 0) { ok = 0; if (c >= 0) close(c); break; }
+            long long t0 = now_ms();
+            if (host_line(&h, line, sizeof(line), 3000) != 0 || strncmp(line, "ITEM ", 5) != 0) {
+                ok = 0; close(c); break;
+            }
+            total += now_ms() - t0;
+            unsigned long long id = 0; size_t len = 0;
+            sscanf(line, "ITEM %llu %zu", &id, &len);
+            char data[8192], buf[1024];
+            if (len >= sizeof(data) || host_exact(&h, data, len, 3000) != 0 ||
+                host_resp(&h, id, resp200, strlen(resp200)) != 0) { ok = 0; close(c); break; }
+            int n = read_all(c, buf, sizeof(buf));
+            if (n <= 0 || !strstr(buf, "EV-OK")) ok = 0;
+            close(c);
+        }
+        printf("  [INFO] c2: 8 次入池唤醒取 ITEM 总耗时 %lld ms\n", total);
+        expect("c2: 新请求入池即时唤醒池线程 (<200ms/8次)", ok && total < 200);
+        host_close(&h);
+    }
+
     /* d. DROP → 客户端 503 */
     {
         host_t h;

@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **LinkAgg pool wakeups**: queued requests wake a waiting host FETCH immediately instead of waiting for the 100ms tick.
 - **LinkAgg event frontend wakeups**: host responses post a wakeup to the frontend event loop instead of waiting for the 100ms tick, preserving timeout and thread-mode fallback semantics.
 - **Logging waits and rotation**: log sink rotation and callback configuration no longer spin; messages arriving during rotation wait for the new file instead of being dropped.
 - **MQTT module initialization**: concurrent client and server initialization waits on a native lock and publishes availability only after registration succeeds. The two modules use distinct types so both register correctly.

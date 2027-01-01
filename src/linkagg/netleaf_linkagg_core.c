@@ -579,6 +579,27 @@ static void nl_lagg_request_unref(nl_lagg_request_t* req) {
 // ------------------------------------------------------------------
 // 数据池：入池 / 拉取
 // ------------------------------------------------------------------
+#ifndef _WIN32
+static void nl_lagg_pe_tick(nl_reactor_t* r, void* ud);
+
+/* 新请求入池后立即唤醒等待 ITEM 的池事件 owner；stop/回退由同一把锁
+ * 与 running 关闭发布，已入队任务随 pool_reactor 销毁回收。 */
+static void nl_lagg_pe_wake(nl_lagg_server_t* s) {
+    if (!s || !__atomic_load_n(&s->pool_event_mode, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&s->running, __ATOMIC_RELAXED))
+        return;
+    NL_LAGG_MUTEX_LOCK(&s->mutex);
+    if (__atomic_load_n(&s->pool_event_mode, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&s->running, __ATOMIC_RELAXED) && s->pool_reactor &&
+        !__atomic_load_n(&s->pool_wake_pending, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s->pool_wake_pending, 1, __ATOMIC_RELEASE);
+        if (nl_reactor_post(s->pool_reactor, nl_lagg_pe_tick, s) != NL_REACTOR_OK)
+            __atomic_store_n(&s->pool_wake_pending, 0, __ATOMIC_RELEASE);
+    }
+    NL_LAGG_MUTEX_UNLOCK(&s->mutex);
+}
+#endif
+
 static void nl_lagg_pool_push(nl_lagg_server_t* server, nl_lagg_backend_t* backend,
                               nl_lagg_request_t* req) {
     NL_LAGG_MUTEX_LOCK(&server->mutex);
@@ -591,6 +612,9 @@ static void nl_lagg_pool_push(nl_lagg_server_t* server, nl_lagg_backend_t* backe
     // 队列引用在入池前已由调用方计入（req->refs = 客户端 + 队列）
     NL_LAGG_COND_SIGNAL(&server->pool_cond);
     NL_LAGG_MUTEX_UNLOCK(&server->mutex);
+#ifndef _WIN32
+    nl_lagg_pe_wake(server);
+#endif
 }
 
 static int nl_lagg_backend_matches(const nl_lagg_server_t* server,
@@ -2122,6 +2146,7 @@ static void nl_lagg_pe_on_accept(nl_reactor_t* r, nl_reactor_fd_t fd, void* ud, 
 static void nl_lagg_pe_tick(nl_reactor_t* r, void* ud) {
     (void)r;
     nl_lagg_server_t* s = (nl_lagg_server_t*)ud;
+    __atomic_store_n(&s->pool_wake_pending, 0, __ATOMIC_RELEASE);
     long long now = nl_lagg_now_ms();
     int running = __atomic_load_n(&s->running, __ATOMIC_RELAXED);
     nl_lagg_pool_ev_t* c = s->pool_evs;
@@ -2149,12 +2174,17 @@ NL_LAGG_THREAD_FN(nl_lagg_pool_event_entry) {
     nl_ipc_t* ipc = s->pool_ipc;
     if (!nl_lagg_reactor_start(s, &s->pool_reactor, "pool", 64, ipc->server_fd,
                                nl_lagg_pe_on_accept, nl_lagg_pe_tick)) {
+        __atomic_store_n(&s->pool_event_mode, 0, __ATOMIC_RELEASE);
         nl_lagg_pool_accept_thread(s);
         NL_LAGG_THREAD_RET;
     }
     int fallback = nl_lagg_event_loop(s, s->pool_reactor, "pool");
     while (s->pool_evs) nl_lagg_pe_close(s->pool_evs);
-    if (fallback) nl_lagg_pool_accept_thread(s);
+    if (fallback) {
+        __atomic_store_n(&s->pool_event_mode, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->pool_wake_pending, 0, __ATOMIC_RELEASE);
+        nl_lagg_pool_accept_thread(s);
+    }
     NL_LAGG_THREAD_RET;
 }
 #endif /* !_WIN32 */
@@ -2233,18 +2263,20 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
             server->pool_ipc = ipc;
 #ifndef _WIN32
             /* 6k：与前端同一开关联动（POSIX）；Windows 命名管道保持线程 */
-            server->pool_event_mode = nl_lagg_fe_event_enabled();
+            int pool_ev = nl_lagg_fe_event_enabled();
+            __atomic_store_n(&server->pool_event_mode, pool_ev, __ATOMIC_RELEASE);
+            __atomic_store_n(&server->pool_wake_pending, 0, __ATOMIC_RELEASE);
             server->pool_thread = nl_lagg_thread_start(
-                server->pool_event_mode ? nl_lagg_pool_event_entry
-                                        : nl_lagg_pool_accept_thread, server);
+                pool_ev ? nl_lagg_pool_event_entry : nl_lagg_pool_accept_thread, server);
 #else
-            server->pool_event_mode = 0;
+            __atomic_store_n(&server->pool_event_mode, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&server->pool_wake_pending, 0, __ATOMIC_RELEASE);
             server->pool_thread = nl_lagg_thread_start(nl_lagg_pool_accept_thread, server);
 #endif
             if (server->pool_thread == NL_LAGG_THREAD_INVALID) {
                 nl_ipc_destroy(ipc);
                 server->pool_ipc = NULL;
-                server->pool_event_mode = 0;
+                __atomic_store_n(&server->pool_event_mode, 0, __ATOMIC_RELEASE);
             } else {
                 server->pool_thread_valid = 1;
             }
@@ -2370,6 +2402,9 @@ NL_LINKAGG_API int nl_lagg_add_ipc_backend(nl_lagg_server_t* server, const char*
     server->backend_count++;
     NL_LAGG_COND_BROADCAST(&server->pool_cond);
     NL_LAGG_MUTEX_UNLOCK(&server->mutex);
+#ifndef _WIN32
+    nl_lagg_pe_wake(server);
+#endif
     return NL_LINKAGG_OK;
 }
 

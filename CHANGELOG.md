@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-9j（2027-01-01）
+
+### LinkAgg 池事件：新请求入池即时唤醒等待的宿主
+
+- 请求入池（`nl_lagg_pool_push`）以及新增 IPC 后端后，通过 `nl_reactor_post` 投递 `nl_lagg_pe_tick` 唤醒池事件 owner，挂在 `PE_WAIT_ITEM` 的宿主 FETCH 立即取到 ITEM，不再等待 100ms 周期 tick；周期 tick 与 FETCH 超时兜底保留。
+- 池唤醒沿用 `pool_wake_pending` 原子去重，入口受 `server->mutex` 与 `running` 保护；池事件线程 reactor 创建失败或等待硬错误回退线程模式时清除 `pool_event_mode` 并重置去重标记，stop 后不再投递。
+- `LinkAggPoolEventTest` 新增 c2：8 次请求到达后宿主取到 ITEM 的总耗时从旧实现的 547ms 降到 6ms（阈值 <200ms）。glibc 40/40（133.82 秒），musl 40/40（134.62 秒）；MinGW 与 clang macOS 条件语法检查通过。
+
 ## v3.1.2-01/01-9i（2027-01-01）
 
 ### LinkAgg 前端：宿主响应即时唤醒事件循环

@@ -155,6 +155,7 @@ struct nl_lagg_server {
     // 命名管道无 reactor fd 语义，保持线程模式）。pool 线程即 reactor owner。
     struct nl_reactor* pool_reactor;    // 池 reactor（NULL=线程模式）
     int pool_event_mode;                // 1=事件模式
+    int pool_wake_pending;              // 原子：已入队池事件唤醒任务
     struct nl_lagg_pool_ev* pool_evs;   // owner 线程私有宿主连接表（无锁）
     int pool_ev_count;                  // 事件模式宿主连接数（owner 线程写）
 };
