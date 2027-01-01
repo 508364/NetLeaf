@@ -3204,6 +3204,8 @@ static int pr_tls_start_tunnel_linux(nl_web_engine_t* eng, int idx, int cfd, int
 
 /* 事件编码函数在后面定义，握手辅助函数需要引用（前置声明） */
 static uint64_t pr_ev_pack(int idx, int is_up, int fd);
+static void pr_error_close_async(nl_web_engine_t* eng, int idx, int status,
+                                 const char* msg);
 
 /* ------------------------------------------------------------
  * 第234轮：HTTPS 上游 TLS 握手事件化
@@ -3225,7 +3227,10 @@ static void pr_tls_hs_fail_linux(nl_web_engine_t* eng, int idx, int send_502) {
     if (ufd > 0) { epoll_ctl(eng->epfd, EPOLL_CTL_DEL, ufd, NULL); close(ufd); }
     eng->pr_fd_upstream[idx] = 0;
     if (cfd >= 0) {
-        if (send_502) send_http_error(cfd, 502, "Bad Gateway");
+        if (send_502) {
+            pr_error_close_async(eng, idx, 502, "Bad Gateway");
+            return;
+        }
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
         close(cfd);
         eng->pr_fd_client[idx] = -1;
@@ -4780,7 +4785,8 @@ static void pr_error_close_async(nl_web_engine_t* eng, int idx, int status,
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLOUT;   /* 错误响应等待期只关注写，防 EPOLLIN 水平触发忙循环 */
     ev.data.u64 = pr_ev_pack(idx, 0, cfd);
-    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev);
+    if (epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev) < 0)
+        (void)epoll_ctl(eng->epfd, EPOLL_CTL_ADD, cfd, &ev);
 }
 
 // P3 统一流式 body 推进：按 pr_body_kind 拉取下一块到 outbuf，再 pr_flush_local_out。
@@ -5503,7 +5509,10 @@ static void pr_proxy_fail(nl_web_engine_t* eng, int idx, int send_err) {
     eng->pr_fd_upstream[idx] = 0;
     if (ufd > 0) close(ufd);
     if (cfd >= 0) {
-        if (send_err) send_http_error(cfd, 502, "Bad Gateway");
+        if (send_err) {
+            pr_error_close_async(eng, idx, 502, "Bad Gateway");
+            return;
+        }
         epoll_ctl(eng->epfd, EPOLL_CTL_DEL, cfd, NULL);
         eng->pr_fd_client[idx] = -1;
         close(cfd);

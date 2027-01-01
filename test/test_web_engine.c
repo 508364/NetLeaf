@@ -303,6 +303,25 @@ static void case_parse_error(void) {
     expect("错误响应正文完整", n > 0 && strstr(buf, "Bad Request") != NULL);
     engine_stop(s);
 }
+static void case_proxy_502(void) {
+    printf("\n[用例] u. 反代失败 502 异步输出\n");
+    int dead = g_port++;   /* 未监听端口：回环 connect 被拒 */
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) { expect("start proxy 502 server", 0); return; }
+    char target[64];
+    snprintf(target, sizeof(target), "http://127.0.0.1:%d", dead);
+    nl_web_add_proxy(s, "/dead", target);
+    nl_sleep_ms(50);
+    char buf[2048];
+    int n = http_exchange(port,
+        "GET /dead HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    expect("收到响应", n > 0);
+    expect("反代失败返回 502", n > 0 && http_status(buf) == 502);
+    expect("502 响应正文完整", n > 0 && strstr(buf, "Bad Gateway") != NULL);
+    engine_stop(s);
+}
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -1404,6 +1423,7 @@ ssize_t send(int fd, const void* data, size_t n, int flags) {
         else if (n == 38 && !memcmp(data, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", 38)) kind=16;
         else if (n >= 16 && !memcmp(data, "HTTP/1.1 404 Not", 16)) kind=32;
         else if (n >= 23 && !memcmp(data, "HTTP/1.1 400 Bad Request", 23)) kind=64;
+        else if (n >= 23 && !memcmp(data, "HTTP/1.1 502 Bad Gateway", 23)) kind=128;
         else if (n == 9 && !memcmp(data,"tail-data",9)) {
             struct sockaddr_in peer;
             socklen_t size=sizeof(peer);
@@ -2193,9 +2213,10 @@ int main(int argc, char** argv) {
     case_tcp_raw();
     case_local_error();
     case_parse_error();
-    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8, tcpwrap=16, localerr=32, parseerr=64)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
-    expect("代理首包、CONNECT 200、隧道余量、WS 101、裸 TCP 包装头、本地与解析错误响应均遇到短写并恢复",
-           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 127);
+    case_proxy_502();
+    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8, tcpwrap=16, localerr=32, parseerr=64, proxy502=128)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
+    expect("代理首包、CONNECT 200、隧道余量、WS 101、裸 TCP 包装头、本地/解析错误与反代 502 均遇到短写并恢复",
+           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 255);
     expect("补发全程保持非阻塞", !__atomic_load_n(&blocking,__ATOMIC_RELAXED));
     return g_fail != 0;
 #endif

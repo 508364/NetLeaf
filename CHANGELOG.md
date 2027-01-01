@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-11b（2027-01-01）
+
+### Linux Web 反代/TLS 握手失败 502 异步输出
+
+- 事件线程中的 `pr_proxy_fail`（发送 502 路径）与 `pr_tls_hs_fail_linux`（握手失败发送 502）改用 `pr_error_close_async`，与其他解析错误共享异步入队、仅等待 `EPOLLOUT`、发完优雅关闭的路径。
+- `pr_error_close_async` 等待写事件时若客户端 fd 已从 epoll 摘除（TLS 非阻塞握手阶段），先 `MOD` 失败后回退 `ADD`，避免 502 响应无人续发。
+- `ProxyFirstWriteTest` 新增反代失败 502 故障注入（kind=128，总掩码 255）与拒绝连接路由用例。glibc 42/42（135.10 秒），musl 42/42（136.09 秒）。
+
 ## v3.1.2-01/01-11a（2027-01-01）
 
 ### Linux Web 解析错误响应异步输出与优雅关闭
