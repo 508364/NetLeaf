@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **macOS WebSocket upgrade**: the 101 response is sent non-blockingly, resumes through a kqueue write event under backpressure, and does not parse the next HTTP request until the upgrade completes.
 - **HTTP client TLS handshake**: the handshake stays non-blocking and advances on read/write readiness within one total deadline, configurable via `NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS`.
 - **Access log idle waiting**: the access-log worker uses a longer idle timeout after quiet periods while new entries still wake it reliably, reducing idle wakeups from about 200/s to about 5/s.
 - **Linux raw TCP proxy header**: the wrapper response header for `tcp://` upstreams now uses the non-blocking output state machine and resumes on writable events instead of switching the socket to blocking mode.

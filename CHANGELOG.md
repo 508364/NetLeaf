@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10h（2027-01-01）
+
+### macOS Web 引擎：WebSocket 101 握手改为异步发送
+
+- macOS kqueue 引擎的 WS 升级不再临时切阻塞 socket：101 先非阻塞直发，遇到 `EAGAIN` 时把剩余字节放入 `pr_up_buf`、登记仅 `EVFILT_WRITE`（暂停 `EVFILT_READ` 防忙循环）并进入新阶段 `PRM_PHASE_WS_UPGRADE`；发送完成后删除写关注、恢复读关注并切换 `PR_ST_WS` 处理同包残留帧。
+- 升级等待阶段跳过 HTTP 空闲扫描，写错误/事件错误统一关闭回收；本次未新增 macOS 原生运行测试。
+- Linux glibc 42/42（135.16 秒），musl 42/42（136.21 秒）；clang macOS 桩头条件语法检查通过；macOS 原生运行仍待验证。
+
 ## v3.1.2-01/01-10g（2027-01-01）
 
 ### HTTP 客户端：TLS 握手保持非阻塞并按总时限推进

@@ -2220,6 +2220,7 @@ static nl_web_route_t* nl_route_hash_lookup_simple(nl_web_server_t* server, cons
 #define PRM_PHASE_PROXY_SEND         7
 #define PRM_PHASE_CONNECT_REPLY      8
 #define PRM_PHASE_CONNECT_TAIL       9
+#define PRM_PHASE_WS_UPGRADE        10  // 101 异步发送中（发完后切 PR_ST_WS）
 #define PR_CONNECT_TIMEOUT_MS        5000   /* 解析+建连共用超时预算 */
 
 /* TLS/H2 隧道所有权句柄的生命周期与迁移状态机已收敛到公共层
@@ -4538,8 +4539,26 @@ static int pr_ws_on_read(nl_web_macos_engine_t* eng, int idx) {
     }
 }
 
-/* 第206轮：WS 升级判定与 101 切换。
- * 返回 1 = 已接管（升级成功、或 101 发送失败已关连接），调用方必须 continue；
+/* 10h：101 发出后进入 WS 帧阶段（恢复读关注，处理同包残留帧）。 */
+static void pr_ws_enter_mac(nl_web_macos_engine_t* eng, int idx, int ridx) {
+    int cfd = eng->pr_fd_client[idx];
+    eng->pr_phase[idx] = PRM_PHASE_NORMAL;
+    eng->pr_state[idx]  = PR_ST_WS | PR_ST_ACTIVE;   /* 清 KA/DRAIN/DIR_W/UP_EOF */
+    eng->pr_route_idx[idx] = ridx;
+    eng->pr_up[idx].up_parse = PR_UP_TUNNEL;
+    eng->pr_remain[idx] = 0;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    g_pr_pre_route = NULL;
+    struct kevent dw, ra;
+    EV_SET(&dw, cfd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    kevent(eng->kqfd, &dw, 1, NULL, 0, NULL);
+    EV_SET(&ra, cfd, EVFILT_READ, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
+    kevent(eng->kqfd, &ra, 1, NULL, 0, NULL);
+    (void)pr_ws_on_read(eng, idx);
+}
+
+/* 第206轮/10h：WS 升级判定与 101 异步切换。
+ * 返回 1 = 已接管（101 已发/等待 EVFILT_WRITE 续发，或发送失败已关连接），调用方必须 continue；
  * 返回 0 = 非合法升级请求，继续按普通 HTTP 路由处理（回 404，与现状一致）。 */
 static int pr_ws_try_upgrade(nl_web_macos_engine_t* eng, int idx, char* hbuf,
                              char* hdr_end, char* line_end, int ridx) {
@@ -4552,26 +4571,21 @@ static int pr_ws_try_upgrade(nl_web_macos_engine_t* eng, int idx, char* hbuf,
     size_t rlen = 0;
     if (nl_ws_build_101_response(hbuf, resp, sizeof(resp), &rlen) != 0) return 0;
 
-    /* 同步发 101（临时切阻塞，与本地响应同策略；101 <= 512B），发完恢复 */
+    /* 101 不切阻塞：先非阻塞直发，EAGAIN 余量入 pr_up_buf + EVFILT_WRITE。 */
     int cfd = eng->pr_fd_client[idx];
-    int cfl = fcntl(cfd, F_GETFL, 0);
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
     size_t sent = 0;
+    int werr = 0;
     while (sent < rlen) {
         ssize_t w = send(cfd, resp + sent, rlen - sent, 0);
-        if (w <= 0) break;
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            werr = 1;
+            break;
+        }
+        if (w == 0) { werr = 1; break; }
         sent += (size_t)w;
     }
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);   /* 恢复非阻塞（帧阶段直发依赖） */
-    if (sent != rlen) { pr_mac_conn_close(eng, idx); return 1; }
-
-    /* 切 WS 阶段：脱离 HTTP 状态机（此后不走 pr_mac_conn_finish/DRAIN/KA 收口） */
-    eng->pr_state[idx]  = PR_ST_WS | PR_ST_ACTIVE;   /* 清 KA/DRAIN/DIR_W/UP_EOF */
-    eng->pr_route_idx[idx] = ridx;                   /* on_close 反查路由用 */
-    eng->pr_up[idx].up_parse = PR_UP_TUNNEL;         /* 写事件排空后不进 conn_finish */
-    eng->pr_remain[idx] = 0;
-    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
-    g_pr_pre_route = NULL;                           /* 预查缓存不再消费（升级不走 plan） */
+    if (werr) { pr_mac_conn_close(eng, idx); return 1; }
 
     /* 头后残留（与握手同包到达的帧前缀）移到缓冲头，立即按帧消费 */
     int hdr_total = (int)(hdr_end + 4 - hbuf);
@@ -4580,7 +4594,23 @@ static int pr_ws_try_upgrade(nl_web_macos_engine_t* eng, int idx, char* hbuf,
     if (residue > 0) memmove(hbuf, hbuf + hdr_total, (size_t)residue);
     eng->pr_hdr_len[idx] = residue;
 
-    (void)pr_ws_on_read(eng, idx);   /* 残留帧立即处理；不足则等下次可读事件 */
+    if (sent == rlen) {
+        pr_ws_enter_mac(eng, idx, ridx);
+        return 1;
+    }
+    if (!eng->pr_up_buf[idx]) eng->pr_up_buf[idx] = (char*)malloc(PR_PROXY_BUF_SZ);
+    if (!eng->pr_up_buf[idx]) { pr_mac_conn_close(eng, idx); return 1; }
+    memcpy(eng->pr_up_buf[idx], resp + sent, rlen - sent);
+    eng->pr_remain[idx] = (int)(rlen - sent);
+    eng->pr_route_idx[idx] = ridx;
+    eng->pr_phase[idx] = PRM_PHASE_WS_UPGRADE;
+    {   /* 等待 101 续发期间暂停读关注，只登记 EVFILT_WRITE 防水平触发忙循环 */
+        struct kevent dr, wa;
+        EV_SET(&dr, cfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        kevent(eng->kqfd, &dr, 1, NULL, 0, NULL);
+        EV_SET(&wa, cfd, EVFILT_WRITE, EV_ADD, 0, 0, (void*)PR_UDATA(idx, 0));
+        kevent(eng->kqfd, &wa, 1, NULL, 0, NULL);
+    }
     return 1;
 }
 
@@ -4831,7 +4861,8 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     if (eng->pr_state[si] & PR_ST_TLS) continue;   // 隧道自管超时
                     /* 第206轮：WS 帧阶段豁免 HTTP 慢速头空闲回收 —— 长连接语义
                      * 由应用层 PING/PONG 与 EOF 管理（半开连接随写错误回收）。 */
-                    if (eng->pr_state[si] & PR_ST_WS) continue;
+                    if ((eng->pr_state[si] & PR_ST_WS) ||
+                        eng->pr_phase[si] == PRM_PHASE_WS_UPGRADE) continue;
                     /* 6j：事件中继槽 —— 无进展 WANT 余量每轮扫描重试，
                      * 60s 无进展整体关闭（与 Linux 6i 同口径）。 */
                     if (eng->pr_phase[si] == PRM_PHASE_TLS_RELAY) {
@@ -4907,6 +4938,36 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                     (void)pr_tls_h2_step_mac(eng, idx);   /* 7c：h2 步进出 */
                 else
                     (void)pr_tls_relay_step_mac(eng, idx);
+                continue;
+            }
+            /* 10h：WS 101 异步续发阶段（仅等待 EVFILT_WRITE）。 */
+            if (eng->pr_phase[idx] == PRM_PHASE_WS_UPGRADE) {
+                if (events[i].flags & EV_ERROR) {
+                    pr_mac_conn_close(eng, idx);
+                    continue;
+                }
+                if (!is_up && events[i].filter == EVFILT_WRITE) {
+                    int* remain = eng->pr_remain;
+                    int werr = 0;
+                    while (remain[idx] > 0) {
+                        ssize_t w = send(cfd, eng->pr_up_buf[idx],
+                                         (size_t)remain[idx], 0);
+                        if (w < 0) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            werr = 1;
+                            break;
+                        }
+                        if (w == 0) break;
+                        if (w < remain[idx])
+                            memmove(eng->pr_up_buf[idx],
+                                    eng->pr_up_buf[idx] + w,
+                                    (size_t)(remain[idx] - w));
+                        remain[idx] -= (int)w;
+                    }
+                    if (werr) { pr_mac_conn_close(eng, idx); continue; }
+                    if (remain[idx] == 0)
+                        pr_ws_enter_mac(eng, idx, eng->pr_route_idx[idx]);
+                }
                 continue;
             }
 
