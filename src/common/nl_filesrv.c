@@ -577,14 +577,9 @@ void nl_filesrv_close_graceful(intptr_t fd) {
 #endif
 }
 
-int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
-    g_acc_status = status_code;   /* 错误状态桥（引擎同栈关槽，flush 取走） */
-    /* 异常请求统一警报（一处覆盖三平台 × nl_server/引擎全部错误响应路径）：
-     * 状态码 + 原因 + 对端地址，正常响应不打（访问日志另行 INFO）。 */
-    char peer[64];
-    nl_log(NL_LOG_WARN, "HTTP %d %s <- %s",
-           status_code, message ? message : "?", nl_filesrv_peer_str(fd, peer, sizeof(peer)));
-
+int nl_filesrv_format_error(int status_code, const char* message,
+                            char* out, size_t cap) {
+    if (!out) return 0;
     char body[1024];
     int body_len = snprintf(body, sizeof(body),
                             "<html><body><h1>%d %s</h1></body></html>",
@@ -604,8 +599,25 @@ int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
                               "\r\n",
                               status_code, message, body_len);
     if (header_len < 0 || (size_t)header_len >= sizeof(header)) return 0;
+    size_t total = (size_t)header_len + (size_t)body_len;
+    if (total > cap) return 0;
+    memcpy(out, header, (size_t)header_len);
+    memcpy(out + header_len, body, (size_t)body_len);
+    return (int)total;
+}
 
-    return nlfs_write_full(fd, header, (size_t)header_len, body, (size_t)body_len);
+int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message) {
+    g_acc_status = status_code;   /* 错误状态桥（引擎同栈关槽，flush 取走） */
+    /* 异常请求统一警报（一处覆盖三平台 × nl_server/引擎全部错误响应路径）：
+     * 状态码 + 原因 + 对端地址，正常响应不打（访问日志另行 INFO）。 */
+    char peer[64];
+    nl_log(NL_LOG_WARN, "HTTP %d %s <- %s",
+           status_code, message ? message : "?", nl_filesrv_peer_str(fd, peer, sizeof(peer)));
+
+    char response[5120];
+    int n = nl_filesrv_format_error(status_code, message, response, sizeof(response));
+    if (n <= 0) return 0;
+    return nlfs_write_full(fd, response, (size_t)n, NULL, 0);
 }
 
 int nl_filesrv_send_teapot(intptr_t fd) {

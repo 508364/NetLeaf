@@ -2875,6 +2875,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_CONNECT_TAIL  17
 #define PR_PHASE_WS_UPGRADE   18  // 101 异步发送中（发完后切 PR_PHASE_WS）
 #define PR_PHASE_TCP_REPLY    19  // 裸 TCP 路由 200 包装头异步发送中
+#define PR_PHASE_ERROR_OUT    20  // 解析错误响应异步发送，发完优雅关闭
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -4733,6 +4734,55 @@ static int pr_conn_finish(nl_web_engine_t* eng, int idx) {
     return 0;
 }
 
+/* 错误响应异步输出后优雅关闭：写缓冲背压时不截断、不阻塞事件线程。
+ * 无论排队成功与否均接管连接收口，调用方直接 return 0。 */
+static void pr_error_close_async(nl_web_engine_t* eng, int idx, int status,
+                                 const char* msg) {
+    int cfd = eng->pr_fd_client[idx];
+    if (!eng->pr_outbuf[idx]) eng->pr_outbuf[idx] = (char*)malloc(8192);
+    int len = eng->pr_outbuf[idx]
+        ? nl_filesrv_format_error(status, msg, eng->pr_outbuf[idx], 8192) : 0;
+    if (len <= 0) {
+        send_http_error(cfd, status, msg);
+        if (eng->pr_fd_upstream[idx] > 0) {
+            close(eng->pr_fd_upstream[idx]);
+            eng->pr_fd_upstream[idx] = 0;
+        }
+        nl_filesrv_close_graceful(cfd);
+        pr_free_slot(eng, idx);
+        return;
+    }
+    char peer[64];
+    nl_log(NL_LOG_WARN, "HTTP %d %s <- %s", status, msg ? msg : "?",
+           nl_filesrv_peer_str(cfd, peer, sizeof(peer)));
+    if (eng->pr_fd_upstream[idx] > 0) {
+        close(eng->pr_fd_upstream[idx]);
+        eng->pr_fd_upstream[idx] = 0;
+    }
+    eng->pr_out_len[idx] = len;
+    eng->pr_out_off[idx] = 0;
+    eng->pr_role[idx] = PR_ROLE_LOCAL;
+    eng->pr_phase[idx] = PR_PHASE_ERROR_OUT;
+    eng->pr_use_chunked[idx] = 0;
+    eng->pr_body_remain[idx] = 0;
+    eng->pr_body_kind[idx] = PR_BODY_NONE;
+    eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    pr_acc_status(eng, idx, status);
+    int fr = pr_flush_local_out(eng, idx);
+    if (fr < 0) { pr_conn_close(eng, idx); return; }
+    if (fr > 0) {
+        nl_filesrv_close_graceful(cfd);
+        pr_free_slot(eng, idx);
+        return;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLOUT;   /* 错误响应等待期只关注写，防 EPOLLIN 水平触发忙循环 */
+    ev.data.u64 = pr_ev_pack(idx, 0, cfd);
+    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev);
+}
+
 // P3 统一流式 body 推进：按 pr_body_kind 拉取下一块到 outbuf，再 pr_flush_local_out。
 // 在 PR_PHASE_SERVE_FILE 阶段由事件循环调用（outbuf 排空后自动推进）。
 // P4: chunked 模式（pr_use_chunked[idx]）下，每块前加 "%x\r\n" 前缀，body 排空后发 "0\r\n\r\n"。
@@ -5889,10 +5939,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             nl_log(NL_LOG_WARN,
                    "Linux: request line exceeded 8192 bytes without newline (slot %d, fd %d)",
                    idx, eng->pr_fd_client[idx]);
-            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
-            pr_free_slot(eng, idx);
+            pr_error_close_async(eng, idx, 400, "Bad Request");
             return 0;
         }
         // 解析 method / path / protocol（公共层统一实现；按长度解析，
@@ -5905,11 +5952,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             nl_log(NL_LOG_WARN,
                    "Linux: malformed request line (slot %d, fd %d, bytes=%d)",
                    idx, eng->pr_fd_client[idx], *hlen);
-            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-            if (eng->pr_fd_upstream[idx] > 0) close(eng->pr_fd_upstream[idx]);
-            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
-            pr_free_slot(eng, idx);
+            pr_error_close_async(eng, idx, 400, "Bad Request");
             return 0;
         }
         /* INFO 档访问日志：请求行解析成功即登记端点/方法（两档互斥与
@@ -5919,10 +5962,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
         int upload = nl_px_prepare_upload(hbuf, hlen);
         if (upload > 0) return 0;
         if (upload < 0) {
-            send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            nl_filesrv_close_graceful(eng->pr_fd_client[idx]);
-            pr_free_slot(eng, idx);
+            pr_error_close_async(eng, idx, 400, "Bad Request");
             return 0;
         }
 
@@ -5944,10 +5984,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                 pthread_rwlock_unlock(&s->mutex);
             }
             if (!allowed) {
-                send_http_error(eng->pr_fd_client[idx], 403, "Forbidden");
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 403 */
-                pr_free_slot(eng, idx);
+                pr_error_close_async(eng, idx, 403, "Forbidden");
                 return 0;
             }
             /* 请求头必须收齐（\r\n\r\n）：否则等更多字节，满 8KB 则 400
@@ -5957,10 +5994,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                 (size_t)(*hlen - ((int)(line_end - hbuf) + 1)));
             if (!che) {
                 if (*hlen < 8192) return 0;
-                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：防 RST 冲掉 400 */
-                pr_free_slot(eng, idx);
+                pr_error_close_async(eng, idx, 400, "Bad Request");
                 return 0;
             }
             /* b. 建连：非阻塞 connect（5 秒超时由每秒扫描判定），不走 route/up_pool。
@@ -5973,9 +6007,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                 nb = pr_nb_connect(thost, tport, &ufd);   /* 线程未就绪：回退同步 */
             }
             if (nb < 0) {
-                send_http_error(eng->pr_fd_client[idx], 502, "Bad Gateway");
-                close(eng->pr_fd_client[idx]);
-                pr_free_slot(eng, idx);
+                pr_error_close_async(eng, idx, 502, "Bad Gateway");
                 return 0;
             }
             if (nb == 1) {
@@ -6090,10 +6122,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
         eng->pr_route_idx[idx] = ridx;
         if (eng->pr_route_ptr) eng->pr_route_ptr[idx] = r;
         if (!r) {
-            send_http_error(eng->pr_fd_client[idx], 404, "Not Found");
-            epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-            close(eng->pr_fd_client[idx]);
-            pr_free_slot(eng, idx);
+            pr_error_close_async(eng, idx, 404, "Not Found");
             return 0;
         }
         /* 缺陷4：本请求路由已查到，缓存给 plan_build 内部 lookup 免二次拿
@@ -6121,10 +6150,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                 nl_log(NL_LOG_WARN,
                        "Linux: request header exceeded 8192 bytes without terminator (slot %d, fd %d)",
                        idx, eng->pr_fd_client[idx]);
-                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：超长头主路径，防 RST 冲掉 400 */
-                pr_free_slot(eng, idx);
+                pr_error_close_async(eng, idx, 400, "Bad Request");
                 return 0;
             }
             /* keep-alive / Content-Length 判定（公共层统一规则：HTTP/1.1
@@ -6141,10 +6167,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                  * 一律 400 拒绝并关闭。原实现仅关 keep-alive 后按 cl=0 继续：
                  * 非法值仍回 200，chunked 残体滞留缓冲被当成下一请求解析，
                  * 状态机等不齐余量而挂起。 */
-                send_http_error(eng->pr_fd_client[idx], 400, "Bad Request");
-                epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                nl_filesrv_close_graceful(eng->pr_fd_client[idx]);   /* 第109轮：body 残留防 RST 冲掉 400 */
-                pr_free_slot(eng, idx);
+                pr_error_close_async(eng, idx, 400, "Bad Request");
                 return 0;
             }
 
@@ -6196,10 +6219,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                     }
                 }
                 if (!trace_built) {
-                    send_http_error(eng->pr_fd_client[idx], 500, "Internal Server Error");
-                    epoll_ctl(eng->epfd, EPOLL_CTL_DEL, eng->pr_fd_client[idx], NULL);
-                    close(eng->pr_fd_client[idx]);
-                    pr_free_slot(eng, idx);
+                    pr_error_close_async(eng, idx, 500, "Internal Server Error");
                     return 0;
                 }
             }
@@ -6770,6 +6790,31 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     int r = pr_tcp_reply_try(eng, idx);
                     if (r < 0) pr_conn_close(eng, idx);
                     else if (r > 0) pr_tcp_hdr_done(eng, idx);
+                }
+                continue;
+            }
+            /* 10l：解析错误响应异步发送阶段；发完后优雅关闭并回收槽位。 */
+            if (eng->pr_phase[idx] == PR_PHASE_ERROR_OUT) {
+                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+                    pr_conn_close(eng, idx);
+                    continue;
+                }
+                if (!is_up && (events[i].events & EPOLLOUT)) {
+                    int fr = pr_flush_local_out(eng, idx);
+                    if (fr < 0) {
+                        pr_conn_close(eng, idx);
+                    } else if (fr > 0) {
+                        int cfd = eng->pr_fd_client[idx];
+                        nl_filesrv_close_graceful(cfd);
+                        pr_free_slot(eng, idx);
+                    } else {
+                        struct epoll_event ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.events = EPOLLOUT;
+                        ev.data.u64 = pr_ev_pack(idx, 0, eng->pr_fd_client[idx]);
+                        (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD,
+                                        eng->pr_fd_client[idx], &ev);
+                    }
                 }
                 continue;
             }

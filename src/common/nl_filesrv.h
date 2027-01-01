@@ -94,6 +94,10 @@ void nl_filesrv_local_respond(intptr_t fd, const nl_filesrv_notify_ctx_t* n,
 
 /* 发送错误页（HTML，Content-Length 与三平台旧实现保持一致）。恒返回 0。 */
 int nl_filesrv_send_error(intptr_t fd, int status_code, const char* message);
+/* 生成与 nl_filesrv_send_error 相同的错误响应头+HTML body 到 out；
+ * 返回总字节数，0=失败/容量不足。 */
+int nl_filesrv_format_error(int status_code, const char* message,
+                            char* out, size_t cap);
 
 /*
  * 对端地址格式化为 "ip:port" 写入 buf（日志上下文用）。

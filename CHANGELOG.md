@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10l（2027-01-01）
+
+### Linux Web 解析错误响应异步输出与优雅关闭
+
+- 公共层新增 `nl_filesrv_format_error` 生成与 `nl_filesrv_send_error` 一致的错误头 + HTML 正文，`nl_filesrv_send_error` 复用该格式化函数，避免两处格式漂移。
+- Linux epoll 解析分派中的请求行过长/畸形、上传预检失败、CONNECT 权限/头不完整/建连失败、路由 404、头过长、非法 Content-Length 与 TRACE 缓冲失败错误响应改用 `pr_error_close_async`：写入 outbuf 进入新阶段 `PR_PHASE_ERROR_OUT`，仅等待客户端 `EPOLLOUT` 续发，发送完成后 `nl_filesrv_close_graceful` 优雅关闭并回收槽位；缓冲分配失败回退旧路径。
+- `ProxyFirstWriteTest` 增加解析 400 故障注入（kind=64，掩码 127），断言错误响应头正文完整且全程非阻塞。glibc 42/42（134.24 秒），musl 42/42（134.18 秒）。
+
 ## v3.1.2-01/01-10k（2027-01-01）
 
 ### Linux Web 引擎：本地错误响应改走异步输出
