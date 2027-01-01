@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2027-01-01）
 
+- **MQTT 客户端 TLS 握手**：修正握手总预算截止时刻，保持非阻塞按剩余预算推进；可用 `NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS` 配置超时。
 - **macOS 裸 TCP 代理包装头**：`tcp://` 上游响应头改为非阻塞发送，背压时通过 kqueue 写事件续发，期间暂不读取客户端/上游数据。
 - **macOS WebSocket 升级**：101 握手改为非阻塞发送，背压时通过 kqueue 可写事件续发，发送期间不读取下一 HTTP 请求，完成后进入 WS 帧阶段。
 - **HTTP 客户端 TLS 握手**：握手保持非阻塞，按读写等待共享总时限推进，避免阻塞 socket 的单步等待叠加超时；可用 `NETLEAF_HTTP_CLIENT_HANDSHAKE_TIMEOUT_MS` 配置总预算。

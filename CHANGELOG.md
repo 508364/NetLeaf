@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10j（2027-01-01）
+
+### MQTT 客户端：TLS 握手总预算修正与非阻塞推进
+
+- 修复 `nl_mqtt_tls_handshake_ex` 截止时刻只记录起始时刻、首次 `WANT_*` 即误判超时的问题：改为 `起始时刻 + timeout_ms`，使握手总预算真正生效。
+- MQTT 客户端 TLS 握手期间保持非阻塞 socket，由 `handshake_ex` 在 `WANT_READ/WANT_WRITE` 时按剩余预算等待；可用 `NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS` 覆盖 keep-alive 下限 30 秒的默认预算。
+- `MqttServerLoopbackTest` 新增 18b 静默 TLS 监听用例：200ms 预算下断言返回 `-1`、耗时 >=150ms 且 <1.5s；在临时 TLS2 构建中 169/169 通过（既有 TLS 收发与 128KB 负载用例不回归）。
+- 主树 glibc 42/42（135.14 秒），musl 42/42（133.74 秒）；临时 mbedTLS2 构建需禁用其缺失的 pkgconfig 安装规则（`-DDISABLE_PACKAGE_CONFIG_AND_INSTALL=ON`）。
+
 ## v3.1.2-01/01-10i（2027-01-01）
 
 ### macOS Web 引擎：裸 TCP 代理包装头异步发送

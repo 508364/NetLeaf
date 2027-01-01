@@ -1819,6 +1819,49 @@ int main(void) {
         if (srv_started) pthread_join(srvth, NULL);
         nl_mqtt_server_destroy(tsrv);
     }
+
+    /* 18b) TLS 握手总时限：仅监听不返回 TLS 数据的端口，200ms 预算内应失败
+     * （旧实现握手前切回阻塞 socket，对端静默时会卡住而非按总预算返回）。 */
+    {
+        printf("\n[用例] 18b) MQTT TLS 客户端握手总时限\n");
+        setenv("NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS", "200", 1);
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons(0);
+        int ok = (ls >= 0 && bind(ls, (struct sockaddr*)&sa, sizeof(sa)) == 0 &&
+                  listen(ls, 4) == 0);
+        socklen_t sl = sizeof(sa);
+        if (ok) ok = (getsockname(ls, (struct sockaddr*)&sa, &sl) == 0);
+        int sport = ntohs(sa.sin_port);
+        expect_true("静默 TLS 监听就绪", ok && sport > 0);
+        if (ok && sport > 0) {
+            nl_mqtt_client_t* tc2 = nl_mqtt_create();
+            expect_true("TLS 静默客户端创建", tc2 != NULL);
+            if (tc2) {
+                nl_mqtt_set_protocol_version(tc2, NL_MQTT_PROTOCOL_V3_1_1);
+                nl_mqtt_set_tls(tc2, 1);
+                nl_mqtt_set_tls_insecure(tc2, 1);
+                nl_mqtt_connect_opts_t tco;
+                memset(&tco, 0, sizeof(tco));
+                tco.client_id = "TLS-SLOW";
+                tco.keep_alive = 60;
+                tco.clean_session = 1;
+                double t0 = mqtt_test_now_ms();
+                int crc = nl_mqtt_connect(tc2, "127.0.0.1", (uint16_t)sport,
+                                          &tco, on_connect_cb);
+                double dms = mqtt_test_now_ms() - t0;
+                expect_int("静默 TLS 服务握手超时返回 -1", crc, -1);
+                expect_true("TLS 握手确实消耗总预算 (>=150ms)", dms >= 150.0);
+                expect_true("TLS 握手总时限内返回 (<1.5s)", dms < 1500.0);
+                nl_mqtt_destroy(tc2);
+            }
+        }
+        if (ls >= 0) close(ls);
+        unsetenv("NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS");
+    }
 #endif
 
 

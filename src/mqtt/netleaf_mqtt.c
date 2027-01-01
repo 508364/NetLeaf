@@ -1333,12 +1333,19 @@ int nl_mqtt_connect(nl_mqtt_client_t* client,
             client->status = NL_MQTT_DISCONNECTED;
             return -1;
         }
-        /* 握手超时：取 keep_alive*1000（下限 30s），避免对端无响应时永久阻塞 */
+        /* 握手超时：取 keep_alive*1000（下限 30s），可用环境变量覆盖；
+         * 总预算由 handshake_ex 的 deadline 控制。 */
         int tls_timeout_ms = (client->keep_alive > 0)
             ? (int)client->keep_alive * 1000 : 30000;
         if (tls_timeout_ms < 30000) tls_timeout_ms = 30000;
-        /* TLS 握手使用 mbedtls 阻塞会话：握手期间临时恢复阻塞态，完成后切回非阻塞 */
-        nl_mqtt_client_set_nonblocking(sock, 0);
+        const char* tls_env = getenv("NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS");
+        if (tls_env && tls_env[0]) {
+            int v = atoi(tls_env);
+            if (v > 0) tls_timeout_ms = v;
+        }
+        /* 保持非阻塞 socket：handshake_ex 在 WANT 时按剩余总预算等待，
+         * 避免阻塞 recv 绕过超时导致对端静默时永久卡在握手。 */
+        nl_mqtt_client_set_nonblocking(sock, 1);
         int ret = nl_mqtt_tls_handshake_ex(client->tls_ctx, sock, tls_timeout_ms);
         nl_mqtt_client_set_nonblocking(sock, 1);
         if (ret != NL_MQTT_TLS_OK) {

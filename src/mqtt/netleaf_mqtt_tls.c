@@ -265,9 +265,10 @@ int nl_mqtt_tls_handshake_ex(nl_mqtt_tls_ctx_t* ctx, int sock, int timeout_ms) {
     }
 
     long long deadline = 0;
-    /* 记录起始时刻（仅 timeout_ms > 0 时有效） */
+    /* 仅 timeout_ms > 0 时有效：按总预算计算截止时刻（旧实现只记起始时刻，
+     * 首次 WANT 即误判超时）。 */
     if (timeout_ms > 0) {
-        deadline = nl_now_ms_internal();
+        deadline = nl_now_ms_internal() + timeout_ms;
     }
 
     for (int spins = 0; ; spins++) {
