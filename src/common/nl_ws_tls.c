@@ -50,20 +50,20 @@ static struct {
     ws_tls_free_fn   free_conn;
 } g_https_tls;
 
-static volatile int g_ws_tls_lock = 0;
-static volatile int g_ws_tls_ready = 0;
-static volatile int g_ws_tls_warned = 0;
+static int g_ws_tls_lock = 0;
+static int g_ws_tls_ready = 0;
+static int g_ws_tls_warned = 0;
 
 struct nl_ws_tls_conn {
     void* ctx;      /* https 扩展的 TLS 会话句柄 */
 };
 
 static void ws_tls_lock(void) {
-    while (__atomic_test_and_set(&g_ws_tls_lock, __ATOMIC_ACQUIRE)) { }
+    while (__atomic_exchange_n(&g_ws_tls_lock, 1, __ATOMIC_ACQUIRE)) { }
 }
 
 static void ws_tls_unlock(void) {
-    __atomic_clear(&g_ws_tls_lock, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ws_tls_lock, 0, __ATOMIC_RELEASE);
 }
 
 static void* ws_tls_ext_fn(const char* name) {
@@ -73,8 +73,9 @@ static void* ws_tls_ext_fn(const char* name) {
 /* 进程内一次性探测 https 扩展的 TLS 会话契约（幂等、线程安全）。
  * 返回 0=可用，-1=不可用（https 扩展未加载或符号不全）。 */
 int nl_ws_tls_load(void) {
+    if (__atomic_load_n(&g_ws_tls_ready, __ATOMIC_ACQUIRE)) return 0;
     ws_tls_lock();
-    if (!g_ws_tls_ready) {
+    if (!__atomic_load_n(&g_ws_tls_ready, __ATOMIC_ACQUIRE)) {
         if (!nl_extension_is_loaded("https")) (void)nl_extension_auto_load();
         union { void* v; ws_tls_accept_fn f; } ua;
         union { void* v; ws_tls_read_fn   f; } ur;
@@ -89,13 +90,12 @@ int nl_ws_tls_load(void) {
             g_https_tls.read      = ur.f;
             g_https_tls.write     = uw.f;
             g_https_tls.free_conn = uf.f;
-            g_ws_tls_ready = 1;
+            __atomic_store_n(&g_ws_tls_ready, 1, __ATOMIC_RELEASE);
         }
     }
-    int ok = g_ws_tls_ready;
+    int ok = __atomic_load_n(&g_ws_tls_ready, __ATOMIC_ACQUIRE);
     ws_tls_unlock();
-    if (!ok && !g_ws_tls_warned) {
-        g_ws_tls_warned = 1;
+    if (!ok && __atomic_exchange_n(&g_ws_tls_warned, 1, __ATOMIC_ACQ_REL) == 0) {
         nl_log(NL_LOG_WARN,
                "wss: https extension TLS contract unavailable "
                "(netleaf_https / tls2 or tls3 not loaded)");

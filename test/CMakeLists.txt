@@ -416,6 +416,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test_iocp_schedule PRIVATE Threads::Threads)
     add_test(NAME IocpScheduleTest COMMAND test_iocp_schedule)
     set_tests_properties(IocpScheduleTest PROPERTIES TIMEOUT 10)
+
+    # 通过可执行文件符号覆盖扩展查询，直接验证公共层的 TLS 契约探测。
+    add_executable(test_tls_contract_cache test_tls_contract_cache.c)
+    set_target_properties(test_tls_contract_cache PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(test_tls_contract_cache PRIVATE netleaf_core Threads::Threads)
+    add_test(NAME TlsContractCacheTest COMMAND test_tls_contract_cache)
+    set_tests_properties(TlsContractCacheTest PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE)
+    add_executable(test_tls_contract_failure test_tls_contract_cache.c)
+    set_target_properties(test_tls_contract_failure PROPERTIES ENABLE_EXPORTS ON)
+    target_compile_definitions(test_tls_contract_failure PRIVATE NL_TEST_CONTRACT_FAILURE)
+    target_link_libraries(test_tls_contract_failure PRIVATE netleaf_core Threads::Threads)
+    add_test(NAME TlsContractFailureTest COMMAND test_tls_contract_failure)
+    set_tests_properties(TlsContractFailureTest PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE)
 endif()
 
 # ----------------------------------------------------------------

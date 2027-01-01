@@ -1204,21 +1204,22 @@ int nl_px_connect_allowed(char (*allow_host)[256], int* allow_port, int cnt,
 
 /* ---------------- https 扩展契约 ---------------- */
 
+/* 一次探测后表内容不可变；状态用 release/acquire 发布，热路径免锁复制。 */
 static int g_tls_state = 0;                 /* 0=未探测, 1=满足, -1=不满足 */
 static nl_px_tls_api g_tls_api;
 static char g_tls_missing[192];
 /* 并发探测保护：多个 TLS 隧道线程可能同时首次调用（此前无锁，
  * 一方 memset g_tls_api 时另一方会复制到半初始化函数表，导致偶发 502）。 */
-static volatile int g_tls_probe_lock = 0;
+static int g_tls_probe_lock = 0;
 
 static void px_tls_probe_lock(void) {
-    while (__atomic_test_and_set(&g_tls_probe_lock, __ATOMIC_ACQUIRE)) {
+    while (__atomic_exchange_n(&g_tls_probe_lock, 1, __ATOMIC_ACQUIRE)) {
         /* spin (探测只发生一次，持锁时间极短) */
     }
 }
 
 static void px_tls_probe_unlock(void) {
-    __atomic_clear(&g_tls_probe_lock, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tls_probe_lock, 0, __ATOMIC_RELEASE);
 }
 
 static void* px_ext_fn(const char* name) {
@@ -1226,8 +1227,18 @@ static void* px_ext_fn(const char* name) {
 }
 
 int nl_px_tls_contract_get(nl_px_tls_api* api) {
+    int state = __atomic_load_n(&g_tls_state, __ATOMIC_ACQUIRE);
+    if (state == 1) {
+        if (api) *api = g_tls_api;
+        return 1;
+    }
+    if (state < 0) {
+        if (api) memset(api, 0, sizeof(*api));
+        return 0;
+    }
     px_tls_probe_lock();
-    if (g_tls_state == 0) {
+    state = __atomic_load_n(&g_tls_state, __ATOMIC_ACQUIRE);
+    if (state == 0) {
         /* 宿主可能只调了 web API（nl_web_create/start）而未调 nl_modules_init，
          * 扩展从未加载 → 契约必然失败、HTTPS 上游恒 502。首次探测前先做一次
          * 幂等自动加载（重复注册有去重，dlopen 同库返回同句柄），加载失败
@@ -1252,7 +1263,7 @@ int nl_px_tls_contract_get(nl_px_tls_api* api) {
             g_tls_api.conn_write && g_tls_api.conn_free) {
             g_tls_api.version = NL_PX_TLS_CONTRACT_VERSION;
             g_tls_api.client_impl = 1;
-            g_tls_state = 1;
+            __atomic_store_n(&g_tls_state, 1, __ATOMIC_RELEASE);
         } else {
             const char* miss = !g_tls_api.conn_wrap  ? "nlh_tls_conn_wrap" :
                                !g_tls_api.conn_read  ? "nlh_tls_conn_read" :
@@ -1261,10 +1272,11 @@ int nl_px_tls_contract_get(nl_px_tls_api* api) {
             snprintf(g_tls_missing, sizeof(g_tls_missing),
                      "https 扩展未满足必需能力契约：缺少 %s（反代 HTTPS 上游需要完整的 TLS 会话读写能力）",
                      miss);
-            g_tls_state = -1;
+            __atomic_store_n(&g_tls_state, -1, __ATOMIC_RELEASE);
         }
+        state = __atomic_load_n(&g_tls_state, __ATOMIC_ACQUIRE);
     }
-    if (g_tls_state == 1) {
+    if (state == 1) {
         if (api) *api = g_tls_api;
         px_tls_probe_unlock();
         return 1;
@@ -1277,7 +1289,7 @@ int nl_px_tls_contract_get(nl_px_tls_api* api) {
 const char* nl_px_tls_contract_missing(void) {
     nl_px_tls_api tmp;
     (void)nl_px_tls_contract_get(&tmp);   /* 强制完成一次性探测并同步状态 */
-    return g_tls_state == 1 ? "" : g_tls_missing;
+    return __atomic_load_n(&g_tls_state, __ATOMIC_ACQUIRE) == 1 ? "" : g_tls_missing;
 }
 
 int nl_px_ring_capacity_from_cpus(int ncpu) {
