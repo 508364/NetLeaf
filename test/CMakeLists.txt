@@ -269,6 +269,18 @@ if(BUILD_MQTT AND BUILD_MQTT_SERVER)
             NL_TEST_CERT_DIR="${CMAKE_SOURCE_DIR}/third-party/mbedtls/tests/data_files")
     endif()
     add_test(NAME MqttServerLoopbackTest COMMAND test_mqtt_server_loopback)
+
+    add_executable(test_mqtt_init_atomic test_mqtt_init_atomic.c)
+    target_link_libraries(test_mqtt_init_atomic PRIVATE
+        netleaf_core ${NL_TEST_LANG_LINKS} netleaf_mqtt netleaf_mqtt_server)
+    if(WIN32)
+        target_link_libraries(test_mqtt_init_atomic PRIVATE ${NL_TEST_SYS_LIBS})
+    else()
+        target_link_libraries(test_mqtt_init_atomic PRIVATE Threads::Threads)
+    endif()
+    target_include_directories(test_mqtt_init_atomic PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME MqttInitAtomicTest COMMAND test_mqtt_init_atomic)
+    set_tests_properties(MqttInitAtomicTest PROPERTIES TIMEOUT 15)
 endif()
 
 # ----------------------------------------------------------------

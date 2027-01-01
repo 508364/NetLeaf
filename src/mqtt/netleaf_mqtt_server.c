@@ -340,11 +340,20 @@ static int  nl_mqtt_server_send_disconnect(nl_mqtt_server_client_t* client,
 // Module state
 // ============================================================
 
-static int g_mqtt_server_initialized = 0;
-static int g_mqtt_server_available   = 0;
+/* 与客户端同样：注册成功才发布可用状态，失败允许重试。 */
+static int g_mqtt_server_state = 0;
+#ifdef _WIN32
+static SRWLOCK g_mqtt_server_init_lock = SRWLOCK_INIT;
+static void mqtt_server_init_lock(void)   { AcquireSRWLockExclusive(&g_mqtt_server_init_lock); }
+static void mqtt_server_init_unlock(void) { ReleaseSRWLockExclusive(&g_mqtt_server_init_lock); }
+#else
+static pthread_mutex_t g_mqtt_server_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mqtt_server_init_lock(void)   { (void)pthread_mutex_lock(&g_mqtt_server_init_lock); }
+static void mqtt_server_init_unlock(void) { (void)pthread_mutex_unlock(&g_mqtt_server_init_lock); }
+#endif
 
 static nl_module_info_t g_mqtt_server_module_info = {
-    .type            = NL_MODULE_CUSTOM,
+    .type            = NL_MODULE_MQTT_SERVER,
     .name            = "mqtt_server",
     .version         = NL_MQTT_SERVER_VERSION,
     .capabilities    = NL_CAP_SERVER | NL_CAP_ASYNC | NL_CAP_THREAD_SAFE | NL_CAP_PLATFORM_ALL,
@@ -5046,7 +5055,7 @@ nl_module_info_t* nl_mqtt_server_get_module_info(void) {
 }
 
 int nl_mqtt_server_is_available(void) {
-    return g_mqtt_server_available;
+    return __atomic_load_n(&g_mqtt_server_state, __ATOMIC_ACQUIRE) == 2;
 }
 
 const char* nl_mqtt_server_version_string(void) {
@@ -5054,13 +5063,15 @@ const char* nl_mqtt_server_version_string(void) {
 }
 
 int nl_mqtt_server_init(void) {
-    if (g_mqtt_server_initialized) return 0;
-
-    g_mqtt_server_available = 1;
-    g_mqtt_server_initialized = 1;
-
-    // Register lang support
-    nl_mqtt_server_register_lang();
-
-    return nl_module_register(&g_mqtt_server_module_info);
+    if (__atomic_load_n(&g_mqtt_server_state, __ATOMIC_ACQUIRE) == 2) return 0;
+    int rc = 0;
+    mqtt_server_init_lock();
+    if (__atomic_load_n(&g_mqtt_server_state, __ATOMIC_ACQUIRE) != 2) {
+        // Register lang support
+        nl_mqtt_server_register_lang();
+        rc = nl_module_register(&g_mqtt_server_module_info);
+        __atomic_store_n(&g_mqtt_server_state, rc == 0 ? 2 : 0, __ATOMIC_RELEASE);
+    }
+    mqtt_server_init_unlock();
+    return rc;
 }

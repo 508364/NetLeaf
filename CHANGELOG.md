@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-9g（2027-01-01）
+
+### MQTT 模块初始化：互斥串行化、注册后发布与独立模块类型
+
+- 客户端和服务端的模块初始化改为静态互斥量串行化（POSIX `pthread_mutex_t`、Windows `SRWLOCK_INIT`），并发等待不再使用原子自旋。注册成功后才以 release 发布可用状态；注册失败回到未初始化，后续调用可重试，避免调用方看到半初始化模块。
+- 两个模块原先都声明为 `NL_MODULE_CUSTOM`，而 `nl_module_register` 按类型去重，导致 `mqtt_server` 注册时直接返回成功却未进入注册表。新增 `NL_MODULE_MQTT_SERVER = 11`，客户端使用 `NL_MODULE_MQTT`，服务端使用独立类型，两者都能按类型和名称查询。
+- 新增 `MqttInitAtomicTest`：12 个线程同时调用两个模块的初始化各 64 次，检查返回值、可用状态、模块注册表以及 `NL_MODULE_CUSTOM` 未被占用。glibc 40/40（134.56 秒），musl 40/40（133.96 秒）；MinGW 客户端、服务端和测试目标交叉编译通过。
+
 ## v3.1.2-01/01-9f（2027-01-01）
 
 ### TLS / WSS 契约缓存：原子发布探测结果

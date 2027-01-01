@@ -16,6 +16,7 @@
 #ifdef _WIN32
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <windows.h>
     #include <errno.h>
     #define snprintf _snprintf
     #define closesocket_close closesocket
@@ -28,6 +29,7 @@
     #endif
 #else
     #include <sys/socket.h>
+    #include <pthread.h>
     #include <sys/select.h>
     #include <sys/time.h>
     #include <netinet/in.h>
@@ -147,11 +149,21 @@ struct nl_mqtt_client {
 // Module state
 // ============================================================
 
-static int g_mqtt_initialized = 0;
-static int g_mqtt_available   = 0;
+/* 0=未初始化 2=可用。注册成功后才发布可用状态，失败允许重试。
+ * 初始化由静态互斥量串行化，等待线程睡眠在本机锁上，不做原子自旋。 */
+static int g_mqtt_state = 0;
+#ifdef _WIN32
+static SRWLOCK g_mqtt_init_lock = SRWLOCK_INIT;
+static void mqtt_init_lock(void)   { AcquireSRWLockExclusive(&g_mqtt_init_lock); }
+static void mqtt_init_unlock(void) { ReleaseSRWLockExclusive(&g_mqtt_init_lock); }
+#else
+static pthread_mutex_t g_mqtt_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mqtt_init_lock(void)   { (void)pthread_mutex_lock(&g_mqtt_init_lock); }
+static void mqtt_init_unlock(void) { (void)pthread_mutex_unlock(&g_mqtt_init_lock); }
+#endif
 
 static nl_module_info_t g_mqtt_module_info = {
-    .type            = NL_MODULE_CUSTOM,
+    .type            = NL_MODULE_MQTT,
     .name            = "mqtt",
     .version         = NL_MQTT_VERSION,
     .capabilities    = NL_CAP_CLIENT | NL_CAP_ASYNC | NL_CAP_THREAD_SAFE | NL_CAP_PLATFORM_ALL,
@@ -1910,7 +1922,7 @@ nl_module_info_t* nl_mqtt_get_module_info(void) {
 }
 
 int nl_mqtt_is_available(void) {
-    return g_mqtt_available;
+    return __atomic_load_n(&g_mqtt_state, __ATOMIC_ACQUIRE) == 2;
 }
 
 const char* nl_mqtt_version(void) {
@@ -1918,9 +1930,14 @@ const char* nl_mqtt_version(void) {
 }
 
 int nl_mqtt_init(void) {
-    if (g_mqtt_initialized) return 0;
-    g_mqtt_available = 1;
-    g_mqtt_initialized = 1;
-    nl_mqtt_register_lang();
-    return nl_module_register(&g_mqtt_module_info);
+    if (__atomic_load_n(&g_mqtt_state, __ATOMIC_ACQUIRE) == 2) return 0;
+    int rc = 0;
+    mqtt_init_lock();
+    if (__atomic_load_n(&g_mqtt_state, __ATOMIC_ACQUIRE) != 2) {
+        nl_mqtt_register_lang();
+        rc = nl_module_register(&g_mqtt_module_info);
+        __atomic_store_n(&g_mqtt_state, rc == 0 ? 2 : 0, __ATOMIC_RELEASE);
+    }
+    mqtt_init_unlock();
+    return rc;
 }

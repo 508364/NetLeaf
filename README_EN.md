@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **MQTT module initialization**: concurrent client and server initialization waits on a native lock and publishes availability only after registration succeeds. The two modules use distinct types so both register correctly.
 - **TLS / WSS contract probing**: after one-time discovery, the function table is published read-only through an atomic state. Concurrent callers reuse success or failure results without probing again, and missing WSS contracts warn once.
 - **Logging callbacks**: callback and user data are published as a pair. Replacing a callback does not wait for previous invocations; keep old user data alive until those calls return.
 - **System information**: invalidating the cache on another thread no longer clears previously returned strings. Copy these thread-local strings before sharing them or retaining them beyond the next refresh.

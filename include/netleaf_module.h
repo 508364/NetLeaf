@@ -76,6 +76,7 @@ typedef enum {
     NL_MODULE_MQTT = 8,       // MQTT protocol support
     NL_MODULE_TLS = 9,        // TLS/SSL encryption support
     NL_MODULE_QUICTLS = 10,   // QUIC-TLS (RFC 9001) packet protection for HTTP/3
+    NL_MODULE_MQTT_SERVER = 11, // MQTT server (broker); distinct from MODULE_MQTT
     NL_MODULE_CUSTOM = 32,    // Custom/third-party modules
     NL_MODULE_MAX = 64        // Maximum modules (extended for plugins)
 } nl_module_type_t;
