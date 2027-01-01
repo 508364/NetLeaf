@@ -1462,6 +1462,39 @@ static double nb_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+#include <poll.h>
+#include <errno.h>
+/* 所有挂起用例共享同一接收规则：信号中断不算断开，也不重置预算。 */
+static int receive_502(int fd, int timeout_ms) {
+    char buf[4096] = {0};
+    size_t used = 0;
+    double start = nb_now_ms();
+    int error = 0;
+    while (used < sizeof(buf)-1) {
+        int left = timeout_ms - (int)(nb_now_ms()-start);
+        if (left <= 0) { error = ETIMEDOUT; break; }
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int ready = poll(&pfd, 1, left);
+        if (!ready) { error = ETIMEDOUT; break; }
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            error = errno; break;
+        }
+        ssize_t n = recv(fd, buf+used, sizeof(buf)-1-used, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            error = errno; break;
+        }
+        if (!n) break;
+        used += (size_t)n;
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    if (http_status(buf) == 502 && strstr(buf, "502 Bad Gateway") && strstr(buf, "\r\n\r\n")) return 1;
+    fprintf(stderr, "expected 502: status=%d bytes=%zu errno=%d elapsed=%.1fms\n",
+            http_status(buf), used, error, nb_now_ms()-start);
+    return 0;
+}
+
 static void case_upstream_connect_nonblocking(void) {
     printf("\n[用例] r. 上游非阻塞建连（不阻塞引擎 + 超时/拒绝 502）\n");
     int ls = socket(AF_INET, SOCK_STREAM, 0);
@@ -1560,18 +1593,7 @@ static void case_upstream_connect_nonblocking(void) {
 
     /* 挂起的连接应在 5s 建连超时后回 502 */
     if (st != NL_SOCK_INVALID) {
-        struct timeval tv = {10, 0};
-        setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        char sbuf[4096];
-        int sn = 0;
-        sbuf[0] = '\0';
-        while (sn < (int)sizeof(sbuf) - 1) {
-            int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
-            if (r <= 0) break;
-            sn += r;
-            sbuf[sn] = '\0';
-        }
-        expect("建连超时回 502", strstr(sbuf, "502 Bad Gateway") != NULL);
+        expect("建连超时回 502", receive_502(st, 10000));
         nl_sock_close(st);
     }
 
@@ -1750,18 +1772,7 @@ static void case_dns_async_proxy(void) {
                n > 0 && strstr(buf, "dns-fast-ok") != NULL);
         expect("本地请求未被阻塞 (<1.5s)", elapsed < 1500.0);
         if (st != NL_SOCK_INVALID) {
-            struct timeval tv = {10, 0};
-            setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            char sbuf[4096];
-            int sn = 0;
-            sbuf[0] = '\0';
-            while (sn < (int)sizeof(sbuf) - 1) {
-                int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
-                if (r <= 0) break;
-                sn += r;
-                sbuf[sn] = '\0';
-            }
-            expect("域名建连超时回 502", strstr(sbuf, "502 Bad Gateway") != NULL);
+            expect("域名建连超时回 502", receive_502(st, 10000));
             nl_sock_close(st);
         }
     }
@@ -1925,20 +1936,9 @@ static void case_legacy_proxy_connect_timeout(void) {
             pa.sin_port = htons((unsigned short)port);
             pa.sin_addr.s_addr = htonl(0x7F000001);
             if (connect(st, (struct sockaddr*)&pa, sizeof(pa)) == 0) {
-                struct timeval tv = {9, 0};
-                setsockopt(st, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 const char* sreq = "GET /stall HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
                 if (nl_sock_send(st, sreq, (int)strlen(sreq), 0) > 0) {
-                    char sbuf[4096];
-                    int sn = 0;
-                    sbuf[0] = '\0';
-                    while (sn < (int)sizeof(sbuf) - 1) {
-                        int r = nl_sock_recv(st, sbuf + sn, (int)sizeof(sbuf) - 1 - sn, 0);
-                        if (r <= 0) break;
-                        sn += r;
-                        sbuf[sn] = '\0';
-                    }
-                    got502 = strstr(sbuf, "502 Bad Gateway") != NULL;
+                    got502 = receive_502(st, 9000);
                 }
             }
             nl_sock_close(st);
