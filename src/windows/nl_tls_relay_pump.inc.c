@@ -62,6 +62,8 @@ static int pr_tls_relay_step_win(nl_web_server_t* s, int idx) {
             *pending = n;
             progressed = 1;
         }
+        /* 客户端探针在途时不能并发 recv 同一 socket；等探针完成回调再消费。 */
+        if (s->pr_tls_probe_cli_active && s->pr_tls_probe_cli_active[idx]) break;
         int got = recv(cfd, pb, NL_TLS_RELAY_BUF_WIN, 0);
         if (got == 0) goto fail;
         if (got < 0) {
@@ -74,7 +76,8 @@ static int pr_tls_relay_step_win(nl_web_server_t* s, int idx) {
     }
     if (progressed) s->pr_last_active_ms[idx] = pr_pool_now_ms();
     pr_tls_set_want(s, idx, 1);
-    /* 探针提交失败可能同步回收槽位，调用后不再访问 s 的槽数据。 */
+    /* 客户端探针先挂；上游探针提交失败可能同步回收槽位，之后不再访问槽数据。 */
+    pr_tls_relay_probe_cli_win(s, idx);
     pr_tls_relay_probe_win(s, idx);
     return 0;
 retry:

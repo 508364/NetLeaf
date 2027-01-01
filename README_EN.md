@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Windows TLS relay client probe**: the client and upstream have independent read-probe contexts, so idle uploads no longer depend only on periodic scanning. The relay never reads the client socket concurrently while its probe is outstanding.
 - **Module initialization and Windows Web registry**: module initialization/shutdown is serialized and restartable; the Windows Web global server-table lock is initialized once and no longer deleted by individual server destruction.
 - **LinkAgg pool wakeups**: queued requests wake a waiting host FETCH immediately instead of waiting for the 100ms tick.
 - **LinkAgg event frontend wakeups**: host responses post a wakeup to the frontend event loop instead of waiting for the 100ms tick, preserving timeout and thread-mode fallback semantics.

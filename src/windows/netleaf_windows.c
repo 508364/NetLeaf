@@ -2270,7 +2270,8 @@ struct nl_web_server {
     void*  pr_iocp_client_ctx;  // [cap] 客户端侧 OVERLAPPED 上下文（pr_iocp_ctx_t*）
     void*  pr_iocp_up_ctx;      // [cap] 上游侧 OVERLAPPED 上下文（pr_iocp_ctx_t*）
     void*  pr_iocp_cw_ctx;      // [cap] 客户端写侧 OVERLAPPED 上下文（补发上游→客户端余量）
-    void*  pr_iocp_tls_ctx;     // [cap] TLS 非阻塞握手读探针 OVERLAPPED 上下文
+    void*  pr_iocp_tls_ctx;     // [cap] TLS 非阻塞握手/上游读探针 OVERLAPPED 上下文
+    void*  pr_iocp_tls_cli_ctx; // [cap] TLS 中继客户端读探针 OVERLAPPED 上下文
     void** pr_tls_nb;           // [idx] -> 事件循环中未完成握手的 TLS 会话（PR_WIN_PHASE_TLS_HS）
     // 7d：TLS 中继事件化（NETLEAF_WEB_TLS_EVENT=1）。中继会话仍存 pr_tls_nb，
     // 以下数组是客户端→上游方向余量（conn_write WANT 时暂存，至多一块）。
@@ -2281,8 +2282,10 @@ struct nl_web_server {
     // 复用 7b 公共层 nl_px_h2u_ev 步进出）
     nl_px_h2u_ev_t** pr_tls_h2ev;  // [idx] -> h2 事件化会话
     uint8_t* pr_tls_want;       // [idx] -> 握手等待方向（0=无 1=读 2=写）
-    uint8_t* pr_tls_probe_active; // [idx] -> 1=MSG_PEEK 读探针在途
-    char*  pr_tls_probe_buf;    // [cap] 每槽 1 字节读探针缓冲（MSG_PEEK 不消费数据）
+    uint8_t* pr_tls_probe_active; // [idx] -> 1=上游/握手 MSG_PEEK 读探针在途
+    uint8_t* pr_tls_probe_cli_active; // [idx] -> 1=中继客户端 MSG_PEEK 读探针在途
+    char*  pr_tls_probe_buf;    // [cap] 每槽 1 字节上游读探针缓冲（MSG_PEEK 不消费数据）
+    char*  pr_tls_probe_cli_buf; // [cap] 每槽 1 字节客户端读探针缓冲
     LONG   pr_tls_wr_pending;   // TLS 握手及中继等待可写的槽数（用于缩短 IOCP 等待）
     nl_iocp_schedule pr_schedule; /* 维护时间戳按引擎共享，避免每个消费者扫描一遍 */
     // P6/P7 配置字段（与 Linux 对齐；Windows IOCP 引擎暂不启用多实例，仅记字段不生效）
@@ -2619,6 +2622,7 @@ static void pr_free_slot(nl_web_server_t* s, int idx) {
     }
     pr_tls_set_want(s, idx, 0);
     if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
+    if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[idx] = 0;
     /* 第206轮：WS 连接收口 —— 槽位回收前通知 on_close（幂等：通知函数先摘
      * PR_ST_WS 标记再回调，CLOSE 帧路径已提前通知过则此处跳过）。
      * 必须在清 pr_route_idx/pr_state 之前执行（回调要按 ridx 反查路由）。 */
@@ -2980,8 +2984,11 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_tls_nb = NULL;
     s->pr_tls_want = NULL;
     s->pr_tls_probe_active = NULL;
+    s->pr_tls_probe_cli_active = NULL;
     s->pr_tls_probe_buf = NULL;
+    s->pr_tls_probe_cli_buf = NULL;
     s->pr_iocp_tls_ctx = NULL;
+    s->pr_iocp_tls_cli_ctx = NULL;
     s->pr_tls_wr_pending = 0;
     nl_iocp_schedule_init(&s->pr_schedule, pr_pool_now_ms());
     s->pr_fd_client   = (SOCKET*)calloc((size_t)cap, sizeof(SOCKET));
@@ -3016,7 +3023,9 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_tls_h2ev       = (nl_px_h2u_ev_t**)calloc((size_t)cap, sizeof(nl_px_h2u_ev_t*));
     s->pr_tls_want       = (uint8_t*)calloc((size_t)cap, 1);
     s->pr_tls_probe_active = (uint8_t*)calloc((size_t)cap, 1);
+    s->pr_tls_probe_cli_active = (uint8_t*)calloc((size_t)cap, 1);
     s->pr_tls_probe_buf  = (char*)calloc((size_t)cap, 1);
+    s->pr_tls_probe_cli_buf = (char*)calloc((size_t)cap, 1);
     if (!s->pr_fd_client || !s->pr_fd_upstream || !s->pr_route_idx ||
         !s->pr_peer_ip ||
         !s->pr_state || !s->pr_hbuf || !s->pr_acc || !s->pr_acc_st ||
@@ -3026,7 +3035,8 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         !s->pr_up_pend || !s->pr_up_pend_len || !s->pr_up_req_len ||
         !s->pr_last_active_ms || !s->pr_conn_id || !s->pr_req_drain || !s->pr_seen ||
         !s->pr_phase || !s->pr_tls_nb || !s->pr_tls_want ||
-        !s->pr_tls_probe_active || !s->pr_tls_probe_buf ||
+        !s->pr_tls_probe_active || !s->pr_tls_probe_cli_active ||
+        !s->pr_tls_probe_buf || !s->pr_tls_probe_cli_buf ||
         !s->pr_tls_pend || !s->pr_tls_pend_len || !s->pr_tls_pend_off ||
         !s->pr_tls_h2ev) {
         nl_log(NL_LOG_ERROR, "IOCP: failed to allocate Web engine slots (cap=%d)", cap);
@@ -3073,8 +3083,9 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
     s->pr_iocp_up_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     s->pr_iocp_cw_ctx     = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     s->pr_iocp_tls_ctx    = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
+    s->pr_iocp_tls_cli_ctx = calloc((size_t)cap, sizeof(pr_iocp_ctx_t));
     if (!s->pr_iocp_client_ctx || !s->pr_iocp_up_ctx || !s->pr_iocp_cw_ctx ||
-        !s->pr_iocp_tls_ctx) {
+        !s->pr_iocp_tls_ctx || !s->pr_iocp_tls_cli_ctx) {
         nl_log_localized(NL_LOG_ERROR, NL_LOGMSG_IOCP_OVALLOC_FAIL,
                          "IOCP: OVERLAPPED ctx calloc failed");
         goto cleanup_fail;
@@ -3180,6 +3191,7 @@ void nl_web_proxy_engine(nl_web_server_t* s, SOCKET listen_sock) {
         }
         if (s->pr_tls_want) s->pr_tls_want[i] = 0;
         if (s->pr_tls_probe_active) s->pr_tls_probe_active[i] = 0;
+        if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[i] = 0;
     }
     __atomic_store_n(&s->pr_tls_wr_pending, 0, __ATOMIC_RELAXED);
 
@@ -3231,6 +3243,7 @@ cleanup_fail:
     free(s->pr_iocp_up_ctx);     s->pr_iocp_up_ctx     = NULL;
     free(s->pr_iocp_cw_ctx);     s->pr_iocp_cw_ctx     = NULL;
     free(s->pr_iocp_tls_ctx);    s->pr_iocp_tls_ctx    = NULL;
+    free(s->pr_iocp_tls_cli_ctx); s->pr_iocp_tls_cli_ctx = NULL;
     free(s->pr_tls_nb);          s->pr_tls_nb          = NULL;
     if (s->pr_tls_pend) {
         for (int i = 0; i < s->pr_cap; i++)
@@ -3248,7 +3261,9 @@ cleanup_fail:
     s->pr_tls_h2ev = NULL;
     free(s->pr_tls_want);        s->pr_tls_want        = NULL;
     free(s->pr_tls_probe_active); s->pr_tls_probe_active = NULL;
+    free(s->pr_tls_probe_cli_active); s->pr_tls_probe_cli_active = NULL;
     free(s->pr_tls_probe_buf);   s->pr_tls_probe_buf   = NULL;
+    free(s->pr_tls_probe_cli_buf); s->pr_tls_probe_cli_buf = NULL;
     free(s->pr_fd_client);   s->pr_fd_client   = NULL;
     free(s->pr_fd_upstream); s->pr_fd_upstream = NULL;
     free(s->pr_route_idx);   s->pr_route_idx   = NULL;
@@ -4073,9 +4088,13 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
          * 触发一次握手推进；EOF/错误直接 502 回收。 */
         if (ctx->ev == IOCP_EV_TLS_PROBE) {
             if (s->pr_phase && s->pr_phase[idx] == PR_WIN_PHASE_TLS_RELAY) {
-                /* 7d：中继读探针完成 → 推进一轮中继。bytes_trans==0 即
-                 * recv(MSG_PEEK) EOF：客户端侧探针关槽，上游侧同收尾。 */
-                if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
+                /* 9l：上游与客户端各自独立探针上下文，按完成的 socket 清除对应在途标记。
+                 * bytes_trans==0 即 recv(MSG_PEEK) EOF；错误同收尾。 */
+                if (ctx->sock == cfd && ctx->sock != s->pr_fd_upstream[idx]) {
+                    if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[idx] = 0;
+                } else if (s->pr_tls_probe_active) {
+                    s->pr_tls_probe_active[idx] = 0;
+                }
                 if (!completion_ok || bytes_trans == 0) {
                     pr_tls_relay_close_win(s, idx);
                 } else {
@@ -5906,6 +5925,33 @@ static char* pr_tls_relay_pend_win(nl_web_server_t* s, int idx) {
     return s->pr_tls_pend[idx];
 }
 
+/* 中继客户端可读探针（独立上下文/在途标记；与上游探针可同时在途）。 */
+static void pr_tls_relay_probe_cli_win(nl_web_server_t* s, int idx) {
+    if (!s || idx < 0 || idx >= s->pr_cap) return;
+    SOCKET cfd = s->pr_fd_client[idx];
+    if (!s->pr_tls_probe_cli_active || s->pr_tls_probe_cli_active[idx]) return;
+    if (!s->pr_iocp_tls_cli_ctx || !s->pr_tls_probe_cli_buf) return;
+    if (cfd == INVALID_SOCKET) return;
+    pr_iocp_ctx_t* pctx = &((pr_iocp_ctx_t*)s->pr_iocp_tls_cli_ctx)[idx];
+    memset(pctx, 0, sizeof(*pctx));
+    pctx->idx = idx;
+    pctx->conn_id = s->pr_conn_id ? s->pr_conn_id[idx] : 0;
+    pctx->ev = IOCP_EV_TLS_PROBE;
+    pctx->sock = cfd;
+    pctx->buf = &s->pr_tls_probe_cli_buf[idx];
+    pctx->buflen = 1;
+    WSABUF wb;
+    wb.buf = pctx->buf;
+    wb.len = 1;
+    DWORD flags = MSG_PEEK, got = 0;
+    s->pr_tls_probe_cli_active[idx] = 1;
+    int rc = WSARecv(cfd, &wb, 1, &got, &flags, (LPOVERLAPPED)pctx, NULL);
+    if (rc == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+        s->pr_tls_probe_cli_active[idx] = 0;
+        pr_tls_relay_close_win(s, idx);
+    }
+}
+
 /* 上游可读探针（MSG_PEEK）→ 推进一轮。探针复用握手事件号。 */
 static void pr_tls_relay_probe_win(nl_web_server_t* s, int idx) {
     if (!s || idx < 0 || idx >= s->pr_cap) return;
@@ -6006,6 +6052,7 @@ static int pr_tls_relay_start_win(nl_web_server_t* s, int idx, SOCKET cfd, SOCKE
     s->pr_up_pend_len[idx] = 0;
     s->pr_state[idx] = PR_ST_ACTIVE;
     s->pr_phase[idx] = PR_WIN_PHASE_TLS_RELAY;
+    if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[idx] = 0;
     if (s->pr_hdr_len) s->pr_hdr_len[idx] = 0;
     if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
     (void)cfd;
@@ -6118,6 +6165,7 @@ static int pr_tls_begin(nl_web_server_t* s, int idx, SOCKET ufd,
     s->pr_hdr_len[idx] = init_len;
     pr_tls_set_want(s, idx, 0);
     if (s->pr_tls_probe_active) s->pr_tls_probe_active[idx] = 0;
+    if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[idx] = 0;
     s->pr_state[idx] = PR_ST_ACTIVE;
     s->pr_phase[idx] = PR_WIN_PHASE_TLS_HS;
     if (s->pr_last_active_ms) s->pr_last_active_ms[idx] = pr_pool_now_ms();
