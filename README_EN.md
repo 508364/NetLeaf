@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Linux local error responses**: local-route 404/4xx error responses now use the asynchronous output state machine, so backpressure no longer truncates them before the connection closes.
 - **MQTT client TLS handshake**: fixed the handshake deadline calculation and kept the socket non-blocking while waiting within the remaining budget; configurable via `NETLEAF_MQTT_CLIENT_TLS_TIMEOUT_MS`.
 - **macOS raw TCP proxy header**: the `tcp://` wrapper response header is sent non-blockingly and resumes on kqueue write events under backpressure while client/upstream reads are paused.
 - **macOS WebSocket upgrade**: the 101 response is sent non-blockingly, resumes through a kqueue write event under backpressure, and does not parse the next HTTP request until the upgrade completes.

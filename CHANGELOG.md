@@ -1,5 +1,12 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10k（2027-01-01）
+
+### Linux Web 引擎：本地错误响应改走异步输出
+
+- `pr_build_local_response` 的本地 `>=400` 错误响应、plan 构造失败回退 404 与文件打开失败 404 不再直接非阻塞 `send` 后立即关闭，改为 `pr_queue_local_error` 拷入 outbuf、`PR_PHASE_SERVE_OUT`/`EPOLLOUT` 异步续发；清除 KA 与请求 drain 标志，发完后由既有收口关闭连接，访问日志记录状态码。
+- `ProxyFirstWriteTest` 新增缺失文件本地 404 故障注入（kind=32，掩码 63）：首批只写 3 字节并注入一次 `EAGAIN`，断言 404 响应头完整、连接正常关闭且全程非阻塞；`WebEngineTest` 新增注册后删除源文件触发本地 plan 404 的正常用例。glibc 42/42（135.78 秒），musl 42/42（135.89 秒）。
+
 ## v3.1.2-01/01-10j（2027-01-01）
 
 ### MQTT 客户端：TLS 握手总预算修正与非阻塞推进

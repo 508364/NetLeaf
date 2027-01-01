@@ -266,6 +266,29 @@ static void case_file(void) {
     remove(path);
 }
 
+static void case_local_error(void) {
+    printf("\n[用例] s. 本地 404 错误响应异步输出\n");
+    const char* src = "nl_test_local_err_10k.tmp";
+    FILE* fp = fopen(src, "wb");
+    if (fp) { fputs("x", fp); fclose(fp); }
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) { expect("start local error server", 0); remove(src); return; }
+    nl_web_add_html_file(s, "/missing", src);
+    nl_sleep_ms(50);
+    remove(src);   /* 注册成功后删除源文件，触发本地 plan 404 */
+    char buf[2048];
+    int n = http_exchange(port,
+        "GET /missing HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    expect("收到响应", n > 0);
+    expect("本地缺失文件 404", n > 0 && http_status(buf) == 404);
+    expect("404 响应头完整",
+           n > 0 && strstr(buf, "Content-Length: 0\r\n") != NULL &&
+           strstr(buf, "Connection: close\r\n\r\n") != NULL);
+    engine_stop(s);
+}
+
 /* ------------------------------------------------------------------ */
 /* 用例 c：REDIRECT 302                                                */
 /* ------------------------------------------------------------------ */
@@ -291,6 +314,7 @@ static void case_redirect(void) {
 #else /* _WIN32：API 未实现，提供空用例保持调用点一致 */
 static void case_file(void)    { printf("\n[用例] b. FILE 路由 1MB [SKIP: Windows 未实现 nl_web_add_html_file]\n"); }
 static void case_redirect(void){ printf("\n[用例] c. REDIRECT 302 [SKIP: Windows 未实现 nl_web_add_redirect_302]\n"); }
+static void case_local_error(void){ printf("\n[用例] s. 本地 404 错误响应异步输出 [SKIP: Windows 未实现 nl_web_add_html_file]\n"); }
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -1362,6 +1386,7 @@ ssize_t send(int fd, const void* data, size_t n, int flags) {
         else if (n >= 23 && !memcmp(data, "HTTP/1.1 200 Connection", 23)) kind=2;
         else if (n >= 12 && !memcmp(data, "HTTP/1.1 101", 12)) kind=8;
         else if (n == 38 && !memcmp(data, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", 38)) kind=16;
+        else if (n >= 16 && !memcmp(data, "HTTP/1.1 404 Not", 16)) kind=32;
         else if (n == 9 && !memcmp(data,"tail-data",9)) {
             struct sockaddr_in peer;
             socklen_t size=sizeof(peer);
@@ -2149,9 +2174,10 @@ int main(int argc, char** argv) {
     case_connect();
     case_ws_upgrade();
     case_tcp_raw();
-    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8, tcpwrap=16)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
-    expect("代理首包、CONNECT 200、隧道余量、WS 101 与裸 TCP 包装头均遇到短写并恢复",
-           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 31);
+    case_local_error();
+    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8, tcpwrap=16, localerr=32)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
+    expect("代理首包、CONNECT 200、隧道余量、WS 101、裸 TCP 包装头与本地错误响应均遇到短写并恢复",
+           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 63);
     expect("补发全程保持非阻塞", !__atomic_load_n(&blocking,__ATOMIC_RELAXED));
     return g_fail != 0;
 #endif
@@ -2173,6 +2199,7 @@ int main(int argc, char** argv) {
     case_proxy_dir();
     case_head();
     case_404();
+    case_local_error();
     case_uri();
     case_sequential();
     case_slowloris();

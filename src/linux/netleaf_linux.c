@@ -4435,6 +4435,24 @@ static void legacy_send_with_cb(nl_web_server_t* server, int client,
                              body, body_len, req_ka, local_type);
 }
 
+static int pr_queue_local_error(nl_web_engine_t* eng, int idx, char* out,
+                                int out_cap, int status, const char* head,
+                                size_t len) {
+    if (!out || !head || len == 0 || len >= (size_t)out_cap) return 0;
+    memcpy(out, head, len);
+    eng->pr_out_len[idx] = (int)len;
+    eng->pr_out_off[idx] = 0;
+    eng->pr_role[idx] = PR_ROLE_LOCAL;
+    eng->pr_phase[idx] = PR_PHASE_SERVE_OUT;
+    eng->pr_use_chunked[idx] = 0;
+    eng->pr_body_remain[idx] = 0;
+    eng->pr_body_kind[idx] = PR_BODY_NONE;
+    eng->pr_state[idx] &= (uint8_t)~PR_ST_KA;   /* 错误响应固定 close */
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    pr_acc_status(eng, idx, status);
+    return 1;
+}
+
 static int pr_build_local_response(nl_web_engine_t* eng, int idx,
                                    const nl_web_route_t* r,
                                    const char* method, const char* path,
@@ -4442,7 +4460,6 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
     (void)r;   /* 路由信息由公共层按 path 重新查表，避免两处状态不一致 */
     // RFC 7231: HEAD 与 GET 返回相同头（含 Content-Length），但不带 body。
     int is_head = (method && strcmp(method, "HEAD") == 0);
-    int cfd = eng->pr_fd_client[idx];
     /* 第204轮：keep-alive 由状态机在解析阶段判定（PR_ST_KA 位），传入 plan_build
      * 让 200/3xx 响应头的 Connection 与实际复用行为一致（修复空壳响应）。 */
     int ka = (eng->pr_state[idx] & PR_ST_KA) != 0;
@@ -4452,17 +4469,14 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
     if (nl_px_local_plan_build(eng->server, &g_pr_local_ops_linux, path, is_head, ka, &plan) != 1 ||
         plan.head_len == 0 || plan.head_len >= (size_t)out_cap) {
         const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
-        pr_acc_status(eng, idx,404);   /* INFO 档访问日志结果码 */
-        return 0;
+        return pr_queue_local_error(eng, idx, out, out_cap, 404, e404, strlen(e404));
     }
 
-    /* >=400 错误响应：plan_build 契约固定 Connection: close，同步写出后调用方
-     * 必须关闭连接；status<400 的 3xx 重定向走下方异步路径（头随 ka 判定）。 */
+    /* >=400 错误响应：plan_build 契约固定 Connection: close，也走异步输出，
+     * 避免非阻塞 socket 在背压下单次 send 截断/丢失；发完由收口关闭连接。 */
     if (plan.status >= 400) {
-        send(cfd, plan.head, plan.head_len, MSG_NOSIGNAL);
-        pr_acc_status(eng, idx,plan.status);
-        return 0;
+        return pr_queue_local_error(eng, idx, out, out_cap, plan.status,
+                                    plan.head, plan.head_len);
     }
 
     /* 第98轮：FILE 接内容缓存 —— stat（mtime+size 复合键，热 reload 判定保留）
@@ -4515,9 +4529,8 @@ static int pr_build_local_response(nl_web_engine_t* eng, int idx,
             ffd = open(plan.file_path, O_RDONLY);
             if (ffd < 0) {
                 const char* e404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                send(cfd, e404, strlen(e404), MSG_NOSIGNAL);
-                pr_acc_status(eng, idx,404);
-                return 0;
+                return pr_queue_local_error(eng, idx, out, out_cap, 404,
+                                            e404, strlen(e404));
             }
         }
     }
@@ -6276,7 +6289,7 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
                 pr_conn_close(eng, idx);
                 return 0;
             }
-            // built == 0：pr_build_local_response 已直接写错误响应（固定 close），关闭
+            // built == 0：错误响应缓冲构造失败（固定 close），关闭
             pr_conn_close(eng, idx);
             return 0;
         }
