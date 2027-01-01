@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-9i（2027-01-01）
+
+### LinkAgg 前端：宿主响应即时唤醒事件循环
+
+- 宿主调用 `nl_lagg_request_respond`（以及 `nl_lagg_request_free` 标记放弃）后，在事件前端模式下通过 `nl_reactor_post` 投递一次 tick 任务，由 `fe_wake_pending` 原子去重，前端 owner 立即检查并回送响应，不再等待 100ms 周期 tick；超时、重试和 tick 兜底保留。
+- 唤醒入口在 `server->mutex` 和 `running` 保护下检查 `fe_reactor`，stop 停止 reactor 后不会接受新投递；reactor 创建失败或等待硬错误回退线程模式时清除 `fe_event_mode`。
+- `LinkAggPoolEventTest` 新增 b3：8 次宿主响应到前端回送实测总耗时从旧实现的 616ms 降到 4ms（阈值 <200ms）。glibc 40/40（133.72 秒），musl 40/40（134.46 秒）；MinGW 与 clang macOS 条件语法检查通过。
+
 ## v3.1.2-01/01-9h（2027-01-01）
 
 ### 日志系统：去除自旋等待并修复轮转窗口漏写

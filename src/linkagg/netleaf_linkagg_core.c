@@ -17,6 +17,7 @@
 #include "netleaf_linkagg.h"
 #include "netleaf_linkagg_internal.h"
 #include "common/nl_px_io.h"
+#include "common/nl_reactor.h"
 #include "netleaf.h"
 
 #include <stdlib.h>
@@ -650,6 +651,25 @@ NL_LINKAGG_API nl_lagg_request_t* nl_lagg_pull(nl_lagg_server_t* server,
     return NULL;
 }
 
+static void nl_lagg_fe_tick(nl_reactor_t* r, void* ud);
+
+/* 宿主响应/放弃后立即唤醒事件前端；stop 持有同一把锁禁用发布，
+ * 已入队的任务随 reactor 销毁回收，不访问已释放连接。 */
+static void nl_lagg_fe_wake(nl_lagg_server_t* s) {
+    if (!s || !__atomic_load_n(&s->fe_event_mode, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&s->running, __ATOMIC_RELAXED))
+        return;
+    NL_LAGG_MUTEX_LOCK(&s->mutex);
+    if (__atomic_load_n(&s->fe_event_mode, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&s->running, __ATOMIC_RELAXED) && s->fe_reactor &&
+        !__atomic_load_n(&s->fe_wake_pending, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s->fe_wake_pending, 1, __ATOMIC_RELEASE);
+        if (nl_reactor_post(s->fe_reactor, nl_lagg_fe_tick, s) != NL_REACTOR_OK)
+            __atomic_store_n(&s->fe_wake_pending, 0, __ATOMIC_RELEASE);
+    }
+    NL_LAGG_MUTEX_UNLOCK(&s->mutex);
+}
+
 NL_LINKAGG_API int nl_lagg_request_get_id(nl_lagg_request_t* req, uint64_t* out_id) {
     if (!req || !out_id) return NL_LINKAGG_ERROR_INVALID_PARAM;
     *out_id = req->id;
@@ -681,10 +701,12 @@ NL_LINKAGG_API int nl_lagg_request_respond(nl_lagg_request_t* req,
 
     int rc = NL_LINKAGG_OK;
     int free_after = 0;
+    int notify = 0;
+    nl_lagg_server_t* srv = req->server;
 
     // 先更新健康状态（不持有 req->mutex，避免与拉取路径的加锁顺序冲突）
-    if (req->server && req->backend) {
-        nl_lagg_backend_mark_healthy(req->server, req->backend);
+    if (srv && req->backend) {
+        nl_lagg_backend_mark_healthy(srv, req->backend);
     }
 
     NL_LAGG_MUTEX_LOCK(&req->mutex);
@@ -699,8 +721,10 @@ NL_LINKAGG_API int nl_lagg_request_respond(nl_lagg_request_t* req,
         req->responded = 1;
         NL_LAGG_COND_SIGNAL(&req->cond);
         if (--req->refs <= 0) free_after = 1;
+        notify = 1;
     }
     NL_LAGG_MUTEX_UNLOCK(&req->mutex);
+    if (notify) nl_lagg_fe_wake(srv);
     if (free_after) nl_lagg_request_destroy(req);
     return rc;
 }
@@ -708,13 +732,17 @@ NL_LINKAGG_API int nl_lagg_request_respond(nl_lagg_request_t* req,
 NL_LINKAGG_API void nl_lagg_request_free(nl_lagg_request_t* req) {
     if (!req) return;
     int free_after = 0;
+    int aborted_now = 0;
+    nl_lagg_server_t* srv = req->server;
     NL_LAGG_MUTEX_LOCK(&req->mutex);
     if (!req->responded && !req->aborted) {
         req->aborted = 1;
         NL_LAGG_COND_SIGNAL(&req->cond);
+        aborted_now = 1;
     }
     if (--req->refs <= 0) free_after = 1;
     NL_LAGG_MUTEX_UNLOCK(&req->mutex);
+    if (aborted_now) nl_lagg_fe_wake(srv);
     if (free_after) nl_lagg_request_destroy(req);
 }
 
@@ -1071,8 +1099,6 @@ NL_LAGG_THREAD_FN(nl_lagg_conn_thread) {
 // HTTP 后端转发仍走既有阻塞限时实现（在 owner 线程执行会阻塞其他连接，
 // 因此 HTTP 后端连接继续交给独立线程处理，与线程模式一致）。
 // ------------------------------------------------------------------
-#include "common/nl_reactor.h"
-
 NL_LAGG_THREAD_FN(nl_lagg_conn_accept_entry);
 
 typedef struct nl_lagg_fe_conn {
@@ -1277,6 +1303,7 @@ static void nl_lagg_fe_start_write(nl_lagg_fe_conn_t* c, char* resp, size_t len,
 static void nl_lagg_fe_tick(nl_reactor_t* r, void* ud) {
     (void)r;
     nl_lagg_server_t* s = (nl_lagg_server_t*)ud;
+    __atomic_store_n(&s->fe_wake_pending, 0, __ATOMIC_RELEASE);
     long long now = nl_lagg_now_ms();
     int running = __atomic_load_n(&s->running, __ATOMIC_RELAXED);
     nl_lagg_fe_conn_t* c = s->fe_conns;
@@ -1467,6 +1494,7 @@ NL_LAGG_THREAD_FN(nl_lagg_fe_event_entry) {
     nl_lagg_server_t* s = (nl_lagg_server_t*)arg;
     if (!nl_lagg_reactor_start(s, &s->fe_reactor, "frontend", 256,
                                (nl_lagg_sock_t)s->listen_fd, nl_lagg_fe_on_accept, nl_lagg_fe_tick)) {
+        __atomic_store_n(&s->fe_event_mode, 0, __ATOMIC_RELEASE);
         nl_lagg_conn_accept_entry(s);
         NL_LAGG_THREAD_RET;
     }
@@ -1478,7 +1506,11 @@ NL_LAGG_THREAD_FN(nl_lagg_fe_event_entry) {
         if (c->phase == FE_WAIT_RESP) nl_lagg_fe_reject(c->sock);
     }
     while (s->fe_conns) nl_lagg_fe_close(s->fe_conns);
-    if (fallback) nl_lagg_conn_accept_entry(s);
+    if (fallback) {
+        __atomic_store_n(&s->fe_event_mode, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->fe_wake_pending, 0, __ATOMIC_RELEASE);
+        nl_lagg_conn_accept_entry(s);
+    }
     NL_LAGG_THREAD_RET;
 }
 
@@ -2223,9 +2255,11 @@ NL_LINKAGG_API int nl_lagg_start(nl_lagg_server_t* server) {
             nl_log(NL_LOG_WARN, "LinkAgg: IPC pool unavailable (port=%d); in-process pull only", server->port);
     }
 
-    server->fe_event_mode = nl_lagg_fe_event_enabled();
+    int fe_ev = nl_lagg_fe_event_enabled();
+    __atomic_store_n(&server->fe_event_mode, fe_ev, __ATOMIC_RELEASE);
+    __atomic_store_n(&server->fe_wake_pending, 0, __ATOMIC_RELEASE);
     server->accept_thread = nl_lagg_thread_start(
-        server->fe_event_mode ? nl_lagg_fe_event_entry : nl_lagg_conn_accept_entry, server);
+        fe_ev ? nl_lagg_fe_event_entry : nl_lagg_conn_accept_entry, server);
     if (server->accept_thread == NL_LAGG_THREAD_INVALID) {
         nl_lagg_stop(server); /* 池服务可能已启动 */
         nl_log(NL_LOG_ERROR, "LinkAgg: frontend thread creation failed (port=%d)", server->port);

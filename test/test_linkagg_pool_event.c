@@ -252,6 +252,29 @@ int main(void) {
         n = c2 >= 0 ? read_all(c2, buf, sizeof(buf)) : 0;
         expect("b2: 第二轮客户端 200", n > 0 && strstr(buf, "EV-OK"));
         if (c2 >= 0) close(c2);
+
+        /* b3: 宿主响应后前端应立即回送，而不是等待 100ms tick。 */
+        long long wake_total = 0;
+        int wake_ok = 1;
+        for (int i = 0; i < 8; i++) {
+            int wc = http_client(port);
+            if (wc < 0 || http_get(wc, "/wake") != 0) { wake_ok = 0; if (wc >= 0) close(wc); break; }
+            msleep(20);   /* 确保请求已入池，只测响应回送阶段 */
+            unsigned long long wid = 0; size_t wlen = 0;
+            char wdata[8192], wbuf[1024];
+            if (host_fetch_item(&h, "ev.a", 3000, &wid, &wlen, wdata, sizeof(wdata)) != 1) {
+                wake_ok = 0; close(wc); break;
+            }
+            long long t0 = now_ms();
+            if (host_resp(&h, wid, resp200, strlen(resp200)) != 0) wake_ok = 0;
+            int wn = read_all(wc, wbuf, sizeof(wbuf));
+            long long dt = now_ms() - t0;
+            wake_total += dt;
+            if (wn <= 0 || !strstr(wbuf, "EV-OK")) wake_ok = 0;
+            close(wc);
+        }
+        printf("  [INFO] b3: 8 次宿主响应到前端总耗时 %lld ms\n", wake_total);
+        expect("b3: 宿主响应即时唤醒前端 (<200ms/8次)", wake_ok && wake_total < 200);
         host_close(&h);
     }
 

@@ -147,6 +147,7 @@ struct nl_lagg_server {
     // reactor 由 accept 线程独占运行（owner），连接状态机回调均在 owner 线程。
     struct nl_reactor* fe_reactor;      // 前端 reactor（NULL=线程模式）
     int fe_event_mode;                  // 1=事件模式
+    int fe_wake_pending;                // 原子：已有宿主响应唤醒任务入队
     struct nl_lagg_fe_conn* fe_conns;   // owner 线程私有连接表（无锁）
     int fe_conn_count;                  // 事件模式活跃连接数（owner 线程写）
 
