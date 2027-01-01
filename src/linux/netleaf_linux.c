@@ -6793,7 +6793,7 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 }
                 continue;
             }
-            /* 10l：解析错误响应异步发送阶段；发完后优雅关闭并回收槽位。 */
+            /* 11a：解析错误响应异步发送阶段；发完后优雅关闭并回收槽位。 */
             if (eng->pr_phase[idx] == PR_PHASE_ERROR_OUT) {
                 if (events[i].events & (EPOLLHUP | EPOLLERR)) {
                     pr_conn_close(eng, idx);
