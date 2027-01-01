@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-9m（2027-01-01）
+
+### MQTT 服务端：周期落盘线程改为事件/条件变量唤醒
+
+- 落盘线程不再每 20ms 空轮询 `save_requested`：POSIX 使用每服务端 `pthread_mutex_t`/`pthread_cond_t` 等待请求或停止信号，Windows 使用自动重置事件 `HANDLE`；`nl_mqtt_server_poll` 到间隔置请求后唤醒，`stop` 置停止并唤醒后 join。
+- 后台线程仍以 `trylock` 获取 API 锁；拿不到锁时保留请求并 20ms 退避重试，不阻塞事件循环或回调内 stop。创建/销毁负责同步原语初始化与释放；同步原语不可用时 `save_thread_start` 返回失败并回退原有同步落盘路径。
+- glibc 41/41（135.57 秒），musl 41/41（134.65 秒）；`MqttServerLoopbackTest`（含周期落盘、磁盘会话恢复）与 `MqttInitAtomicTest` 通过；MinGW 与 clang macOS 条件编译检查通过；未做原生平台运行验证。
+
 ## v3.1.2-01/01-9l（2027-01-01）
 
 ### Windows IOCP TLS 中继：客户端独立读探针

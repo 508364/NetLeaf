@@ -309,10 +309,14 @@ struct nl_mqtt_server {
     // 周期落盘后台线程：事件循环只置请求标志，文件写不占用事件循环等待窗口
     #ifdef _WIN32
     HANDLE                    save_thread;
+    HANDLE                    save_event;
     #else
     pthread_t                 save_thread;
+    pthread_mutex_t           save_mutex;
+    pthread_cond_t            save_cond;
     #endif
     int                       save_thread_started;
+    int                       save_sync_inited;
     volatile int              save_stop;
     volatile int              save_requested;
     // 延迟遗嘱队列(v5 Will Delay Interval)
@@ -3395,6 +3399,18 @@ nl_mqtt_server_t* nl_mqtt_server_create(void) {
     srv->store_mutex_inited = 1;
     nl_mqtt_mutex_init_recursive(&srv->api_mutex);
     srv->api_mutex_inited = 1;
+    /* 周期落盘线程的完成通知（替代 20ms 空轮询） */
+#ifdef _WIN32
+    srv->save_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    srv->save_sync_inited = srv->save_event != NULL;
+#else
+    if (pthread_mutex_init(&srv->save_mutex, NULL) == 0) {
+        if (pthread_cond_init(&srv->save_cond, NULL) == 0)
+            srv->save_sync_inited = 1;
+        else
+            pthread_mutex_destroy(&srv->save_mutex);
+    }
+#endif
 #ifdef _WIN32
     srv->store_lock.handle = NULL;
 #else
@@ -3490,6 +3506,18 @@ void nl_mqtt_server_destroy(nl_mqtt_server_t* server) {
         NL_MQTT_MUTEX_DESTROY(&server->store_mutex);
         server->store_mutex_inited = 0;
     }
+#ifdef _WIN32
+    if (server->save_event) {
+        CloseHandle(server->save_event);
+        server->save_event = NULL;
+    }
+#else
+    if (server->save_sync_inited) {
+        pthread_cond_destroy(&server->save_cond);
+        pthread_mutex_destroy(&server->save_mutex);
+    }
+#endif
+    server->save_sync_inited = 0;
 
     free(server->tls_ca_file);
     free(server->tls_cert_file);
@@ -4508,11 +4536,24 @@ int nl_mqtt_server_save_sessions(nl_mqtt_server_t* server) {
 /* ============================================================
  * 周期落盘后台线程
  *
- * 事件循环只在到达间隔时置 save_requested（不在事件循环线程写文件）；
- * 后台线程每 20ms 检查请求，以 trylock 获取 API 锁后调用 save_sessions
- * （不阻塞等待锁：锁被占用时保留请求下轮重试，避免与事件回调内 stop
- * 或持锁调用方互等）。stop/destroy 前置 save_stop 并 join。
+ * 事件循环只在到达间隔时置 save_requested 并唤醒后台线程（不在事件循环
+ * 线程写文件）；后台线程睡在条件变量/事件上，以 trylock 获取 API 锁后调用
+ * save_sessions（不阻塞等待锁：锁被占用时保留请求短暂退避重试，避免与
+ * 事件回调内 stop 或持锁调用方互等）。stop/destroy 前置 save_stop 并唤醒 join。
  * ============================================================ */
+static void nl_mqtt_save_wake(nl_mqtt_server_t* srv, int all) {
+    if (!srv || !srv->save_sync_inited) return;
+#ifdef _WIN32
+    (void)all;
+    if (srv->save_event) SetEvent(srv->save_event);
+#else
+    pthread_mutex_lock(&srv->save_mutex);
+    if (all) pthread_cond_broadcast(&srv->save_cond);
+    else     pthread_cond_signal(&srv->save_cond);
+    pthread_mutex_unlock(&srv->save_mutex);
+#endif
+}
+
 #ifdef _WIN32
 static DWORD WINAPI nl_mqtt_save_thread_main(LPVOID arg) {
 #else
@@ -4520,6 +4561,7 @@ static void* nl_mqtt_save_thread_main(void* arg) {
 #endif
     nl_mqtt_server_t* srv = (nl_mqtt_server_t*)arg;
     for (;;) {
+#ifdef _WIN32
         if (__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE)) break;
         if (__atomic_exchange_n(&srv->save_requested, 0, __ATOMIC_ACQ_REL)) {
             if (srv->api_mutex_inited && nl_mqtt_mutex_trylock(&srv->api_mutex) == 0) {
@@ -4527,14 +4569,37 @@ static void* nl_mqtt_save_thread_main(void* arg) {
                     (void)nl_mqtt_server_save_sessions(srv);
                 NL_MQTT_MUTEX_UNLOCK(&srv->api_mutex);
             } else {
-                /* API 锁被占用（事件循环处理中/回调内 stop）：保留请求下一轮重试 */
+                /* API 锁被占用（事件循环处理中/回调内 stop）：保留请求短暂退避重试 */
                 __atomic_store_n(&srv->save_requested, 1, __ATOMIC_RELEASE);
+                Sleep(20);
             }
+            continue;
         }
-#ifdef _WIN32
-        Sleep(20);
+        if (srv->save_sync_inited && srv->save_event) {
+            WaitForSingleObject(srv->save_event, INFINITE);
+        } else {
+            Sleep(20);
+        }
 #else
-        usleep(20 * 1000);
+        pthread_mutex_lock(&srv->save_mutex);
+        while (!__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&srv->save_requested, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&srv->save_cond, &srv->save_mutex);
+        int stop = __atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE);
+        int req = __atomic_load_n(&srv->save_requested, __ATOMIC_ACQUIRE);
+        if (req && !stop) __atomic_store_n(&srv->save_requested, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&srv->save_mutex);
+        if (stop) break;
+        if (!req) continue;
+        if (srv->api_mutex_inited && nl_mqtt_mutex_trylock(&srv->api_mutex) == 0) {
+            if (__atomic_load_n(&srv->running, __ATOMIC_RELAXED) && !__atomic_load_n(&srv->save_stop, __ATOMIC_ACQUIRE))
+                (void)nl_mqtt_server_save_sessions(srv);
+            NL_MQTT_MUTEX_UNLOCK(&srv->api_mutex);
+        } else {
+            /* API 锁被占用：保留请求，短暂退避后重试 */
+            __atomic_store_n(&srv->save_requested, 1, __ATOMIC_RELEASE);
+            usleep(20 * 1000);
+        }
 #endif
     }
     return 0;
@@ -4542,6 +4607,7 @@ static void* nl_mqtt_save_thread_main(void* arg) {
 
 static int nl_mqtt_server_save_thread_start(nl_mqtt_server_t* srv) {
     if (!srv || srv->save_thread_started) return 0;
+    if (!srv->save_sync_inited) return -1;
     __atomic_store_n(&srv->save_stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&srv->save_requested, 0, __ATOMIC_RELEASE);
 #ifdef _WIN32
@@ -4564,6 +4630,7 @@ static int nl_mqtt_server_save_thread_start(nl_mqtt_server_t* srv) {
 static void nl_mqtt_server_save_thread_stop(nl_mqtt_server_t* srv) {
     if (!srv || !srv->save_thread_started) return;
     __atomic_store_n(&srv->save_stop, 1, __ATOMIC_RELEASE);
+    nl_mqtt_save_wake(srv, 1);
 #ifdef _WIN32
     if (srv->save_thread) {
         WaitForSingleObject(srv->save_thread, INFINITE);
@@ -4912,8 +4979,10 @@ int nl_mqtt_server_poll(nl_mqtt_server_t* server, int timeout_ms) {
             (long long)server->session_save_interval_sec * 1000) {
         if (server->save_thread_started) {
             /* 已在请求中则不再刷新时间戳；由后台线程完成落盘并更新时间戳 */
-            if (!__atomic_exchange_n(&server->save_requested, 1, __ATOMIC_ACQ_REL))
+            if (!__atomic_exchange_n(&server->save_requested, 1, __ATOMIC_ACQ_REL)) {
                 server->last_save_ms = now_ms;
+                nl_mqtt_save_wake(server, 0);
+            }
         } else {
             (void)nl_mqtt_server_save_sessions(server);   /* 回退：事件循环内同步落盘 */
         }
