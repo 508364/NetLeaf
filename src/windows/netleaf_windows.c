@@ -4088,7 +4088,7 @@ static void pr_iocp_handle_completion(nl_web_server_t* s, SOCKET listen_sock,
          * 触发一次握手推进；EOF/错误直接 502 回收。 */
         if (ctx->ev == IOCP_EV_TLS_PROBE) {
             if (s->pr_phase && s->pr_phase[idx] == PR_WIN_PHASE_TLS_RELAY) {
-                /* 9l：上游与客户端各自独立探针上下文，按完成的 socket 清除对应在途标记。
+                /* 10a：上游与客户端各自独立探针上下文，按完成的 socket 清除对应在途标记。
                  * bytes_trans==0 即 recv(MSG_PEEK) EOF；错误同收尾。 */
                 if (ctx->sock == cfd && ctx->sock != s->pr_fd_upstream[idx]) {
                     if (s->pr_tls_probe_cli_active) s->pr_tls_probe_cli_active[idx] = 0;

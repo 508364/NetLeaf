@@ -1,5 +1,14 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-10c（2027-01-01）
+
+### Linux Web 引擎：WebSocket 101 握手异步发送
+
+- Linux epoll 事件引擎的 WS 升级响应改用与本地响应相同的非阻塞输出状态机：构造 101 后立即 `pr_flush_local_out`，短写或 `EAGAIN` 时注册 `EPOLLOUT` 续发，不再临时切换阻塞 socket；发送完成后切到 `PR_PHASE_WS` 并处理同包残留帧。
+- 新增 `PR_PHASE_WS_UPGRADE` 阶段；该阶段不读取下一 HTTP 请求，发送失败/对端关闭回收槽位，残留数据在 101 完整发出后再进入帧解析。
+- `ProxyFirstWriteTest` 扩展故障注入覆盖 101：首次只写 3 字节、再注入一次 `EAGAIN`，断言握手完成、TLS/WS 帧 echo 正常且全程保持非阻塞。glibc 41/41（133.26 秒），musl 41/41（135.34 秒）。
+- 同时按规范修正开发版后缀：9k 后进位为 10a（原 9l，Windows TLS 客户端探针）、10b（原 9m，MQTT 落盘线程事件等待）、当前 10c；CHANGELOG 与项目记录已加更正说明。
+
 ## v3.1.2-01/01-10b（2027-01-01）
 
 ### MQTT 服务端：周期落盘线程改为事件/条件变量唤醒

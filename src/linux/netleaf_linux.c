@@ -2873,6 +2873,7 @@ static const nl_px_local_ops g_pr_local_ops_linux = {
 #define PR_PHASE_PROXY_SEND    15
 #define PR_PHASE_CONNECT_REPLY 16
 #define PR_PHASE_CONNECT_TAIL  17
+#define PR_PHASE_WS_UPGRADE   18  // 101 异步发送中（发完后切 PR_PHASE_WS）
 // body 来源类型
 #define PR_BODY_NONE  0
 #define PR_BODY_MEM   1  // 内存内容（content 路由）
@@ -5212,8 +5213,37 @@ static int pr_ws_on_read(nl_web_engine_t* eng, int idx) {
     }
 }
 
-/* 第206轮：WS 升级判定与 101 切换。
- * 返回 1 = 已接管（升级成功、或 101 发送失败已关连接），调用方必须 return；
+/* 101 全部发出后切换到 WS 帧阶段并处理升级请求同包携带的残留帧。 */
+static void pr_ws_begin(nl_web_engine_t* eng, int idx) {
+    int cfd = eng->pr_fd_client[idx];
+    eng->pr_phase[idx] = PR_PHASE_WS;
+    eng->pr_role[idx]  = PR_ROLE_LOCAL;
+    eng->pr_state[idx] = PR_ST_ACTIVE;
+    eng->pr_remain[idx] = 0;
+    eng->pr_out_len[idx] = 0;
+    eng->pr_out_off[idx] = 0;
+    if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
+    if (eng->pr_body_src[idx]) {
+        if (eng->pr_body_kind[idx] == PR_BODY_FILE)
+            fclose((FILE*)eng->pr_body_src[idx]);
+        else if (eng->pr_body_kind[idx] == PR_BODY_SENDFILE)
+            close((int)(intptr_t)eng->pr_body_src[idx]);
+        eng->pr_body_src[idx] = NULL;
+    }
+    if (eng->pr_body_remain) eng->pr_body_remain[idx] = 0;
+    if (eng->pr_body_kind) eng->pr_body_kind[idx] = PR_BODY_NONE;
+    if (eng->pr_use_chunked) eng->pr_use_chunked[idx] = 0;
+    g_pr_pre_route = NULL;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.u64 = pr_ev_pack(idx, 0, cfd);
+    (void)epoll_ctl(eng->epfd, EPOLL_CTL_MOD, cfd, &ev);
+    (void)pr_ws_on_read(eng, idx);
+}
+
+/* 第206轮/10c：WS 升级判定与 101 异步切换。
+ * 返回 1 = 已接管（101 已发或已在 EPOLLOUT 续发，或发送失败已关连接），调用方必须 return；
  * 返回 0 = 非合法升级请求，继续按普通 HTTP 路由处理（回 404，与现状一致）。 */
 static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
                              char* hdr_end, char* line_end) {
@@ -5226,28 +5256,22 @@ static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
     size_t rlen = 0;
     if (nl_ws_build_101_response(hbuf, resp, sizeof(resp), &rlen) != 0) return 0;
 
-    /* 同步发 101（临时切阻塞，与 CONNECT 200 / 本地响应同策略；101 <= 512B） */
-    int cfd = eng->pr_fd_client[idx];
-    int cfl = fcntl(cfd, F_GETFL, 0);
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
-    size_t sent = 0;
-    while (sent < rlen) {
-        ssize_t w = send(cfd, resp + sent, rlen - sent, MSG_NOSIGNAL);
-        if (w <= 0) break;
-        sent += (size_t)w;
-    }
-    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl);   /* 恢复原非阻塞态 */
-    if (sent != rlen) { pr_conn_close(eng, idx); return 1; }
-
-    /* 切 WS 阶段：脱离 HTTP 状态机（此后不走 pr_conn_finish/DRAIN/KA 收口） */
-    eng->pr_phase[idx]   = PR_PHASE_WS;
+    /* 101 走与本地响应相同的非阻塞输出状态机：首轮立即 flush，EAGAIN 挂
+     * EPOLLOUT 续发；不再临时切阻塞发送（慢客户端不卡引擎线程）。 */
+    if (!eng->pr_outbuf[idx]) eng->pr_outbuf[idx] = (char*)malloc(8192);
+    if (!eng->pr_outbuf[idx]) { pr_conn_close(eng, idx); return 1; }
+    memcpy(eng->pr_outbuf[idx], resp, rlen);
+    eng->pr_out_len[idx] = (int)rlen;
+    eng->pr_out_off[idx] = 0;
+    eng->pr_phase[idx]   = PR_PHASE_WS_UPGRADE;
     eng->pr_role[idx]    = PR_ROLE_LOCAL;
     eng->pr_state[idx]   = PR_ST_ACTIVE;      /* 清 KA / DIR_W / UP_EOF */
-    eng->pr_remain[idx]  = 0;                 /* 出帧排队余量（pr_up_buf 复用） */
-    eng->pr_out_len[idx] = 0;
-    eng->pr_out_off[idx] = 0;
+    eng->pr_remain[idx]  = 0;
     if (eng->pr_req_drain) eng->pr_req_drain[idx] = 0;
-    g_pr_pre_route = NULL;                    /* 预查缓存不再消费（升级不走 plan） */
+    if (eng->pr_use_chunked) eng->pr_use_chunked[idx] = 0;
+    if (eng->pr_body_remain) eng->pr_body_remain[idx] = 0;
+    if (eng->pr_body_kind) eng->pr_body_kind[idx] = PR_BODY_NONE;
+    g_pr_pre_route = NULL;
 
     /* 头后残留（与握手同包到达的帧前缀）移到缓冲头，立即按帧消费 */
     int hdr_total = (int)(hdr_end + 4 - hbuf);
@@ -5256,7 +5280,9 @@ static int pr_ws_try_upgrade(nl_web_engine_t* eng, int idx, char* hbuf,
     if (residue > 0) memmove(hbuf, hbuf + hdr_total, (size_t)residue);
     eng->pr_hdr_len[idx] = residue;
 
-    (void)pr_ws_on_read(eng, idx);   /* 残留帧立即处理；不足则 EAGAIN 等事件 */
+    int fr = pr_flush_local_out(eng, idx);
+    if (fr > 0) pr_ws_begin(eng, idx);
+    else if (fr < 0) pr_conn_close(eng, idx);
     return 1;
 }
 
@@ -6655,6 +6681,17 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                     pr_tls_relay_close(eng, idx);
                 else
                     (void)pr_tls_relay_step(eng, idx);
+                continue;
+            }
+            /* 10c：WS 101 异步发送阶段 —— 等待可写续发，不读取下一请求。 */
+            if (!is_up && eng->pr_phase[idx] == PR_PHASE_WS_UPGRADE) {
+                if (events[i].events & (EPOLLHUP | EPOLLERR)) {
+                    pr_conn_close(eng, idx);
+                    continue;
+                }
+                int fr = pr_flush_local_out(eng, idx);
+                if (fr < 0) { pr_conn_close(eng, idx); continue; }
+                if (fr > 0) pr_ws_begin(eng, idx);
                 continue;
             }
 

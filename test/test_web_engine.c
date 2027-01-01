@@ -1322,6 +1322,7 @@ ssize_t send(int fd, const void* data, size_t n, int flags) {
     if (!stage && (flags & MSG_NOSIGNAL)) {
         if (n >= 7 && !memcmp(data, "GET /p ", 7)) kind=1;
         else if (n >= 23 && !memcmp(data, "HTTP/1.1 200 Connection", 23)) kind=2;
+        else if (n >= 12 && !memcmp(data, "HTTP/1.1 101", 12)) kind=8;
         else if (n == 9 && !memcmp(data,"tail-data",9)) {
             struct sockaddr_in peer;
             socklen_t size=sizeof(peer);
@@ -2064,9 +2065,10 @@ int main(int argc, char** argv) {
 #ifdef NL_TEST_FIRST_WRITE
     case_proxy();
     case_connect();
-    printf("  first-write mask: %d (proxy=1, reply=2, tail=4)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
-    expect("代理首包、CONNECT 200 和隧道余量均遇到短写并恢复",
-           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 7);
+    case_ws_upgrade();
+    printf("  first-write mask: %d (proxy=1, reply=2, tail=4, ws101=8)\n",__atomic_load_n(&injected,__ATOMIC_RELAXED));
+    expect("代理首包、CONNECT 200、隧道余量和 WS 101 均遇到短写并恢复",
+           __atomic_load_n(&injected,__ATOMIC_RELAXED) == 15);
     expect("补发全程保持非阻塞", !__atomic_load_n(&blocking,__ATOMIC_RELAXED));
     return g_fail != 0;
 #endif
