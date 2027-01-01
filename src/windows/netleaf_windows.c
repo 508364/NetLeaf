@@ -2324,7 +2324,12 @@ static struct nl_web_server* g_web_servers = NULL;
 static CRITICAL_SECTION g_web_servers_mutex;
 static int g_auto_cleanup_enabled = 0;
 
-static int g_mutex_initialized = 0;
+static INIT_ONCE g_web_servers_mutex_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK web_servers_mutex_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_web_servers_mutex);
+    return TRUE;
+}
 
 // 路由 hash 表辅助函数（FNV-1a + 线性探测，桶存 route* 指针，不修改 route->next）
 static const int NL_ROUTE_HASH_SIZE = 128;
@@ -2380,10 +2385,8 @@ static void nl_route_hash_rebuild(nl_web_server_t* server) {
 }
 
 static void init_web_mutex(void) {
-    if (!g_mutex_initialized) {
-        InitializeCriticalSection(&g_web_servers_mutex);
-        g_mutex_initialized = 1;
-    }
+    PVOID ctx = NULL;
+    (void)InitOnceExecuteOnce(&g_web_servers_mutex_once, web_servers_mutex_init, NULL, &ctx);
 }
 
 // Modern responsive CSS base
@@ -7283,18 +7286,13 @@ static void cleanup_all_web_servers(void) {
     }
     LeaveCriticalSection(&g_web_servers_mutex);
     
-    if (g_mutex_initialized) {
-        DeleteCriticalSection(&g_web_servers_mutex);
-        g_mutex_initialized = 0;
-    }
 }
 
 void nl_web_set_auto_cleanup(int enable) {
-    if (enable && !g_auto_cleanup_enabled) {
-        g_auto_cleanup_enabled = 1;
+    int prev = __atomic_exchange_n(&g_auto_cleanup_enabled, enable ? 1 : 0, __ATOMIC_ACQ_REL);
+    if (enable && !prev) {
         atexit(cleanup_all_web_servers);
     }
-    g_auto_cleanup_enabled = enable;
 }
 
 void nl_web_stop(nl_web_server_t* server) {

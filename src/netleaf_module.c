@@ -99,6 +99,15 @@ static nl_module_info_t* g_module_registry[MAX_MODULES];
 static int g_module_count = 0;
 static int g_modules_initialized = 0;
 static int g_lazy_enabled = 1;
+#ifdef _WIN32
+static SRWLOCK g_modules_init_lock = SRWLOCK_INIT;
+static void modules_init_lock(void)   { AcquireSRWLockExclusive(&g_modules_init_lock); }
+static void modules_init_unlock(void) { ReleaseSRWLockExclusive(&g_modules_init_lock); }
+#else
+static pthread_mutex_t g_modules_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static void modules_init_lock(void)   { (void)pthread_mutex_lock(&g_modules_init_lock); }
+static void modules_init_unlock(void) { (void)pthread_mutex_unlock(&g_modules_init_lock); }
+#endif
 
 // ============================================================
 // Extension Registry
@@ -1452,7 +1461,11 @@ NL_API void nl_module_lazy_unload_all(void) {
 // ============================================================
 
 NL_API int nl_modules_init(void) {
-    if (g_modules_initialized) return 0;
+    modules_init_lock();
+    if (__atomic_load_n(&g_modules_initialized, __ATOMIC_ACQUIRE)) {
+        modules_init_unlock();
+        return 0;
+    }
 
     // Register core module (defined in this file)
     nl_module_register(&g_core_module_info);
@@ -1460,11 +1473,13 @@ NL_API int nl_modules_init(void) {
     // Auto-load extensions from extensions directory
     nl_extension_auto_load();
 
-    g_modules_initialized = 1;
+    __atomic_store_n(&g_modules_initialized, 1, __ATOMIC_RELEASE);
+    modules_init_unlock();
     return 0;
 }
 
 NL_API int nl_modules_shutdown(void) {
+    modules_init_lock();
     for (int i = 0; i < g_module_count; i++) {
         if (g_module_registry[i] && g_module_registry[i]->shutdown) {
             g_module_registry[i]->shutdown();
@@ -1485,7 +1500,8 @@ NL_API int nl_modules_shutdown(void) {
     g_extension_count = 0;
     // L9: 关机时释放扩展元数据链表，避免泄漏
     nl_extension_clear_metadata();
-    g_modules_initialized = 0;
+    __atomic_store_n(&g_modules_initialized, 0, __ATOMIC_RELEASE);
+    modules_init_unlock();
     return 0;
 }
 

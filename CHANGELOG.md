@@ -1,5 +1,13 @@
 # NetLeaf 版本历史
 
+## v3.1.2-01/01-9k（2027-01-01）
+
+### 模块初始化串行化与 Windows Web 注册表锁一次初始化
+
+- `nl_modules_init`/`nl_modules_shutdown` 改用静态互斥量串行（POSIX `pthread_mutex_t`、Windows `SRWLOCK_INIT`），`g_modules_initialized` 以原子状态发布；多线程并发首次调用只执行一次核心注册和扩展自动加载，关闭后可再次初始化。新增 `ModuleInitAtomicTest` 用 8 个线程并发调用并验证重新初始化。
+- Windows 老版 Web 引擎的进程级 `g_web_servers_mutex` 改用 `INIT_ONCE` 一次性初始化，移除 `nl_web_destroy`/自动清理中的 `DeleteCriticalSection`（全局锁不随单实例销毁）；`nl_web_set_auto_cleanup` 开关改为原子交换，避免重复注册 `atexit`。
+- glibc 41/41（133.73 秒），musl 41/41（133.86 秒）；MinGW `netleaf_module.c`、`netleaf_windows.c` 与测试目标编译通过，clang macOS 条件语法检查通过；未做原生 Windows 运行验证。
+
 ## v3.1.2-01/01-9j（2027-01-01）
 
 ### LinkAgg 池事件：新请求入池即时唤醒等待的宿主
