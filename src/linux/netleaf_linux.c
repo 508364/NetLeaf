@@ -6013,7 +6013,10 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             if (nb == 2) {
                 if (pr_dns_start(eng, idx, 1, thost, tport) == 0)
                     return 0;
-                nb = pr_nb_connect(thost, tport, &ufd);   /* 线程未就绪：回退同步 */
+                nl_log(NL_LOG_WARN, "Linux: async DNS unavailable for CONNECT %s:%d (slot %d), fail 502",
+                       thost, tport, idx);
+                pr_error_close_async(eng, idx, 502, "Bad Gateway");
+                return 0;
             }
             if (nb < 0) {
                 pr_error_close_async(eng, idx, 502, "Bad Gateway");
@@ -6379,7 +6382,10 @@ static int pr_parse_dispatch_once(nl_web_engine_t* eng, int idx) {
             if (nb == 2) {
                 if (pr_dns_start(eng, idx, 0, up_host, up_port) == 0)
                     return 0;
-                nb = pr_nb_connect(up_host, up_port, &ufd);   /* 线程未就绪：回退同步 */
+                nl_log(NL_LOG_WARN, "Linux: async DNS unavailable for upstream %s:%d (slot %d), fail 502",
+                       up_host, up_port, idx);
+                pr_proxy_fail(eng, idx, 1);
+                return 0;
             }
             if (nb < 0) { pr_proxy_fail(eng, idx, 1); return 0; }
             if (nb == 1) {
@@ -6514,9 +6520,14 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
     eng->pr_tls_done = (int*)calloc((size_t)cap, sizeof(int));
     pr_wake_open(eng);
 
-    /* 第133轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。创建失败
-     * 不致命：域名请求回退为引擎线程内同步解析，功能不受影响。 */
-    if (pthread_mutex_init(&eng->pr_dns_mu, NULL) == 0) {
+    /* 第133轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。线程/锁
+     * 创建失败时域名请求直接 502，不在事件线程回退同步 getaddrinfo，避免
+     * DNS 卡顿阻塞整个引擎；可用 NETLEAF_WEB_DISABLE_DNS_THREAD=1 显式禁用。 */
+    const char* dns_off = getenv("NETLEAF_WEB_DISABLE_DNS_THREAD");
+    int dns_disabled = (dns_off && dns_off[0] && dns_off[0] != '0');
+    if (dns_disabled) {
+        nl_log(NL_LOG_INFO, "engine: DNS resolver thread disabled by environment; domain requests fail 502");
+    } else if (pthread_mutex_init(&eng->pr_dns_mu, NULL) == 0) {
         if (pthread_cond_init(&eng->pr_dns_cv, NULL) == 0) {
             eng->pr_dns_mu_init = 1;
             eng->pr_dns_stop = 0;
@@ -6526,13 +6537,13 @@ void nl_web_proxy_engine(nl_web_engine_t* eng, int listen_fd, int ring_cap_overr
                 eng->pr_dns_thr_started = 1;
             } else {
                 eng->pr_dns_thr_started = 0;
-                nl_log(NL_LOG_WARN, "engine: dns resolver thread create failed, falling back to synchronous resolve");
+                nl_log(NL_LOG_WARN, "engine: dns resolver thread create failed; domain requests will fail 502");
             }
         } else {
             pthread_mutex_destroy(&eng->pr_dns_mu);
         }
     } else {
-        nl_log(NL_LOG_WARN, "engine: dns resolver mutex init failed, falling back to synchronous resolve");
+        nl_log(NL_LOG_WARN, "engine: dns resolver mutex init failed; domain requests will fail 502");
     }
 
     // 初始化上游 keep-alive 连接池（公共层实现，单线程持有，无需锁）

@@ -1899,6 +1899,61 @@ static void case_dns_async_proxy(void) {
     engine_stop(up);
 }
 
+/* 11c：解析线程被禁用（NETLEAF_WEB_DISABLE_DNS_THREAD=1）时，域名上游/CONNECT
+ * 不再回退到事件线程内同步 getaddrinfo —— 应快速 502（<1.5s），且同引擎的
+ * 本地路由仍即时可用（事件线程未被 DNS 卡住）。 */
+static void case_dns_disabled_fail(void) {
+    printf("\n[用例] s2. 禁用解析线程：域名请求快速 502\n");
+    setenv("NETLEAF_WEB_DISABLE_DNS_THREAD", "1", 1);
+    int port = g_port++;
+    nl_web_server_t* s = engine_start(port, 0, 0);
+    if (!s) {
+        unsetenv("NETLEAF_WEB_DISABLE_DNS_THREAD");
+        expect("start dns-disabled server", 0);
+        return;
+    }
+    nl_web_add_route(s, "/fast", "dns-off-ok", "text/plain");
+    nl_web_add_proxy(s, "/dom", "http://localhost:18990");
+    nl_web_connect_allow(s, "localhost", 0);
+    nl_sleep_ms(50);
+
+    char buf[4096];
+    double t0 = nb_now_ms();
+    int n = http_exchange(port,
+        "GET /dom HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    double el = nb_now_ms() - t0;
+    expect("域名上游返回 502", n > 0 && http_status(buf) == 502);
+    expect("域名上游快速失败 (<1.5s)", el < 1500.0);
+
+    t0 = nb_now_ms();
+    n = http_exchange(port,
+        "GET /fast HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        buf, sizeof(buf));
+    el = nb_now_ms() - t0;
+    expect("本地路由仍 200", n > 0 && http_status(buf) == 200 &&
+           strstr(buf, "dns-off-ok") != NULL);
+    expect("本地路由未被阻塞 (<1.5s)", el < 1500.0);
+
+    nl_sock_t fd = ka_connect(port);
+    expect("CONNECT 客户端建连", fd != NL_SOCK_INVALID);
+    if (fd != NL_SOCK_INVALID) {
+        const char* req = "CONNECT localhost:18990 HTTP/1.1\r\nHost: tun\r\n\r\n";
+        expect("CONNECT 域名请求发送",
+               nl_sock_send(fd, req, (int)strlen(req), 0) > 0);
+        t0 = nb_now_ms();
+        int cn = http_recv_full(fd, buf, sizeof(buf) - 1);
+        el = nb_now_ms() - t0;
+        if (cn > 0) buf[cn] = '\0'; else buf[0] = '\0';
+        expect("CONNECT 域名返回 502", cn > 0 && http_status(buf) == 502);
+        expect("CONNECT 域名快速失败 (<1.5s)", el < 1500.0);
+        nl_sock_close(fd);
+    }
+
+    engine_stop(s);
+    unsetenv("NETLEAF_WEB_DISABLE_DNS_THREAD");
+}
+
 /* ------------------------------------------------------------------ */
 /* 7a：legacy worker 池反代建连限时（force_legacy_pool=1）。
  * 旧实现阻塞 connect：挂起上游会把 worker 卡到内核 TCP 超时（分钟级）。
@@ -2254,6 +2309,9 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || defined(__APPLE__)
     case_upstream_connect_nonblocking();   /* 第132轮：上游非阻塞建连 */
     case_dns_async_proxy();                /* 第133轮：域名异步解析 */
+#if defined(__linux__)
+    case_dns_disabled_fail();              /* 11c：解析线程不可用不回退同步 DNS */
+#endif
 #endif
 #if defined(__linux__)
     case_legacy_proxy_connect_timeout();   /* 7a：legacy worker 反代建连限时 */

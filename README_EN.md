@@ -239,6 +239,7 @@ Full documentation lives in [wiki/](wiki/Home.md) (Quickstart, Installation, Fea
 
 ## What's New in v3.1.2 (2026-12-23 ~ 2027-01-01)
 
+- **Linux DNS resolution**: when the resolver thread is unavailable, domain requests fail fast with 502 instead of falling back to synchronous DNS on the event thread; `NETLEAF_WEB_DISABLE_DNS_THREAD=1` disables the resolver thread explicitly.
 - **Linux proxy failure responses**: 502 responses on proxy or TLS-handshake failures now use asynchronous output with graceful close, adding a write-event registration fallback when the client fd was detached.
 - **Linux parse-error responses**: 400/403/404/502 responses emitted during parsing now use asynchronous output with graceful close, sharing one error formatter.
 - **Linux local error responses**: local-route 404/4xx error responses now use the asynchronous output state machine, so backpressure no longer truncates them before the connection closes.
