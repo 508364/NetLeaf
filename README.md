@@ -418,6 +418,7 @@ ctest --test-dir build --output-on-failure
 
 ### v3.1.2（2027-01-01）
 
+- **macOS 域名解析**：解析线程不可用时不再回退事件线程内同步 DNS，域名请求快速回 502；同样支持 `NETLEAF_WEB_DISABLE_DNS_THREAD=1`。
 - **Linux 域名解析**：解析线程不可用时不再回退事件线程内同步 DNS，域名请求快速回 502；可用 `NETLEAF_WEB_DISABLE_DNS_THREAD=1` 显式禁用解析线程。
 - **Linux 反代失败响应**：反代/TLS 握手失败的 502 改为异步输出并优雅关闭，客户端 fd 未注册时自动补注册写事件。
 - **Linux 解析错误响应**：400/403/404/502 等解析分派错误响应改为异步续发并优雅关闭，公共错误格式化统一复用。

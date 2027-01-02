@@ -4227,7 +4227,8 @@ static void* pr_dns_thread_main(void* param) {
 }
 
 /* 挂起槽位并发起异步解析。返回 0=已入队（调用方直接返回等待结果），
- * -1=无法异步（线程未启动/参数非法/内存不足），由调用方回退同步建连。 */
+ * -1=无法异步（线程未启动/参数非法/内存不足）：调用方快速失败，不在事件
+ * 线程回退同步 getaddrinfo（DNS 卡顿会阻塞该引擎全部连接）。 */
 static int pr_dns_start(nl_web_macos_engine_t* eng, int idx, int is_tunnel,
                         const char* host, int port) {
     if (!eng->pr_dns_thr_started || !eng->pr_dns_req || !eng->pr_dns_mu_init)
@@ -4306,7 +4307,10 @@ static void pr_mac_dial(nl_web_macos_engine_t* eng, int idx, int tunnel, const c
     result.rc = pr_nb_connect_fast(host, port, &result.fd);
     if (result.rc == 2) {
         if (eng->wake_pipe[1] > 0 && pr_dns_start(eng, idx, tunnel, host, port) == 0) return;
-        result.rc = pr_nb_connect(host, port, &result.fd);
+        nl_log(NL_LOG_WARN,
+               "macOS: async DNS unavailable for %s:%d (slot %d), fail 502",
+               host, port, idx);
+        result.rc = -1;   /* 不回退事件线程同步解析 */
     }
     if (result.rc >= 0) {
         struct kevent ev;
@@ -4780,9 +4784,14 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
     // HTTPS 上游隧道：唤醒管道（隧道线程写，引擎 kqueue 读）
     pr_wake_open(eng);
 
-    /* 第134轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。创建失败
-     * 不致命：域名请求回退为引擎线程内同步解析，功能不受影响。 */
-    if (pthread_mutex_init(&eng->pr_dns_mu, NULL) == 0) {
+    /* 第134轮：域名解析线程（每引擎一个，空闲阻塞在条件变量上）。线程/锁
+     * 创建失败时域名请求直接 502，不在事件线程回退同步 getaddrinfo；
+     * 可用 NETLEAF_WEB_DISABLE_DNS_THREAD=1 显式禁用（与 Linux 同口径）。 */
+    const char* dns_off = getenv("NETLEAF_WEB_DISABLE_DNS_THREAD");
+    int dns_disabled = (dns_off && dns_off[0] && dns_off[0] != '0');
+    if (dns_disabled) {
+        nl_log(NL_LOG_INFO, "engine: DNS resolver thread disabled by environment; domain requests fail 502");
+    } else if (pthread_mutex_init(&eng->pr_dns_mu, NULL) == 0) {
         if (pthread_cond_init(&eng->pr_dns_cv, NULL) == 0) {
             eng->pr_dns_mu_init = 1;
             eng->pr_dns_stop = 0;
@@ -4792,13 +4801,13 @@ void nl_web_proxy_engine(nl_web_macos_engine_t* eng, int listen_fd, int ring_cap
                 eng->pr_dns_thr_started = 1;
             } else {
                 eng->pr_dns_thr_started = 0;
-                nl_log(NL_LOG_WARN, "engine: dns resolver thread create failed, falling back to synchronous resolve");
+                nl_log(NL_LOG_WARN, "engine: dns resolver thread create failed; domain requests will fail 502");
             }
         } else {
             pthread_mutex_destroy(&eng->pr_dns_mu);
         }
     } else {
-        nl_log(NL_LOG_WARN, "engine: dns resolver mutex init failed, falling back to synchronous resolve");
+        nl_log(NL_LOG_WARN, "engine: dns resolver mutex init failed; domain requests will fail 502");
     }
 
     // 初始化上游 keep-alive 连接池（公共层实现，单线程持有，无需锁）
